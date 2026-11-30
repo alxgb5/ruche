@@ -32,7 +32,7 @@ struct Req {
     cookie: Option<String>,
     body: String,
     peer: SocketAddr,
-    forwarded_for: Option<String>,
+    forwarded_for: Vec<String>,
 }
 
 impl Req {
@@ -44,7 +44,7 @@ impl Req {
             cookie: None,
             body: String::new(),
             peer: addr(1),
-            forwarded_for: None,
+            forwarded_for: Vec::new(),
         }
     }
     fn post(uri: &'static str, body: &str) -> Req {
@@ -55,7 +55,7 @@ impl Req {
             cookie: None,
             body: body.to_string(),
             peer: addr(1),
-            forwarded_for: None,
+            forwarded_for: Vec::new(),
         }
     }
     fn cookie(mut self, c: &str) -> Req {
@@ -67,7 +67,7 @@ impl Req {
         self
     }
     fn forwarded(mut self, value: &str) -> Req {
-        self.forwarded_for = Some(value.to_string());
+        self.forwarded_for.push(value.to_string());
         self
     }
     fn from(mut self, last: u8) -> Req {
@@ -86,7 +86,7 @@ impl Req {
         if let Some(c) = self.cookie {
             b = b.header(COOKIE, c);
         }
-        if let Some(f) = self.forwarded_for {
+        for f in self.forwarded_for {
             b = b.header("x-forwarded-for", f);
         }
         let mut req = b.body(Body::from(self.body)).unwrap();
@@ -458,5 +458,48 @@ async fn throttling_survives_a_poisoned_lock() {
         ok.status(),
         StatusCode::SEE_OTHER,
         "other sources still work"
+    );
+}
+
+#[tokio::test]
+async fn only_the_last_forwarded_for_line_counts() {
+    let mut s = settings();
+    s.trusted_proxies = vec![addr(1).ip()];
+    let app = app_with(s);
+    // The client sent the first line, the proxy added the second one.
+    let line = |ip: &str| {
+        Req::post("/login", "password=bad")
+            .from(1)
+            .forwarded("192.0.2.200")
+            .forwarded(ip)
+    };
+    for _ in 0..3 {
+        send(&app, line("192.0.2.10")).await;
+    }
+    let blocked = send(
+        &app,
+        Req::post("/login", "password=correct+horse")
+            .from(1)
+            .forwarded("192.0.2.201")
+            .forwarded("192.0.2.10"),
+    )
+    .await;
+    assert_eq!(
+        blocked.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "same proxy-added address, blocked"
+    );
+    let other = send(
+        &app,
+        Req::post("/login", "password=correct+horse")
+            .from(1)
+            .forwarded("192.0.2.10")
+            .forwarded("192.0.2.11"),
+    )
+    .await;
+    assert_eq!(
+        other.status(),
+        StatusCode::SEE_OTHER,
+        "a client line naming a blocked address does not count"
     );
 }
