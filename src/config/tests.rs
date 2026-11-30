@@ -594,3 +594,48 @@ fn empty_env_file_entry_for_the_env_file_itself_is_ignored() {
         Level::Debug
     );
 }
+
+#[test]
+fn binds_with_a_parent_component_are_refused() {
+    let t = TempDir::new();
+    // elsewhere/l -> data/slots: elsewhere/l/.. is the data dir.
+    let data = t.dir("data");
+    let slots = t.dir("data/slots");
+    t.dir("elsewhere");
+    let link = t.path().join("elsewhere").join("l");
+    symlink(&slots, &link).unwrap();
+    let sneaky = link.join("..");
+    assert_eq!(sneaky.canonicalize().unwrap(), data);
+
+    for name in [vars::SANDBOX_RW_BINDS, vars::SANDBOX_RO_BINDS] {
+        let mut e = base(&t);
+        with_bwrap(&t, &mut e);
+        set(&mut e, name, sneaky.to_str().unwrap());
+        let errors = Config::load(&e).unwrap_err();
+        assert!(vars_in(&errors).contains(&name), "{name}: {errors:?}");
+    }
+}
+
+#[test]
+fn trusted_proxies_are_parsed_and_validated() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    assert!(
+        Config::load(&e)
+            .unwrap()
+            .config
+            .ui
+            .unwrap()
+            .trusted_proxies
+            .is_empty()
+    );
+    set(&mut e, vars::UI_TRUSTED_PROXY, "127.0.0.1, ::1");
+    let proxies = Config::load(&e).unwrap().config.ui.unwrap().trusted_proxies;
+    assert_eq!(proxies.len(), 2);
+    set(&mut e, vars::UI_TRUSTED_PROXY, "not-an-ip");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::UI_TRUSTED_PROXY]
+    );
+}

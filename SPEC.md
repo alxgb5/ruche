@@ -303,7 +303,7 @@ next runner start, a running job is never interrupted.
 | `RUCHE_SANDBOX_NET` | `bwrap` | `pasta` (own loopback, Internet through NAT) or `host` (shared network, warning). |
 | `RUCHE_PASTA_PATH` | `pasta` | Path of the `pasta` executable. |
 | `RUCHE_SANDBOX_RO_BINDS` | `bwrap` | Host files or dirs mounted read-only at the same path. |
-| `RUCHE_SANDBOX_RW_BINDS` | optional | Host files or dirs mounted read-write at the same path. `check-config` refuses any entry that overlaps `RUCHE_RUNNER_DIR`, `RUCHE_DATA_DIR`, the env file or a secret file (`*_FILE`), after path canonicalisation and symlink resolution, in either direction (parent or child). |
+| `RUCHE_SANDBOX_RW_BINDS` | optional | Host files or dirs mounted read-write at the same path. `check-config` refuses any entry that overlaps `RUCHE_RUNNER_DIR`, `RUCHE_DATA_DIR`, the env file or a secret file (`*_FILE`), after path canonicalisation and symlink resolution, in either direction (parent or child). Any `..` component in a bind entry is refused, and a path that cannot be resolved counts as overlapping. |
 | `RUCHE_SANDBOX_SYMLINKS` | optional | `link:target` pairs created in the sandbox root. |
 | `RUCHE_SANDBOX_PATH` | `bwrap` | `PATH` inside the sandbox. |
 | `RUCHE_SANDBOX_LANG` | optional | `LANG` inside the sandbox. |
@@ -330,6 +330,7 @@ next runner start, a running job is never interrupted.
 | `RUCHE_UI_PASSWORD` or `RUCHE_UI_PASSWORD_FILE` | UI on | Single shared password (secret). |
 | `RUCHE_UI_ALLOW_NON_LOOPBACK` | optional | Must be `true` to bind a non-loopback address. TLS is expected from a reverse proxy. |
 | `RUCHE_UI_COOKIE_SECURE` | optional | `true` adds the `Secure` flag to the session cookie. |
+| `RUCHE_UI_TRUSTED_PROXY` | optional | IP addresses of reverse proxies whose `X-Forwarded-For` is believed (the last address, appended by the proxy). Unset: the peer address is used. |
 | `RUCHE_UI_SESSION_TTL_SECS` | UI on | Session lifetime. |
 | `RUCHE_UI_LOGIN_MAX_FAILURES` | UI on | Failed logins before a lock. |
 | `RUCHE_UI_LOGIN_LOCK_SECS` | UI on | Lock duration. |
@@ -356,12 +357,17 @@ Auth and CSRF:
   up to `RUCHE_UI_LOGIN_LOCK_SECS` once it reached `RUCHE_UI_LOGIN_MAX_FAILURES` failures; the
   others are not affected, so one source cannot lock the admin out. A global lock (everybody gets
   429 for `RUCHE_UI_LOGIN_LOCK_SECS`) starts only when `RUCHE_UI_LOGIN_MAX_FAILURES` **distinct**
-  sources failed within that time, which looks like a distributed guessing attempt. With `RUCHE_SANDBOX_NET=host`, jobs can reach the port, see section 5.
+  sources failed within that time, which looks like a distributed guessing attempt.
 - Every state-changing request needs the per-session CSRF token (header sent by htmx, or hidden
   form field) and a matching `Origin`; otherwise 403. `GET` never changes state.
 - The `Origin` check compares with the `Host` header: behind a reverse proxy, forward `Host` unchanged.
-  Failed logins are counted per peer address, which is the proxy's address in that setup (documented
-  limit, header trust is not implemented).
+- The "source" of a login attempt is the **client address**: the peer address, or, when the peer is listed in
+  `RUCHE_UI_TRUSTED_PROXY`, the last address of `X-Forwarded-For` (the one the proxy appended; earlier
+  entries are client input and ignored). Without `RUCHE_UI_TRUSTED_PROXY` behind a proxy, everybody
+  shares the proxy's address and one client can slow the others down: set it.
+  Limit: with `RUCHE_SANDBOX_NET=host` a job reaches the UI port from the host loopback, the same
+  address as a local proxy, so it can forge `X-Forwarded-For` to dodge the per-source counter or to
+  fake many sources and trigger the global lock. `RUCHE_SANDBOX_NET=pasta` removes that path (section 5).
 - All routes except `GET /health` and the login page need a session.
 
 | Method and path | Purpose |
