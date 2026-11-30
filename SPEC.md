@@ -476,24 +476,25 @@ run is already sandboxed; M4 adds the rest of the supervision.
 
 ## 12. Open questions and points to verify
 
-Decided by the maintainer on the first review: all five original questions answered yes (no
-hidden defaults with values only in `.env.example`; reload = re-read config and apply at next
-runner start without ever interrupting a job; one shared UI password; repository-level runners
-only). Note: the maintainer's yes to the dependencies question was given for the first stack
-(threads, `ureq`, `tiny_http`, no async runtime). The current stack (axum, tokio, maud, htmx, SSE
-under the 30 MB budget) comes from the project lead's brief for the milestones, and **has not been
-confirmed by the maintainer yet**: it is the first item to confirm. Also accepted: network
-isolation from the first phase, JIT config assumed readable by jobs until a test proves otherwise,
-refusal of overlapping writable binds, documented token scope and SHA-256 limit, and **no CI for
-now** (CI later on Ruche's own deployment).
+Decisions by the maintainer (recorded as given):
+- The five original questions: yes (no hidden defaults with values only in `.env.example`; reload =
+  re-read config and apply at next runner start without ever interrupting a job; one shared UI
+  password; repository-level runners only; dependencies).
+- **Stack, explicit decision:** axum + tokio + htmx, with maud and SSE; the 30 MB memory budget is
+  measured from M1. This replaces the first stack (threads, `ureq`, `tiny_http`).
+- **Network isolation from the first phase:** `RUCHE_SANDBOX_NET=host|pasta` and `RUCHE_PASTA_PATH`.
+- **`pasta`: yes, to be installed on the server before M4.** It needs administrator rights, so the
+  maintainer runs it (Ruche's developer installs nothing). Source: the `passt` package of the
+  distribution (`pasta` ships in it; check with `command -v pasta` and set `RUCHE_PASTA_PATH`).
+  The exact command for the host is given to the maintainer when M4 starts.
+- JIT config assumed readable by jobs until a test proves otherwise; refusal of overlapping writable
+  binds; documented token scope and SHA-256 limit.
+- **No CI for now** (CI later on Ruche's own deployment); the local `scripts/check.sh` is the gate.
 
-Still to settle, each before the milestone that needs it:
-0. **Stack.** Confirm axum, tokio, maud, htmx and SSE (before M1).
-1. **Network isolation tool.** `pasta` is not installed on the current server and installing it is
-   outside my workspace: needs the host owner's approval before M4. Until then `host` with its warning.
-2. **Reboot survival (M4).** User crontab `@reboot` plus a once-a-minute line; does the host keep
+Still open, each before the milestone that needs it:
+1. **Reboot survival (M4).** User crontab `@reboot` plus a once-a-minute line; does the host keep
    user processes alive after logout?
-3. **Real tests (M2, M3).** Which throwaway repository and which token (requested through the secret
+2. **Real tests (M2, M3).** Which throwaway repository and which token (requested through the secret
    store, never in a chat)?
 
 To verify during implementation (not assumed):
