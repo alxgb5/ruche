@@ -97,7 +97,8 @@ Data layout (all under `RUCHE_DATA_DIR`):
 
 ```
 ruche.lock                 exclusive flock: a second instance exits at once
-state.json                 managed repositories, enabled flags
+state.json                 connected repositories, slots (name, runner id, repository), pending
+                           GitHub cleanups; never secrets, written atomically, mode 0600
 runners/<version>/         runner distributions installed by the updater
 slots/<slot-id>/{home,tmp,work,diag}   writable, recreated empty for each JIT runner
 ```
@@ -176,8 +177,11 @@ Rules:
 ### 4.3 Connect, disconnect and reboot
 
 **Connect** (UI button or `PUT` route): the repository is added to `state.json` as *connected*;
-`pool` immediately creates `RUCHE_IDLE_RUNNERS` JIT runners (at least 1 is needed for the runner
-to show *online* before any job is queued), and more as jobs queue up. Target: online in under 60 s.
+`pool` immediately creates `RUCHE_IDLE_RUNNERS` JIT runners, and more as jobs queue up. Target:
+online in under 60 s. Acceptance criterion 1 (runner *online* before any job is queued) holds only
+with `RUCHE_IDLE_RUNNERS` of at least 1; the suggested value in `.env.example` is 1. With 0 (allowed,
+saves resources) the repository shows as *connected, no idle runner* and a runner is created only
+when a job is queued; the UI says so.
 
 **Disconnect:** stop creating runners for the repository, stop its slots (graceful, then kill),
 delete its runners on GitHub, wipe its slot directories, remove it from `state.json`. Each step is
@@ -197,7 +201,8 @@ but does not install them by itself. A session that is killed at logout is a hos
 
 Goal: a workflow job (possibly from an outside contributor) must not read or alter the host user's
 files, Ruche's secrets, other slots or the runner binaries.
-Non-goals: kernel exploits, network isolation (jobs need the Internet), CPU/RAM abuse beyond the
+Non-goals: kernel exploits, filtering of the Internet traffic of jobs (jobs need the Internet; only
+the host's loopback and local network are cut off with `pasta`, see below), CPU/RAM abuse beyond the
 limits below.
 
 Always on (structural, not settings): `--unshare-pid --unshare-ipc --unshare-uts --die-with-parent
@@ -474,12 +479,16 @@ run is already sandboxed; M4 adds the rest of the supervision.
 Decided by the maintainer on the first review: all five original questions answered yes (no
 hidden defaults with values only in `.env.example`; reload = re-read config and apply at next
 runner start without ever interrupting a job; one shared UI password; repository-level runners
-only; stack settled as axum, tokio, maud, htmx, SSE under the 30 MB budget). Also accepted: network
+only). Note: the maintainer's yes to the dependencies question was given for the first stack
+(threads, `ureq`, `tiny_http`, no async runtime). The current stack (axum, tokio, maud, htmx, SSE
+under the 30 MB budget) comes from the project lead's brief for the milestones, and **has not been
+confirmed by the maintainer yet**: it is the first item to confirm. Also accepted: network
 isolation from the first phase, JIT config assumed readable by jobs until a test proves otherwise,
 refusal of overlapping writable binds, documented token scope and SHA-256 limit, and **no CI for
 now** (CI later on Ruche's own deployment).
 
 Still to settle, each before the milestone that needs it:
+0. **Stack.** Confirm axum, tokio, maud, htmx and SSE (before M1).
 1. **Network isolation tool.** `pasta` is not installed on the current server and installing it is
    outside my workspace: needs the host owner's approval before M4. Until then `host` with its warning.
 2. **Reboot survival (M4).** User crontab `@reboot` plus a once-a-minute line; does the host keep
