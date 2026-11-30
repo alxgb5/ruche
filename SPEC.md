@@ -18,8 +18,8 @@ Acceptance criteria (each one is checked by a test or a documented manual proof)
    workflow runs on it.
 2. **Survives a reboot** (no root, no systemd): see section 4.3.
 3. **Disconnect** cleans GitHub (runner deleted) and the disk (slot directories wiped).
-4. **Under 30 MB of RAM at idle** (resident set size, measured in CI with the UI and one idle
-   runner supervised) and the first page served in under 1 s.
+4. **Under 30 MB of RAM at idle** (resident set size, measured by a script with the UI and one idle
+   runner supervised, output attached to the PR) and the first page served in under 1 s.
 5. **Clean shutdown, state recovered at start, runners restarted automatically, authentication and
    CSRF protection, no secret in logs.**
 
@@ -39,7 +39,7 @@ Acceptance criteria (each one is checked by a test or a documented manual proof)
 6. **No root, no daemon manager.** Runs as a normal user, in the foreground. A user cron line can
    start it safely (instance lock, section 2, and reboot survival, section 4.3).
 7. **Never the whole test suite in a loop.** Run the tests of the module you changed; the full
-   suite runs once before a PR and in CI (section 9).
+   suite runs once before a PR (section 10).
 
 Fixed internal names (file layout inside `RUCHE_DATA_DIR`, API routes) are part of this spec and
 are not settings. Anything an operator would want to change is a variable.
@@ -90,7 +90,7 @@ Stack (final crate versions and features chosen in M1 with the size and RAM budg
   (MIT, no CDN, no external request), SSE for live updates (slot states, logs, memory).
 - `serde`/`serde_json`, `libc` or `nix` for signals and process groups.
 - Criteria: MIT/Apache compatible, one static binary, no C build dependency, no `unsafe` outside a
-  small wrapped signal module. Memory budget is measured in CI (acceptance 4); if a dependency
+  small wrapped signal module. Memory budget is measured by `scripts/check.sh` (acceptance 4); if a dependency
   breaks it, M1 changes the dependency, not the budget.
 
 Data layout (all under `RUCHE_DATA_DIR`):
@@ -388,7 +388,7 @@ secrets visible to jobs, the repository settings reachable through the token.
 | Attacker on the network guesses the UI password | Bind to loopback by default, `RUCHE_UI_ALLOW_NON_LOOPBACK` explicit, throttling, TLS expected from a reverse proxy, `Secure` cookie. |
 | CSRF or clickjacking against the UI | Session token, `Origin` check, `SameSite=Strict`, CSP with `frame-ancestors 'none'`. |
 | XSS through runner logs or repository names | maud escapes by default; logs shown as text; no inline script. |
-| Secret leaks in logs, errors or git | `Secret` type, redaction, error scrubbing, CI scan (section 9), no secret on disk. |
+| Secret leaks in logs, errors or git | `Secret` type, redaction, error scrubbing, local scan (section 10), no secret on disk. |
 | Compromised runner release | The SHA-256 comes from the same source as the archive (release notes): it detects corruption, **not a compromised release**. Updates are opt-in and the limit is documented. |
 | Over-wide token | Fine-grained token limited to managed repositories, `_FILE` in production, documented. |
 | Orphan runners on GitHub after a crash | Pending-cleanup list in `state.json`, reconciliation at start. |
@@ -422,10 +422,10 @@ relative to `RUCHE_GITHUB_API_URL`.
 To verify with the real API: exact JIT body (`labels`, `runner_group_id`, `work_folder`), whether
 default labels are added, and the behaviour of repositories that belong to an organisation.
 
-## 10. Testing and CI
+## 10. Testing and checks
 
 - Run the tests of the module you work on: `mkdir -p .tmp && TMPDIR="$PWD/.tmp" cargo test <module>`.
-  **Never the whole suite in a loop**: the full suite runs once before a PR and in CI. Build with
+  **Never the whole suite in a loop**: the full suite runs once before a PR. Build with
   `-j 2`, at most 2 heavy jobs at once.
 - All temp dirs come from one helper (`testutil::TempDir`) that deletes them on drop; `.tmp` is
   emptied at the end of a session.
