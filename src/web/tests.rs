@@ -9,6 +9,7 @@ fn settings() -> Settings {
     Settings {
         password: Secret::new(PASSWORD.to_string()),
         cookie_secure: false,
+        trusted_proxies: Vec::new(),
         session_ttl: Duration::from_secs(3600),
         login_max_failures: 3,
         login_lock: Duration::from_secs(60),
@@ -31,6 +32,7 @@ struct Req {
     cookie: Option<String>,
     body: String,
     peer: SocketAddr,
+    forwarded_for: Option<String>,
 }
 
 impl Req {
@@ -42,6 +44,7 @@ impl Req {
             cookie: None,
             body: String::new(),
             peer: addr(1),
+            forwarded_for: None,
         }
     }
     fn post(uri: &'static str, body: &str) -> Req {
@@ -52,6 +55,7 @@ impl Req {
             cookie: None,
             body: body.to_string(),
             peer: addr(1),
+            forwarded_for: None,
         }
     }
     fn cookie(mut self, c: &str) -> Req {
@@ -60,6 +64,10 @@ impl Req {
     }
     fn origin(mut self, o: Option<&str>) -> Req {
         self.origin = o.map(String::from);
+        self
+    }
+    fn forwarded(mut self, value: &str) -> Req {
+        self.forwarded_for = Some(value.to_string());
         self
     }
     fn from(mut self, last: u8) -> Req {
@@ -77,6 +85,9 @@ impl Req {
         }
         if let Some(c) = self.cookie {
             b = b.header(COOKIE, c);
+        }
+        if let Some(f) = self.forwarded_for {
+            b = b.header("x-forwarded-for", f);
         }
         let mut req = b.body(Body::from(self.body)).unwrap();
         req.extensions_mut().insert(ConnectInfo(self.peer));
@@ -349,4 +360,103 @@ async fn real_server_answers_and_stops_gracefully() {
     assert!(reply.to_lowercase().contains("content-security-policy"));
     tx.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+fn bad_login(from: u8, forwarded: Option<&str>) -> Req {
+    let r = Req::post("/login", "password=bad").from(from);
+    match forwarded {
+        Some(f) => r.forwarded(f),
+        None => r,
+    }
+}
+
+#[tokio::test]
+async fn forwarded_for_is_ignored_when_the_peer_is_not_a_trusted_proxy() {
+    let app = app_with(settings());
+    for i in 0..3 {
+        let fake = format!("192.0.2.{i}");
+        send(&app, bad_login(5, Some(&fake))).await;
+    }
+    // Same peer, a new forged address: still blocked, the header is not believed.
+    let resp = send(&app, bad_login(5, Some("192.0.2.99"))).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_each_client_has_its_own_counter() {
+    let mut s = settings();
+    s.trusted_proxies = vec![addr(1).ip()];
+    let app = app_with(s);
+    // Three failures from client A through the proxy (peer 1). A forged first entry is ignored,
+    // only the last address, appended by the proxy, counts.
+    for _ in 0..3 {
+        send(&app, bad_login(1, Some("198.51.100.200, 192.0.2.10"))).await;
+    }
+    let a = send(
+        &app,
+        Req::post("/login", "password=correct+horse")
+            .from(1)
+            .forwarded("198.51.100.201, 192.0.2.10"),
+    )
+    .await;
+    assert_eq!(
+        a.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "client A is blocked"
+    );
+    let b = send(
+        &app,
+        Req::post("/login", "password=correct+horse")
+            .from(1)
+            .forwarded("192.0.2.11"),
+    )
+    .await;
+    assert_eq!(b.status(), StatusCode::SEE_OTHER, "client B is not");
+    let plain = send(&app, Req::post("/login", "password=correct+horse").from(1)).await;
+    assert_eq!(
+        plain.status(),
+        StatusCode::SEE_OTHER,
+        "no header: the proxy itself, not blocked"
+    );
+}
+
+#[tokio::test]
+async fn garbage_forwarded_for_falls_back_to_the_peer() {
+    let mut s = settings();
+    s.trusted_proxies = vec![addr(1).ip()];
+    let app = app_with(s);
+    for _ in 0..3 {
+        send(&app, bad_login(1, Some("not an address"))).await;
+    }
+    let resp = send(&app, bad_login(1, None)).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn throttling_survives_a_poisoned_lock() {
+    let state = AppState::new(settings());
+    let poisoner = state.clone();
+    let result = std::thread::spawn(move || {
+        let _guard = poisoner.throttle.lock().unwrap();
+        panic!("poison the throttle on purpose");
+    })
+    .join();
+    assert!(result.is_err());
+    assert!(state.throttle.is_poisoned());
+    let app = router(state);
+    for _ in 0..3 {
+        send(&app, bad_login(7, None)).await;
+    }
+    let resp = send(&app, bad_login(7, None)).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "limit still applies"
+    );
+    let ok = send(&app, Req::post("/login", "password=correct+horse").from(8)).await;
+    assert_eq!(
+        ok.status(),
+        StatusCode::SEE_OTHER,
+        "other sources still work"
+    );
 }

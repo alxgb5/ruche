@@ -11,7 +11,7 @@ pub use reader::{ConfigError, Need, Reader, read_secret_file};
 use crate::log::Level;
 use crate::secret::{Redactor, Secret};
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -127,6 +127,7 @@ pub struct Ui {
     pub password: Secret,
     pub password_file: Option<PathBuf>,
     pub cookie_secure: bool,
+    pub trusted_proxies: Vec<IpAddr>,
     pub session_ttl: Duration,
     pub login_max_failures: u32,
     pub login_lock: Duration,
@@ -578,7 +579,9 @@ fn bind_list(r: &mut Reader, name: &str, need: Need, must_exist: bool) -> Vec<Pa
     let mut out = Vec::new();
     for item in items {
         if let Some(p) = r.absolute(name, &item) {
-            if must_exist && !p.exists() {
+            if paths::has_parent_component(&p) {
+                r.error(name, "entries must not contain '..'");
+            } else if must_exist && !p.exists() {
                 r.error(name, "every entry must exist");
             } else {
                 out.push(p);
@@ -727,6 +730,20 @@ fn build_cores(r: &mut Reader) -> Option<Vec<u32>> {
     Some(cores)
 }
 
+fn build_trusted_proxies(r: &mut Reader) -> Vec<IpAddr> {
+    let Some(items) = r.list(vars::UI_TRUSTED_PROXY, Need::Optional) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item.parse::<IpAddr>() {
+            Ok(ip) => out.push(ip),
+            Err(_) => r.error(vars::UI_TRUSTED_PROXY, "each item must be an IP address"),
+        }
+    }
+    out
+}
+
 fn build_ui(r: &mut Reader) -> Option<Ui> {
     let why = "when the UI is on";
     let bind = match r.raw(vars::BIND_ADDR)?.parse::<SocketAddr>() {
@@ -758,6 +775,7 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
         Need::When(true, why),
     );
     let cookie_secure = r.boolean(vars::UI_COOKIE_SECURE).unwrap_or(false);
+    let trusted_proxies = build_trusted_proxies(r);
     let session_ttl = r.seconds(vars::UI_SESSION_TTL_SECS, Need::When(true, why));
     let login_max_failures = r
         .uint(vars::UI_LOGIN_MAX_FAILURES, Need::When(true, why), 1)
@@ -773,6 +791,7 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
         password,
         password_file,
         cookie_secure,
+        trusted_proxies,
         session_ttl: session_ttl?,
         login_max_failures: login_max_failures?,
         login_lock: login_lock?,

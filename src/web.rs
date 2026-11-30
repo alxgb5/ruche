@@ -14,14 +14,14 @@ use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERRER_POLICY,
     RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
 use std::future::Future;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
@@ -39,6 +39,7 @@ const STYLESHEET: &str = include_str!("../assets/app.css");
 pub struct Settings {
     pub password: Secret,
     pub cookie_secure: bool,
+    pub trusted_proxies: Vec<IpAddr>,
     pub session_ttl: Duration,
     pub login_max_failures: u32,
     pub login_lock: Duration,
@@ -50,6 +51,7 @@ impl Settings {
         Settings {
             password: ui.password.clone(),
             cookie_secure: ui.cookie_secure,
+            trusted_proxies: ui.trusted_proxies.clone(),
             session_ttl: ui.session_ttl,
             login_max_failures: ui.login_max_failures,
             login_lock: ui.login_lock,
@@ -76,6 +78,33 @@ impl AppState {
 }
 
 type Shared = Arc<AppState>;
+
+/// Header added by a reverse proxy with the address of its client.
+const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+
+/// Locks a mutex. After a panic elsewhere the data is still used (it only holds counters and
+/// sessions, never a half-written invariant that matters), so the login throttling can never be
+/// skipped silently.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Address used to count failed logins. It is the peer address, except when the peer is a
+/// configured trusted proxy: then it is the LAST address of `X-Forwarded-For`, the one that the
+/// proxy itself appended. Earlier entries are written by the client and never trusted.
+/// Limit: with `RUCHE_SANDBOX_NET=host` a job can reach the port from the same loopback address as
+/// a proxy running on this host, and then forge this header (see `SPEC.md` section 7).
+fn source_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> IpAddr {
+    if !trusted.contains(&peer) {
+        return peer;
+    }
+    headers
+        .get(FORWARDED_FOR)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|last| last.trim().parse::<IpAddr>().ok())
+        .unwrap_or(peer)
+}
 
 pub fn router(state: Shared) -> Router {
     Router::new()
@@ -160,7 +189,7 @@ fn cookie_value(h: &HeaderMap, name: &str) -> Option<String> {
 /// Session id and CSRF token when the request carries a valid session.
 fn current_session(state: &Shared, headers: &HeaderMap) -> Option<(String, String)> {
     let id = cookie_value(headers, SESSION_COOKIE)?;
-    let mut sessions = state.sessions.lock().ok()?;
+    let mut sessions = lock(&state.sessions);
     let csrf = sessions.get(&id, Instant::now())?.to_string();
     Some((id, csrf))
 }
@@ -199,32 +228,35 @@ struct LoginForm {
 async fn login_submit(
     State(state): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
     let now = Instant::now();
-    let source = peer.ip();
-    if let Ok(mut t) = state.throttle.lock()
-        && let Err(wait) = t.check(source, now)
-    {
-        let secs = wait.as_secs().max(1).to_string();
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(RETRY_AFTER, secs)],
-            pages::login(Some("Too many failed attempts. Try again later.")),
-        )
-            .into_response();
-    }
-    let ok = constant_time_eq(
-        form.password.as_bytes(),
-        state.settings.password.expose().as_bytes(),
-    );
-    if let Ok(mut t) = state.throttle.lock() {
-        if ok {
-            t.record_success(source);
-        } else {
-            t.record_failure(source, now);
+    let source = source_ip(peer.ip(), &headers, &state.settings.trusted_proxies);
+    // One lock for the whole decision (check, comparison, record): the result does not depend on
+    // the runtime being single threaded, and there is no await in this function.
+    let ok = {
+        let mut throttle = lock(&state.throttle);
+        if let Err(wait) = throttle.check(source, now) {
+            let secs = wait.as_secs().max(1).to_string();
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(RETRY_AFTER, secs)],
+                pages::login(Some("Too many failed attempts. Try again later.")),
+            )
+                .into_response();
         }
-    }
+        let ok = constant_time_eq(
+            form.password.as_bytes(),
+            state.settings.password.expose().as_bytes(),
+        );
+        if ok {
+            throttle.record_success(source);
+        } else {
+            throttle.record_failure(source, now);
+        }
+        ok
+    };
     if !ok {
         return (
             StatusCode::UNAUTHORIZED,
@@ -232,10 +264,7 @@ async fn login_submit(
         )
             .into_response();
     }
-    let id = match state.sessions.lock() {
-        Ok(mut s) => s.create(now, state.settings.session_ttl),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
+    let id = lock(&state.sessions).create(now, state.settings.session_ttl);
     let cookie = session_cookie(&state, &id, state.settings.session_ttl);
     ([(SET_COOKIE, cookie)], Redirect::to("/")).into_response()
 }
@@ -260,9 +289,7 @@ async fn logout(
         )
             .into_response();
     }
-    if let Ok(mut s) = state.sessions.lock() {
-        s.remove(&id);
-    }
+    lock(&state.sessions).remove(&id);
     let cookie = session_cookie(&state, "", Duration::ZERO);
     ([(SET_COOKIE, cookie)], Redirect::to("/login")).into_response()
 }

@@ -18,7 +18,7 @@ scan_files() { # reads file names on stdin
     check "agent or internal name" '(lucien|natsu|openbot|alexandre|brun-giglio|agent-[0-9a-f]{8})' '^$' i
     check "internal id" '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' '^$'
     check "token or key" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}' '^$'
-    check "IP address" '(^|[^0-9.])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}($|[^0-9.])' '(^|[^0-9.])(127\.0\.0\.1|0\.0\.0\.0)($|[^0-9.])'
+    check "IP address" '(^|[^0-9.])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}($|[^0-9.])' '(^|[^0-9.])(127\.0\.0\.1|0\.0\.0\.0|192\.0\.2\.[0-9]+|198\.51\.100\.[0-9]+|203\.0\.113\.[0-9]+)($|[^0-9.])'
   done
   return $status
 }
