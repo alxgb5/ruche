@@ -1,0 +1,817 @@
+//! Configuration: every setting comes from `RUCHE_*` variables (and an optional env file).
+//! Nothing has a built-in default. See `SPEC.md` section 6 for the rules implemented here.
+
+pub mod envfile;
+pub mod paths;
+mod reader;
+pub mod vars;
+
+pub use reader::{ConfigError, Need, Reader, read_secret_file};
+
+use crate::log::Level;
+use crate::secret::{Redactor, Secret};
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Persistent,
+    Jit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxKind {
+    Bwrap,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxNet {
+    Pasta,
+    Host,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoPriority {
+    Idle,
+    BestEffort(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoName {
+    pub owner: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Core {
+    pub env_file: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub mode: Mode,
+    pub log_level: Level,
+    pub log_file: Option<PathBuf>,
+    pub shutdown_grace: Duration,
+    pub backoff_min: Duration,
+    pub backoff_max: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoUpdate {
+    pub releases_api_url: String,
+    pub asset_pattern: String,
+    pub interval: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct Runner {
+    pub dir: PathBuf,
+    pub entrypoint: PathBuf,
+    pub name_prefix: Option<String>,
+    pub labels: Vec<String>,
+    pub worker_name: Option<String>,
+    pub auto_update: Option<AutoUpdate>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Github {
+    pub api_url: Option<String>,
+    pub web_url: Option<String>,
+    pub api_version: Option<String>,
+    pub token: Option<Secret>,
+    pub token_file: Option<PathBuf>,
+    pub http_timeout: Option<Duration>,
+    pub repos: Vec<RepoName>,
+    pub runner_group_id: Option<u64>,
+    pub poll_interval: Option<Duration>,
+    pub idle_runners: Option<u32>,
+    pub max_concurrent_jobs: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Sandbox {
+    pub kind: SandboxKind,
+    pub bwrap_path: Option<PathBuf>,
+    pub net: Option<SandboxNet>,
+    pub pasta_path: Option<PathBuf>,
+    pub ro_binds: Vec<PathBuf>,
+    pub rw_binds: Vec<PathBuf>,
+    pub symlinks: Vec<(String, String)>,
+    pub path: Option<String>,
+    pub lang: Option<String>,
+    pub extra_env: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RamThresholds {
+    pub low_mb: u64,
+    pub high_mb: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    pub cpu_cores: Option<Vec<u32>>,
+    pub nice: Option<i32>,
+    pub io_priority: Option<IoPriority>,
+    pub job_max: Option<Duration>,
+    pub ram: Option<RamThresholds>,
+    pub watchdog_interval: Option<Duration>,
+    pub pause_max: Option<Duration>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Ui {
+    pub bind: SocketAddr,
+    pub password: Secret,
+    pub password_file: Option<PathBuf>,
+    pub cookie_secure: bool,
+    pub session_ttl: Duration,
+    pub login_max_failures: u32,
+    pub login_lock: Duration,
+    pub sse_keepalive: Duration,
+    pub log_buffer_lines: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub core: Core,
+    pub runner: Runner,
+    pub github: Github,
+    pub sandbox: Sandbox,
+    pub limits: Limits,
+    pub ui: Option<Ui>,
+}
+
+/// A valid configuration and the merged variables it was built from.
+#[derive(Debug)]
+pub struct Loaded {
+    pub config: Config,
+    pub values: BTreeMap<String, String>,
+}
+
+impl Config {
+    /// Every secret value of this configuration, for log redaction.
+    pub fn redactor(&self) -> Redactor {
+        let mut r = Redactor::new();
+        if let Some(t) = &self.github.token {
+            r.add(t);
+        }
+        if let Some(ui) = &self.ui {
+            r.add(&ui.password);
+        }
+        r
+    }
+
+    /// Reads the process environment, the optional env file, and validates everything.
+    pub fn from_process_env() -> Result<Loaded, Vec<ConfigError>> {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        Config::load(&env)
+    }
+
+    /// `process_env` wins over the env file. All problems are reported together.
+    pub fn load(process_env: &HashMap<String, String>) -> Result<Loaded, Vec<ConfigError>> {
+        let mut errors: Vec<ConfigError> = Vec::new();
+
+        // Unknown RUCHE_* variables are refused: a typo must not silently disable a setting.
+        for key in process_env.keys() {
+            if is_unknown(key) {
+                errors.push(ConfigError {
+                    var: key.clone(),
+                    message: "unknown variable".to_string(),
+                });
+            }
+        }
+
+        let mut values: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(file) = process_env
+            .get(vars::ENV_FILE)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            read_env_file(file, &mut values, &mut errors);
+        }
+        for (k, v) in process_env {
+            if k.starts_with(vars::PREFIX) {
+                values.insert(k.clone(), v.clone());
+            }
+        }
+
+        let mut r = Reader::new(&values);
+        let config = build(&mut r);
+        errors.extend(r.errors);
+        match config {
+            Some(config) if errors.is_empty() => Ok(Loaded { config, values }),
+            _ => {
+                if errors.is_empty() {
+                    errors.push(ConfigError {
+                        var: "configuration".to_string(),
+                        message: "invalid".to_string(),
+                    });
+                }
+                Err(errors)
+            }
+        }
+    }
+}
+
+fn is_unknown(key: &str) -> bool {
+    key.starts_with(vars::PREFIX)
+        && !key.starts_with(vars::TEST_PREFIX)
+        && !vars::ALL.contains(&key)
+}
+
+fn read_env_file(file: &str, values: &mut BTreeMap<String, String>, errors: &mut Vec<ConfigError>) {
+    let fail = |errors: &mut Vec<ConfigError>, msg: String| {
+        errors.push(ConfigError {
+            var: vars::ENV_FILE.to_string(),
+            message: msg,
+        })
+    };
+    let path = PathBuf::from(file);
+    if !path.is_absolute() {
+        return fail(errors, "must be an absolute path".to_string());
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return fail(errors, "cannot read the file".to_string());
+    };
+    let entries = match envfile::parse(&text) {
+        Ok(e) => e,
+        Err(lines) => {
+            let list: Vec<String> = lines.iter().map(|n| n.to_string()).collect();
+            return fail(
+                errors,
+                format!("invalid syntax at line(s) {}", list.join(", ")),
+            );
+        }
+    };
+    let holds_secret = entries
+        .iter()
+        .any(|(k, v)| vars::SECRETS.contains(&k.as_str()) && !v.trim().is_empty());
+    if holds_secret {
+        let mode = std::fs::metadata(&path)
+            .map(|m| m.permissions().mode())
+            .unwrap_or(0);
+        if mode & 0o077 != 0 {
+            fail(
+                errors,
+                "contains a secret, so it must not be accessible by group or others (use mode 0600)"
+                    .to_string(),
+            );
+        }
+    }
+    for (k, v) in entries {
+        if k == vars::ENV_FILE && v.trim().is_empty() {
+            // An empty line in the sample file means "not set".
+        } else if k == vars::ENV_FILE {
+            errors.push(ConfigError {
+                var: k,
+                message: "can only be set in the process environment, not in the env file"
+                    .to_string(),
+            });
+        } else if !k.starts_with(vars::PREFIX) || is_unknown(&k) {
+            errors.push(ConfigError {
+                var: k,
+                message: "not a Ruche variable (unknown, refused in the env file)".to_string(),
+            });
+        } else {
+            values.insert(k, v);
+        }
+    }
+}
+
+fn build(r: &mut Reader) -> Option<Config> {
+    let env_file = r.raw(vars::ENV_FILE).map(PathBuf::from);
+
+    // Core
+    let mode = r.choice(
+        vars::MODE,
+        Need::Always,
+        &[("persistent", Mode::Persistent), ("jit", Mode::Jit)],
+    );
+    let jit = mode == Some(Mode::Jit);
+    let data_dir = r.creatable_dir(vars::DATA_DIR, Need::Always);
+    let log_level = r.choice(
+        vars::LOG_LEVEL,
+        Need::Always,
+        &[
+            ("error", Level::Error),
+            ("warn", Level::Warn),
+            ("info", Level::Info),
+            ("debug", Level::Debug),
+        ],
+    );
+    let log_file = r.path(vars::LOG_FILE, Need::Optional);
+    let shutdown_grace = r.seconds(vars::SHUTDOWN_GRACE_SECS, Need::Always);
+    let backoff_min = r.seconds(vars::RESTART_BACKOFF_MIN_SECS, Need::Always);
+    let backoff_max = r.seconds(vars::RESTART_BACKOFF_MAX_SECS, Need::Always);
+    if let (Some(min), Some(max)) = (backoff_min, backoff_max)
+        && min > max
+    {
+        r.error(
+            vars::RESTART_BACKOFF_MIN_SECS,
+            format!(
+                "must not be greater than {}",
+                vars::RESTART_BACKOFF_MAX_SECS
+            ),
+        );
+    }
+
+    // Limits first: the watchdog switch drives other requirements.
+    let limits = build_limits(r);
+    let watchdog_on = limits.ram.is_some();
+
+    // UI switch
+    let ui_on = r.is_set(vars::BIND_ADDR);
+    let api_use = jit || ui_on;
+
+    // Runner
+    let runner_dir = r.existing_dir(vars::RUNNER_DIR, Need::Always);
+    let entrypoint = r.relative(vars::RUNNER_ENTRYPOINT, Need::Always);
+    if let (Some(dir), Some(ep)) = (&runner_dir, &entrypoint)
+        && !dir.join(ep).is_file()
+    {
+        r.error(
+            vars::RUNNER_ENTRYPOINT,
+            "must be an existing file inside the runner directory",
+        );
+    }
+    let name_prefix = r.text(vars::RUNNER_NAME_PREFIX, Need::When(jit, "in jit mode"));
+    let labels = r
+        .list(vars::RUNNER_LABELS, Need::When(jit, "in jit mode"))
+        .unwrap_or_default();
+    let worker_name = r.text(
+        vars::RUNNER_WORKER_NAME,
+        Need::When(watchdog_on, "when the RAM watchdog is on"),
+    );
+    if let Some(w) = &worker_name
+        && w.chars().count() > 15
+    {
+        r.error(
+            vars::RUNNER_WORKER_NAME,
+            "must be 15 characters at most (process name)",
+        );
+    }
+    let auto_update = build_auto_update(r);
+
+    // GitHub
+    let github = build_github(r, jit, api_use);
+
+    // Sandbox
+    let sandbox = build_sandbox(r);
+
+    // UI
+    let ui = if ui_on { build_ui(r) } else { None };
+
+    // Writable binds must never cover the runner, the data, the env file or a secret file.
+    if let Some(sb) = &sandbox {
+        let mut protected: Vec<(&str, PathBuf)> = Vec::new();
+        if let Some(p) = &runner_dir {
+            protected.push((vars::RUNNER_DIR, p.clone()));
+        }
+        if let Some(p) = &data_dir {
+            protected.push((vars::DATA_DIR, p.clone()));
+        }
+        if let Some(p) = &env_file {
+            protected.push((vars::ENV_FILE, p.clone()));
+        }
+        if let Some(p) = &github.token_file {
+            protected.push((vars::GITHUB_TOKEN_FILE, p.clone()));
+        }
+        if let Some(p) = ui.as_ref().and_then(|u| u.password_file.clone()) {
+            protected.push((vars::UI_PASSWORD_FILE, p));
+        }
+        for bind in &sb.rw_binds {
+            for (name, path) in &protected {
+                if paths::overlaps(bind, path) {
+                    r.error(
+                        vars::SANDBOX_RW_BINDS,
+                        format!("an entry overlaps {name}, a writable mount there would break the sandbox"),
+                    );
+                }
+            }
+        }
+    }
+
+    Some(Config {
+        core: Core {
+            env_file,
+            data_dir: data_dir?,
+            mode: mode?,
+            log_level: log_level?,
+            log_file,
+            shutdown_grace: shutdown_grace?,
+            backoff_min: backoff_min?,
+            backoff_max: backoff_max?,
+        },
+        runner: Runner {
+            dir: runner_dir?,
+            entrypoint: entrypoint?,
+            name_prefix,
+            labels,
+            worker_name,
+            auto_update,
+        },
+        github,
+        sandbox: sandbox?,
+        limits,
+        ui: if ui_on { Some(ui?) } else { None },
+    })
+}
+
+fn build_auto_update(r: &mut Reader) -> Option<AutoUpdate> {
+    let on = r.boolean(vars::RUNNER_AUTO_UPDATE).unwrap_or(false);
+    let why = "when the runner auto update is on";
+    let url = r.text(vars::RUNNER_RELEASES_API_URL, Need::When(on, why));
+    let pattern = r.text(vars::RUNNER_ASSET_PATTERN, Need::When(on, why));
+    let interval = r.seconds(vars::RUNNER_UPDATE_INTERVAL_SECS, Need::When(on, why));
+    if let Some(u) = &url {
+        check_url(r, vars::RUNNER_RELEASES_API_URL, u);
+    }
+    if let Some(p) = &pattern
+        && !p.contains("{version}")
+    {
+        r.error(
+            vars::RUNNER_ASSET_PATTERN,
+            "must contain the {version} placeholder",
+        );
+    }
+    if on {
+        Some(AutoUpdate {
+            releases_api_url: url?,
+            asset_pattern: pattern?,
+            interval: interval?,
+        })
+    } else {
+        None
+    }
+}
+
+fn check_url(r: &mut Reader, name: &str, value: &str) {
+    let ok = value
+        .split_once("://")
+        .map(|(scheme, rest)| {
+            !scheme.is_empty()
+                && scheme.chars().all(|c| c.is_ascii_alphabetic())
+                && !rest.is_empty()
+                && !value.chars().any(|c| c.is_whitespace())
+        })
+        .unwrap_or(false);
+    if !ok {
+        r.error(name, "must be a URL with a scheme");
+    }
+}
+
+fn build_github(r: &mut Reader, jit: bool, api_use: bool) -> Github {
+    let why_api = "in jit mode or when the UI is on";
+    let api_url = r.text(vars::GITHUB_API_URL, Need::When(api_use, why_api));
+    if let Some(u) = &api_url {
+        check_url(r, vars::GITHUB_API_URL, u);
+    }
+    let web_url = r.text(vars::GITHUB_WEB_URL, Need::Optional);
+    if let Some(u) = &web_url {
+        check_url(r, vars::GITHUB_WEB_URL, u);
+    }
+    let api_version = r.text(vars::GITHUB_API_VERSION, Need::When(api_use, why_api));
+    let (token, token_file) = match r.secret(
+        vars::GITHUB_TOKEN,
+        vars::GITHUB_TOKEN_FILE,
+        Need::When(api_use, why_api),
+    ) {
+        Some((s, f)) => (Some(s), f),
+        None => (None, None),
+    };
+    let http_timeout = r.seconds(vars::GITHUB_HTTP_TIMEOUT_SECS, Need::When(api_use, why_api));
+    let repos = build_repos(r);
+    let why_jit = "in jit mode";
+    let runner_group_id = r.uint(vars::GITHUB_RUNNER_GROUP_ID, Need::When(jit, why_jit), 0);
+    let poll_interval = r.seconds(vars::POLL_INTERVAL_SECS, Need::When(jit, why_jit));
+    let idle_runners = r
+        .uint(vars::IDLE_RUNNERS, Need::When(jit, why_jit), 0)
+        .and_then(|n| u32::try_from(n).ok());
+    let max_concurrent_jobs = r
+        .uint(vars::MAX_CONCURRENT_JOBS, Need::When(jit, why_jit), 1)
+        .and_then(|n| u32::try_from(n).ok());
+    Github {
+        api_url,
+        web_url,
+        api_version,
+        token,
+        token_file,
+        http_timeout,
+        repos,
+        runner_group_id,
+        poll_interval,
+        idle_runners,
+        max_concurrent_jobs,
+    }
+}
+
+fn build_repos(r: &mut Reader) -> Vec<RepoName> {
+    let Some(items) = r.list(vars::GITHUB_REPOS, Need::Optional) else {
+        return Vec::new();
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item.split_once('/') {
+            Some((o, n)) if valid_part(o) && valid_part(n) => out.push(RepoName {
+                owner: o.to_string(),
+                name: n.to_string(),
+            }),
+            _ => r.error(vars::GITHUB_REPOS, "each item must look like owner/name"),
+        }
+    }
+    out
+}
+
+fn build_sandbox(r: &mut Reader) -> Option<Sandbox> {
+    let kind = r.choice(
+        vars::SANDBOX,
+        Need::Always,
+        &[("bwrap", SandboxKind::Bwrap), ("none", SandboxKind::None)],
+    );
+    let bwrap = kind == Some(SandboxKind::Bwrap);
+    let why = "when the sandbox is bwrap";
+    let bwrap_path = r.existing_file(vars::BWRAP_PATH, Need::When(bwrap, why));
+    let net = r.choice(
+        vars::SANDBOX_NET,
+        Need::When(bwrap, why),
+        &[("pasta", SandboxNet::Pasta), ("host", SandboxNet::Host)],
+    );
+    let pasta_path = r.existing_file(
+        vars::PASTA_PATH,
+        Need::When(
+            net == Some(SandboxNet::Pasta),
+            "when the sandbox network is pasta",
+        ),
+    );
+    let ro_binds = bind_list(r, vars::SANDBOX_RO_BINDS, Need::When(bwrap, why), true);
+    let rw_binds = bind_list(r, vars::SANDBOX_RW_BINDS, Need::Optional, false);
+    let symlinks = build_symlinks(r);
+    let path = r.text(vars::SANDBOX_PATH, Need::When(bwrap, why));
+    let lang = r.text(vars::SANDBOX_LANG, Need::Optional);
+    let extra_env = build_extra_env(r);
+    Some(Sandbox {
+        kind: kind?,
+        bwrap_path,
+        net,
+        pasta_path,
+        ro_binds,
+        rw_binds,
+        symlinks,
+        path,
+        lang,
+        extra_env,
+    })
+}
+
+fn bind_list(r: &mut Reader, name: &str, need: Need, must_exist: bool) -> Vec<PathBuf> {
+    let Some(items) = r.list(name, need) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(p) = r.absolute(name, &item) {
+            if must_exist && !p.exists() {
+                r.error(name, "every entry must exist");
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn build_symlinks(r: &mut Reader) -> Vec<(String, String)> {
+    let Some(items) = r.list(vars::SANDBOX_SYMLINKS, Need::Optional) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item.split_once(':') {
+            Some((link, target)) if link.starts_with('/') && !target.is_empty() => {
+                out.push((link.to_string(), target.to_string()))
+            }
+            _ => r.error(
+                vars::SANDBOX_SYMLINKS,
+                "each item must look like /link:target",
+            ),
+        }
+    }
+    out
+}
+
+fn build_extra_env(r: &mut Reader) -> Vec<(String, String)> {
+    let Some(items) = r.list(vars::SANDBOX_EXTRA_ENV, Need::Optional) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match item.split_once('=') {
+            Some((k, v))
+                if !k.is_empty()
+                    && !k.starts_with(vars::PREFIX)
+                    && !k.starts_with(|c: char| c.is_ascii_digit())
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                out.push((k.to_string(), v.to_string()))
+            }
+            _ => r.error(
+                vars::SANDBOX_EXTRA_ENV,
+                "each item must look like KEY=VALUE, and the key must not start with the project prefix",
+            ),
+        }
+    }
+    out
+}
+
+fn build_limits(r: &mut Reader) -> Limits {
+    let cpu_cores = build_cores(r);
+    let nice = match r.raw(vars::NICE) {
+        None => None,
+        Some(v) => match v.parse::<i32>() {
+            Ok(n) if (-20..=19).contains(&n) => Some(n),
+            _ => {
+                r.error(vars::NICE, "must be a whole number between -20 and 19");
+                None
+            }
+        },
+    };
+    let io_priority = match r.raw(vars::IO_PRIORITY) {
+        None => None,
+        Some("idle") => Some(IoPriority::Idle),
+        Some(v) => match v
+            .strip_prefix("best-effort:")
+            .and_then(|n| n.parse::<u8>().ok())
+        {
+            Some(n) if n <= 7 => Some(IoPriority::BestEffort(n)),
+            _ => {
+                r.error(vars::IO_PRIORITY, "must be idle or best-effort:<0-7>");
+                None
+            }
+        },
+    };
+    let job_max = r.seconds(vars::JOB_MAX_SECS, Need::Optional);
+    let low = r.uint(vars::RAM_LOW_MB, Need::Optional, 1);
+    let high = r.uint(vars::RAM_HIGH_MB, Need::Optional, 1);
+    let ram = match (low, high) {
+        (Some(low_mb), Some(high_mb)) if low_mb < high_mb => {
+            Some(RamThresholds { low_mb, high_mb })
+        }
+        (Some(_), Some(_)) => {
+            r.error(
+                vars::RAM_HIGH_MB,
+                format!("must be greater than {}", vars::RAM_LOW_MB),
+            );
+            None
+        }
+        (None, None) => None,
+        (Some(_), None) => {
+            r.error(
+                vars::RAM_HIGH_MB,
+                format!("required when {} is set", vars::RAM_LOW_MB),
+            );
+            None
+        }
+        (None, Some(_)) => {
+            r.error(
+                vars::RAM_LOW_MB,
+                format!("required when {} is set", vars::RAM_HIGH_MB),
+            );
+            None
+        }
+    };
+    let watchdog_interval = r.seconds(
+        vars::WATCHDOG_INTERVAL_SECS,
+        Need::When(ram.is_some(), "when the RAM watchdog is on"),
+    );
+    let pause_max = r.seconds(vars::PAUSE_MAX_SECS, Need::Optional);
+    Limits {
+        cpu_cores,
+        nice,
+        io_priority,
+        job_max,
+        ram,
+        watchdog_interval,
+        pause_max,
+    }
+}
+
+fn build_cores(r: &mut Reader) -> Option<Vec<u32>> {
+    let items = r.list(vars::CPU_CORES, Need::Optional)?;
+    let mut cores = Vec::new();
+    for item in items {
+        let parsed = match item.split_once('-') {
+            Some((a, b)) => match (a.parse::<u32>(), b.parse::<u32>()) {
+                (Ok(a), Ok(b)) if a <= b => Some((a, b)),
+                _ => None,
+            },
+            None => item.parse::<u32>().ok().map(|n| (n, n)),
+        };
+        match parsed {
+            Some((a, b)) => cores.extend(a..=b),
+            None => {
+                r.error(vars::CPU_CORES, "must look like 2,3 or 0-1");
+                return None;
+            }
+        }
+    }
+    cores.sort_unstable();
+    cores.dedup();
+    Some(cores)
+}
+
+fn build_ui(r: &mut Reader) -> Option<Ui> {
+    let why = "when the UI is on";
+    let bind = match r.raw(vars::BIND_ADDR)?.parse::<SocketAddr>() {
+        Ok(a) => Some(a),
+        Err(_) => {
+            r.error(
+                vars::BIND_ADDR,
+                "must look like host:port (IP address and port)",
+            );
+            None
+        }
+    };
+    let allow_non_loopback = r.boolean(vars::UI_ALLOW_NON_LOOPBACK).unwrap_or(false);
+    if let Some(a) = &bind
+        && !a.ip().is_loopback()
+        && !allow_non_loopback
+    {
+        r.error(
+            vars::BIND_ADDR,
+            format!(
+                "non-loopback address refused unless {} is true",
+                vars::UI_ALLOW_NON_LOOPBACK
+            ),
+        );
+    }
+    let secret = r.secret(
+        vars::UI_PASSWORD,
+        vars::UI_PASSWORD_FILE,
+        Need::When(true, why),
+    );
+    let cookie_secure = r.boolean(vars::UI_COOKIE_SECURE).unwrap_or(false);
+    let session_ttl = r.seconds(vars::UI_SESSION_TTL_SECS, Need::When(true, why));
+    let login_max_failures = r
+        .uint(vars::UI_LOGIN_MAX_FAILURES, Need::When(true, why), 1)
+        .and_then(|n| u32::try_from(n).ok());
+    let login_lock = r.seconds(vars::UI_LOGIN_LOCK_SECS, Need::When(true, why));
+    let sse_keepalive = r.seconds(vars::UI_SSE_KEEPALIVE_SECS, Need::When(true, why));
+    let log_buffer_lines = r
+        .uint(vars::LOG_BUFFER_LINES, Need::When(true, why), 1)
+        .and_then(|n| usize::try_from(n).ok());
+    let (password, password_file) = secret?;
+    Some(Ui {
+        bind: bind?,
+        password,
+        password_file,
+        cookie_secure,
+        session_ttl: session_ttl?,
+        login_max_failures: login_max_failures?,
+        login_lock: login_lock?,
+        sse_keepalive: sse_keepalive?,
+        log_buffer_lines: log_buffer_lines?,
+    })
+}
+
+/// The effective configuration as text for `check-config`: one line per variable, secrets shown
+/// as `set` or `unset`, lists of `KEY=VALUE` shown by key only.
+pub fn describe(values: &BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    for name in vars::ALL {
+        let raw = values
+            .get(*name)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty());
+        let shown = match raw {
+            None => "unset".to_string(),
+            Some(_) if vars::SECRETS.contains(name) => "set".to_string(),
+            Some(v) if vars::KEY_VALUE_LISTS.contains(name) => {
+                v.split(',')
+                    .map(|item| {
+                        item.split_once('=')
+                            .map(|(k, _)| k)
+                            .unwrap_or("?")
+                            .trim()
+                            .to_string()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    + " (values hidden)"
+            }
+            Some(v) => v.to_string(),
+        };
+        out.push_str(&format!("{name}={shown}\n"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

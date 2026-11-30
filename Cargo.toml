@@ -1,0 +1,33 @@
+[package]
+name = "ruche"
+version = "0.1.0"
+edition = "2024"
+description = "Small supervisor for self-hosted GitHub Actions runners"
+license = "MIT"
+publish = false
+
+[lib]
+name = "ruche"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ruche"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form"] }
+getrandom = "0.4.3"
+maud = { version = "0.27.0", features = ["axum"] }
+serde = { version = "1.0.229", features = ["derive"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "signal", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

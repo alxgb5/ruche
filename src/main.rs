@@ -1,0 +1,138 @@
+use ruche::config::{self, Config, Loaded, SandboxKind, SandboxNet};
+use ruche::web::{self, AppState, Settings};
+use ruche::{log, log_info, log_warn};
+use std::os::unix::fs::DirBuilderExt;
+use std::process::ExitCode;
+use tokio::signal::unix::{SignalKind, signal};
+
+const USAGE: &str = "usage: ruche <command>\n\ncommands:\n  check-config  validate the RUCHE_* variables and print them (secrets hidden)\n  run           start Ruche\n";
+
+fn main() -> ExitCode {
+    match std::env::args().nth(1).as_deref() {
+        Some("check-config") => check_config(),
+        Some("run") => run(),
+        _ => {
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn load() -> Result<Loaded, ExitCode> {
+    Config::from_process_env().map_err(|errors| {
+        eprintln!("ruche: invalid configuration, {} problem(s):", errors.len());
+        for e in &errors {
+            eprintln!("  {e}");
+        }
+        ExitCode::from(2)
+    })
+}
+
+fn warnings(config: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    if config.sandbox.kind == SandboxKind::None {
+        out.push(format!(
+            "{}=none: jobs run without a sandbox (tests only)",
+            config::vars::SANDBOX
+        ));
+    }
+    if config.sandbox.net == Some(SandboxNet::Host) {
+        out.push(format!(
+            "{}=host: jobs can reach every service listening on the host loopback",
+            config::vars::SANDBOX_NET
+        ));
+    }
+    out
+}
+
+fn check_config() -> ExitCode {
+    let loaded = match load() {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    print!("{}", config::describe(&loaded.values));
+    for w in warnings(&loaded.config) {
+        eprintln!("warning: {w}");
+    }
+    eprintln!("configuration is valid");
+    ExitCode::SUCCESS
+}
+
+fn run() -> ExitCode {
+    let loaded = match load() {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let config = loaded.config;
+    if let Err(e) = log::init(
+        config.core.log_level,
+        config.core.log_file.as_deref(),
+        config.redactor(),
+    ) {
+        eprintln!("ruche: cannot open the log file: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&config.core.data_dir)
+    {
+        eprintln!("ruche: cannot create the data directory: {e}");
+        return ExitCode::FAILURE;
+    }
+    for w in warnings(&config) {
+        log_warn!("{w}");
+    }
+    let Some(ui) = config.ui.clone() else {
+        eprintln!(
+            "ruche: {} is not set. Supervision of runners arrives in a later milestone, \
+             for now `run` only serves the web UI.",
+            config::vars::BIND_ADDR
+        );
+        return ExitCode::from(2);
+    };
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("ruche: cannot start the runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = AppState::new(Settings::from_config(&ui, &config.core));
+    let result = runtime.block_on(async move {
+        let listener = web::bind(ui.bind).await?;
+        log_info!("web UI listening on {}", listener.local_addr()?);
+        web::serve(listener, state, shutdown_signal()).await
+    });
+    match result {
+        Ok(()) => {
+            log_info!("stopped");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ruche: web server error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Completes on SIGTERM or SIGINT.
+async fn shutdown_signal() {
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        // Without signal handlers we cannot stop cleanly: wait forever rather than exit early.
+        std::future::pending::<()>().await;
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    log_info!("shutdown requested");
+}
