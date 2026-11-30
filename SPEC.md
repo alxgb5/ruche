@@ -1,0 +1,505 @@
+# Ruche specification
+
+Status: draft for review (milestone M0). Nothing described here is implemented yet.
+
+Ruche is one small Rust binary that supervises **self-hosted GitHub Actions runners**. It keeps the
+official runner binary, registers runners through the GitHub API, runs each runner in a
+`bubblewrap` sandbox, limits its resources, restarts it when it dies and offers a small web UI.
+
+## 0. Goal and acceptance criteria
+
+Goal: a web UI to drive your GitHub projects: list your repositories and connect self-hosted
+runners to them, robust, fast and working out of the box.
+
+Acceptance criteria (each one is checked by a test or a documented manual proof):
+
+1. **New machine:** set the `RUCHE_*` variables, start the binary, log in to the UI with the
+   password, see your repositories, click *Connect*; the runner is online in under one minute and a
+   workflow runs on it.
+2. **Survives a reboot** (no root, no systemd): see section 4.3.
+3. **Disconnect** cleans GitHub (runner deleted) and the disk (slot directories wiped).
+4. **Under 30 MB of RAM at idle** (resident set size, measured by a script with the UI and one idle
+   runner supervised, output attached to the PR) and the first page served in under 1 s.
+5. **Clean shutdown, state recovered at start, runners restarted automatically, authentication and
+   CSRF protection, no secret in logs.**
+
+## 1. Principles
+
+1. **No hardcoded value.** No path, URL, name, port, limit or password in the source. Everything
+   comes from `RUCHE_*` environment variables, documented in `.env.example`.
+2. **No hidden default.** A variable is either *required* (Ruche refuses to start with a clear
+   message naming it) or *optional* (when unset, the feature is off or the limit does not apply).
+   Suggested values live only in `.env.example`, never in code.
+3. **No secret at rest.** Tokens and passwords are never committed, logged, written to disk or put
+   in error messages. They are held in memory in a `Secret` type that prints as `[redacted]`.
+4. **Official runner kept.** Ruche never reimplements the runner protocol. It starts and stops the
+   official runner and gives it a registration.
+5. **Only touch what Ruche started.** Ruche signals processes by PID or process group of its own
+   children, never by name pattern. Several Ruche instances or foreign runners can share a host.
+6. **No root, no daemon manager.** Runs as a normal user, in the foreground. A user cron line can
+   start it safely (instance lock, section 2, and reboot survival, section 4.3).
+7. **Never the whole test suite in a loop.** Run the tests of the module you changed; the full
+   suite runs once before a PR (section 10).
+
+Fixed internal names (file layout inside `RUCHE_DATA_DIR`, API routes) are part of this spec and
+are not settings. Anything an operator would want to change is a variable.
+
+## 2. Architecture
+
+```mermaid
+flowchart LR
+  subgraph ruche[ruche binary]
+    config --> supervisor
+    config --> web
+    pool --> supervisor
+    supervisor --> sandbox
+    supervisor --> limits
+    watchdog --> supervisor
+    runner_dist[runner dist + updater] --> supervisor
+    pool --> github
+    web --> github
+    web --> supervisor
+    web --> store
+    pool --> store
+  end
+  sandbox -->|bwrap| listener[official runner + jobs]
+  github -->|HTTPS| gh[(GitHub API)]
+  listener -->|HTTPS| gh
+```
+
+| Module | Role |
+|---|---|
+| `config` | Reads and validates `RUCHE_*` (and an optional env file), redacts secrets, supports reload. |
+| `secret` | `Secret` wrapper and log redaction. |
+| `github` | API client: registration token, JIT config, list and delete runners, queued jobs, repositories. Handles rate limits and ETags. |
+| `runner_dist` | Locates the runner distribution, reads its version, checks for releases, verifies SHA-256, installs a new version when idle. |
+| `sandbox` | Pure function from config and slot to a `bwrap` argument list, plus a startup self-test. |
+| `limits` | CPU affinity, niceness, IO priority, applied in the child before `exec`. |
+| `supervisor` | One slot = one runner process. State machine, spawn, restart with backoff, graceful stop, job time limit. |
+| `watchdog` | RAM guard: pauses (`SIGSTOP`) the job process tree under pressure, resumes it (`SIGCONT`) with hysteresis. |
+| `procfs` | Readers for `/proc/meminfo` and the process tree of a given PID. |
+| `pool` | Turns connected repositories into slots: creates JIT runners, cleans up, reconciles with GitHub. |
+| `store` | `state.json`: connected repositories and slots (names, runner ids, never secrets). Atomic writes, mode `0600`. |
+| `web` | HTTP server (axum): session auth, CSRF, server-rendered pages (maud) and fragments for htmx, SSE stream, embedded assets. |
+| `main` | Subcommands: `run`, `check-config` (validates env, prints the redacted effective config), `update-runner`. |
+
+Stack (final crate versions and features chosen in M1 with the size and RAM budget of section 0):
+- `tokio` with a small runtime (current-thread for I/O, blocking work on a tiny pool), `axum`.
+- `reqwest` with rustls and no default features (or `octocrab` if it measures smaller; decided in M1 by measuring RSS and binary size).
+- `maud` for HTML templates (compile-time, no template files), `htmx` vendored into the binary
+  (MIT, no CDN, no external request), SSE for live updates (slot states, logs, memory).
+- `serde`/`serde_json`, `libc` or `nix` for signals and process groups.
+- Criteria: MIT/Apache compatible, one static binary, no C build dependency, no `unsafe` outside a
+  small wrapped signal module. Memory budget is measured by `scripts/check.sh` (acceptance 4); if a dependency
+  breaks it, M1 changes the dependency, not the budget.
+
+Data layout (all under `RUCHE_DATA_DIR`):
+
+```
+ruche.lock                 exclusive flock: a second instance exits at once
+state.json                 connected repositories, slots (name, runner id, repository), pending
+                           GitHub cleanups; never secrets, written atomically, mode 0600
+runners/<version>/         runner distributions installed by the updater
+slots/<slot-id>/{home,tmp,work,diag}   writable, recreated empty for each JIT runner
+```
+
+## 3. What is ported from the shell prototype
+
+| Prototype piece | Logic kept | Change in Ruche |
+|---|---|---|
+| Sandbox launcher | Same mount model: system dirs read-only, minimal `/etc` subset, fresh `/proc`, `/dev`, tmpfs `/tmp`, runner dir read-only with a few writable sub-paths, cleared environment, new PID/IPC/UTS namespaces, `--die-with-parent`, `--new-session`. | Every path comes from config. Mounts are done at the same absolute path as on the host, so Ruche invents no path. |
+| Keepalive (cron each minute, checks the process by name) | Relaunch the runner when it is gone, pinned to some cores, low priority. | Supervisor loop with exponential backoff, tracks its own child by PID. No cron needed for the runner. |
+| RAM watchdog | Pause job processes below a low threshold, resume above a high one, or when no job is left. Dry-run and single-pass modes for tests. | Same hysteresis. Targets only descendants of the process Ruche started. Thresholds and interval are variables. |
+| Manual runner update | Refuse when a job runs, read the latest release, check the archive SHA-256 against the release notes, stop the listener, extract, restart. | Automatic and opt-in. Stops only its own child. Extracts into a staging dir first. Fails closed on any checksum doubt. |
+| Known limits (loopback reachable, credentials readable) | Documented honestly. | JIT mode removes the credential file. See section 5. |
+
+## 4. Registration flows
+
+Two modes, chosen by `RUCHE_MODE`.
+
+### 4.1 `persistent` (existing runner, M4)
+
+An operator prepares a runner directory with the official `config.sh` (or Ruche does it in M4
+with a registration token). Ruche supervises that one runner: sandbox, limits, watchdog, restart.
+Credential files written by `config.sh` stay readable by the sandboxed job (known limitation).
+
+Registration with a token (M4):
+
+1. `POST {api}/repos/{owner}/{repo}/actions/runners/registration-token` returns a token valid one hour.
+2. Ruche runs the official `config.sh` unattended with the web URL of the repository, the token,
+   the name (`RUCHE_RUNNER_NAME_PREFIX`) and the labels. The token is passed on stdin or in the
+   child environment, never on a command line and never logged.
+3. To remove a runner, the same flow with a `remove-token` (or `DELETE .../runners/{id}`).
+
+### 4.2 `jit` (preferred): one disposable runner per job
+
+```mermaid
+sequenceDiagram
+  participant P as pool
+  participant G as GitHub API
+  participant S as supervisor
+  participant R as runner in sandbox
+  loop every RUCHE_POLL_INTERVAL_SECS, per enabled repo
+    P->>G: GET queued workflow runs and their jobs (ETag, conditional)
+    P->>P: demand = queued jobs matching our labels, minus idle slots
+  end
+  P->>G: POST /repos/{o}/{r}/actions/runners/generate-jitconfig {name, runner_group_id, labels}
+  G-->>P: runner id + encoded_jit_config
+  P->>S: create slot (fresh empty dirs) with the config in memory
+  S->>R: start runner with the JIT config (child environment, never argv, never disk)
+  R->>G: connects, takes one job, exits (JIT runners are always ephemeral)
+  S->>P: slot ended
+  P->>G: DELETE /repos/{o}/{r}/actions/runners/{id} (404 is fine)
+  P->>S: wipe slot dirs
+```
+
+Rules:
+- Number of slots is capped by `RUCHE_MAX_CONCURRENT_JOBS`. `RUCHE_IDLE_RUNNERS` idle runners are
+  kept per repository (0 means start only when a job is queued).
+- Polling is the default (works behind NAT, no public endpoint). A `workflow_job` webhook can be
+  added later as an optimisation, not needed for the first version.
+- API calls use ETags and honour `Retry-After` and `X-RateLimit-*`. On errors Ruche backs off, it
+  never loops hot.
+- Startup reconciliation: list runners of each managed repository, delete the offline ones whose
+  name starts with this instance prefix. The prefix must be unique per Ruche instance.
+- Slot directories never survive a job: `home`, `tmp`, `work`, `diag` are removed and recreated.
+- Token scope: fine-grained token with *Administration: read and write* on the managed
+  repositories (and *Actions: read* to see queued jobs). This scope is wide (repository settings
+  and access): it is needed by the runner API, so limit the token to the managed repositories only
+  and prefer `RUCHE_GITHUB_TOKEN_FILE` in production. Organisation runners are out of scope.
+- **The JIT config is assumed readable by the job.** The job runs under the same UID and in the
+  same PID namespace as the listener, so it can read `/proc/<listener>/environ` (and `cmdline`
+  if it were passed as an argument). Mitigations, in order: pass it on an inherited pipe or file
+  descriptor if the runner supports it (to verify); otherwise accept the risk, which is bounded
+  because the JIT runner is single use and is deleted on GitHub as soon as its job ends. A test
+  must prove what is actually readable from inside the sandbox (M3), and the result goes in the docs.
+
+### 4.3 Connect, disconnect and reboot
+
+**Connect** (UI button or `PUT` route): the repository is added to `state.json` as *connected*;
+`pool` immediately creates `RUCHE_IDLE_RUNNERS` JIT runners, and more as jobs queue up. Target:
+online in under 60 s. Acceptance criterion 1 (runner *online* before any job is queued) holds only
+with `RUCHE_IDLE_RUNNERS` of at least 1; the suggested value in `.env.example` is 1. With 0 (allowed,
+saves resources) the repository shows as *connected, no idle runner* and a runner is created only
+when a job is queued; the UI says so.
+
+**Disconnect:** stop creating runners for the repository, stop its slots (graceful, then kill),
+delete its runners on GitHub, wipe its slot directories, remove it from `state.json`. Each step is
+retried and logged; a failed GitHub deletion is kept as a pending cleanup in `state.json` and
+retried at the next start (no orphan, no silent loss).
+
+**State recovery at start:** read `state.json`, take the instance lock, list runners on GitHub for
+each connected repository, delete the stale ones carrying this instance prefix, wipe orphan slot
+directories, then start the pool. Nothing depends on a previous process being alive.
+
+**Reboot without root or systemd:** a user crontab with an `@reboot` line and a once-a-minute line
+starts `ruche run`; the instance lock makes extra starts exit at once. Ruche documents the lines
+but does not install them by itself. A session that is killed at logout is a host setting to check
+(lingering is not available without root), see the open questions.
+
+## 5. Sandbox model
+
+Goal: a workflow job (possibly from an outside contributor) must not read or alter the host user's
+files, Ruche's secrets, other slots or the runner binaries.
+Non-goals: kernel exploits, filtering of the Internet traffic of jobs (jobs need the Internet; only
+the host's loopback and local network are cut off with `pasta`, see below), CPU/RAM abuse beyond the
+limits below.
+
+Always on (structural, not settings): `--unshare-pid --unshare-ipc --unshare-uts --die-with-parent
+--new-session --clearenv`, fresh `/proc` and `/dev`, tmpfs `/dev/shm` and `/tmp`.
+
+Configurable (section 6): read-only binds (system dirs, a minimal `/etc` subset, toolchains such as
+a Node install), extra read-write binds (browser cache, a helper script the entrypoint rewrites),
+symlinks (`/bin` to `usr/bin` and so on), `PATH`, `LANG` and extra non-secret variables.
+
+Rules:
+- The runner distribution is mounted read-only. Only the slot's `home`, `tmp`, `work`, `diag` are writable.
+- `RUCHE_DATA_DIR` is never mounted as a whole: a job cannot see other slots, `state.json` or the lock.
+- The environment is cleared. Ruche's own variables (token, UI password) never reach a job. In JIT
+  mode the JIT config goes only to the runner process.
+- Startup self-test: run a trivial command in the sandbox. If user namespaces or `bwrap` are
+  unavailable, Ruche refuses to start (`RUCHE_SANDBOX=none` exists for tests and logs a loud warning).
+- Ruche never reaches inside the job's PID namespace; the watchdog works on host PIDs.
+
+Network (`RUCHE_SANDBOX_NET`):
+- `pasta`: `bwrap --unshare-net` plus `pasta` (rootless, `RUCHE_PASTA_PATH`). The job gets Internet
+  through a NAT gateway and a loopback of its own. Services listening on the host loopback, Ruche's
+  UI port included, are not reachable unless explicitly forwarded. **Recommended.**
+- `host`: the network is shared. Every service listening on the host loopback is reachable from
+  jobs, not only Ruche. Allowed, with a warning at start, when `pasta` is not available.
+- Ruche refuses to start when `pasta` is selected and the self-test (a connection from inside the
+  sandbox to the host loopback must fail, a connection to the Internet must work) does not pass.
+- Availability on a given host is not assumed: `pasta` and `slirp4netns` are not installed on the
+  current server, and installing them is outside Ruche's scope (needs the host owner's approval).
+
+Known limitations (documented, as in the prototype):
+- With `RUCHE_SANDBOX_NET=host`, loopback is reachable from jobs, **including the Ruche UI/API
+  port and any other local service**. UI authentication and per-source failure counting are
+  mandatory, and the UI should bind to loopback behind a reverse proxy.
+- In `persistent` mode the runner credential files are readable by jobs. JIT mode avoids this
+  file, but see the JIT config note in section 4.2.
+- Same-UID processes outside the sandbox can read Ruche's environment. Prefer the `*_FILE`
+  variants with a `0600` file; Ruche refuses a secret file readable by group or others.
+
+## 6. Configuration: `RUCHE_*` variables
+
+Booleans are `true` or `false`. Lists are comma-separated. Durations are in seconds.
+"Required when" is the condition under which a missing value stops startup.
+`ruche check-config` validates everything and prints the effective config with secrets redacted.
+
+An optional `RUCHE_ENV_FILE` (dotenv syntax) is read at start and on reload. Variables set in the
+real process environment win and cannot be reloaded; the others can. On reload, the whole config is
+re-validated; if invalid, the old one stays and the error is logged. Sandbox changes apply to the
+next runner start, a running job is never interrupted.
+
+### Core
+
+| Variable | Required when | Meaning |
+|---|---|---|
+| `RUCHE_ENV_FILE` | optional | Env file read at start and on reload. |
+| `RUCHE_DATA_DIR` | always | State and slot directory (section 2). |
+| `RUCHE_MODE` | always | `persistent` or `jit`. |
+| `RUCHE_LOG_LEVEL` | always | `error`, `warn`, `info`, `debug`. |
+| `RUCHE_LOG_FILE` | optional | Log file. Unset means stderr. |
+| `RUCHE_SHUTDOWN_GRACE_SECS` | always | Time given to the runner to exit on `SIGTERM` before `SIGKILL`. |
+| `RUCHE_RESTART_BACKOFF_MIN_SECS` | always | First delay before restarting a dead runner. |
+| `RUCHE_RESTART_BACKOFF_MAX_SECS` | always | Maximum delay. Backoff resets after a run longer than this. |
+
+### Runner
+
+| Variable | Required when | Meaning |
+|---|---|---|
+| `RUCHE_RUNNER_DIR` | always | Official runner distribution (configured runner in `persistent` mode, read-only template in `jit` mode). |
+| `RUCHE_RUNNER_ENTRYPOINT` | always | Start script, relative to the runner dir. |
+| `RUCHE_RUNNER_NAME_PREFIX` | `jit`, token registration | Prefix of runner names. Unique per instance. |
+| `RUCHE_RUNNER_LABELS` | `jit` | Labels sent to GitHub, including the default ones you want (to verify, see section 12). Optional otherwise. |
+| `RUCHE_RUNNER_WORKER_NAME` | watchdog on | Exact process name (`comm`, at most 15 characters) of the job process. Matched only among descendants of the supervised process. |
+| `RUCHE_RUNNER_AUTO_UPDATE` | optional | `true` enables the updater. Unset means off. |
+| `RUCHE_RUNNER_RELEASES_API_URL` | auto update | API URL of the latest runner release. |
+| `RUCHE_RUNNER_ASSET_PATTERN` | auto update | Release asset name with a `{version}` placeholder, for the host architecture. |
+| `RUCHE_RUNNER_UPDATE_INTERVAL_SECS` | auto update | Delay between release checks. |
+
+### GitHub
+
+| Variable | Required when | Meaning |
+|---|---|---|
+| `RUCHE_GITHUB_API_URL` | `jit`, UI repo list, token registration | API base URL (change for GitHub Enterprise). |
+| `RUCHE_GITHUB_WEB_URL` | token registration | Web base URL used for `config.sh --url`. |
+| `RUCHE_GITHUB_API_VERSION` | any API use | Value of the `X-GitHub-Api-Version` header. |
+| `RUCHE_GITHUB_TOKEN` or `RUCHE_GITHUB_TOKEN_FILE` | any API use | Fine-grained token (one of the two, secret). |
+| `RUCHE_GITHUB_HTTP_TIMEOUT_SECS` | any API use | Per-request timeout. |
+| `RUCHE_GITHUB_REPOS` | optional | `owner/name` list seeded into `state.json` at start. |
+| `RUCHE_GITHUB_RUNNER_GROUP_ID` | `jit` | Runner group id required by the JIT endpoint. |
+| `RUCHE_POLL_INTERVAL_SECS` | `jit` | Queued-jobs polling period. |
+| `RUCHE_IDLE_RUNNERS` | `jit` | Idle runners kept per repository (0 allowed). |
+| `RUCHE_MAX_CONCURRENT_JOBS` | `jit` | Slot cap. `persistent` mode supervises exactly one runner. |
+
+### Sandbox
+
+| Variable | Required when | Meaning |
+|---|---|---|
+| `RUCHE_SANDBOX` | always | `bwrap` or `none` (tests only). |
+| `RUCHE_BWRAP_PATH` | `bwrap` | Path of the `bwrap` executable. |
+| `RUCHE_SANDBOX_NET` | `bwrap` | `pasta` (own loopback, Internet through NAT) or `host` (shared network, warning). |
+| `RUCHE_PASTA_PATH` | `pasta` | Path of the `pasta` executable. |
+| `RUCHE_SANDBOX_RO_BINDS` | `bwrap` | Host files or dirs mounted read-only at the same path. |
+| `RUCHE_SANDBOX_RW_BINDS` | optional | Host files or dirs mounted read-write at the same path. `check-config` refuses any entry that overlaps `RUCHE_RUNNER_DIR`, `RUCHE_DATA_DIR`, the env file or a secret file (`*_FILE`), after path canonicalisation and symlink resolution, in either direction (parent or child). |
+| `RUCHE_SANDBOX_SYMLINKS` | optional | `link:target` pairs created in the sandbox root. |
+| `RUCHE_SANDBOX_PATH` | `bwrap` | `PATH` inside the sandbox. |
+| `RUCHE_SANDBOX_LANG` | optional | `LANG` inside the sandbox. |
+| `RUCHE_SANDBOX_EXTRA_ENV` | optional | `KEY=VALUE` list for the job. Not for secrets. |
+
+### Limits and watchdog
+
+| Variable | Required when | Meaning |
+|---|---|---|
+| `RUCHE_CPU_CORES` | optional | Cores allowed to the runner and its jobs, for example `2,3`. Unset means no pinning. |
+| `RUCHE_NICE` | optional | Niceness. |
+| `RUCHE_IO_PRIORITY` | optional | `idle` or `best-effort:<0-7>`. |
+| `RUCHE_JOB_MAX_SECS` | optional | Kill the slot when a job runs longer. |
+| `RUCHE_RAM_LOW_MB` | optional, with the next | Pause jobs when available RAM falls under it. |
+| `RUCHE_RAM_HIGH_MB` | optional, with the previous | Resume above it. Must be greater than low. Setting only one is an error. |
+| `RUCHE_WATCHDOG_INTERVAL_SECS` | watchdog on | Sampling period. |
+| `RUCHE_PAUSE_MAX_SECS` | optional | Resume anyway after this long, with a warning. |
+
+### Web UI and API
+
+| Variable | Required when | Meaning |
+|---|---|---|
+| `RUCHE_BIND_ADDR` | optional | `host:port`. Unset means no UI and no API. |
+| `RUCHE_UI_PASSWORD` or `RUCHE_UI_PASSWORD_FILE` | UI on | Single shared password (secret). |
+| `RUCHE_UI_ALLOW_NON_LOOPBACK` | optional | Must be `true` to bind a non-loopback address. TLS is expected from a reverse proxy. |
+| `RUCHE_UI_COOKIE_SECURE` | optional | `true` adds the `Secure` flag to the session cookie. |
+| `RUCHE_UI_SESSION_TTL_SECS` | UI on | Session lifetime. |
+| `RUCHE_UI_LOGIN_MAX_FAILURES` | UI on | Failed logins before a lock. |
+| `RUCHE_UI_LOGIN_LOCK_SECS` | UI on | Lock duration. |
+| `RUCHE_UI_SSE_KEEPALIVE_SECS` | UI on | Heartbeat period of the live update stream. |
+| `RUCHE_LOG_BUFFER_LINES` | UI on | Runner log lines kept in memory per slot for the UI. |
+
+### Test only (never read by the binary)
+
+| Variable | Meaning |
+|---|---|
+| `RUCHE_TEST_GITHUB_TOKEN` | Token for the opt-in real-API tests, from the secret store, never committed. |
+| `RUCHE_TEST_GITHUB_REPO` | `owner/name` of a throwaway repository for those tests. |
+
+## 7. Web UI and HTTP routes
+
+Server-rendered HTML (maud), enhanced with the vendored htmx. No external script, font or CDN,
+strict `Content-Security-Policy` (`default-src 'self'`, no inline script). One binary, no build
+step for the front end. Live updates use Server-Sent Events.
+
+Auth and CSRF:
+- `POST /login` checks the password in constant time and sets a random session cookie (`HttpOnly`,
+  `SameSite=Strict`, `Secure` when configured, in-memory session store, TTL from config).
+- Failed logins are counted **per source address** with a growing delay, so one source cannot lock
+  the admin out; a global ceiling (`RUCHE_UI_LOGIN_MAX_FAILURES` within `RUCHE_UI_LOGIN_LOCK_SECS`)
+  answers 429 to every source. With `RUCHE_SANDBOX_NET=host`, jobs can reach the port, see section 5.
+- Every state-changing request needs the per-session CSRF token (header sent by htmx, or hidden
+  form field) and a matching `Origin`; otherwise 403. `GET` never changes state.
+- All routes except `GET /health` and the login page need a session.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /health` | Liveness, no detail: `ok`. |
+| `GET /login`, `POST /login`, `POST /logout` | Login form, session start, session end. |
+| `GET /` | Dashboard: your repositories (connected or not), slot states, memory. First paint without JS. |
+| `GET /repos` | Fragment: repository list from GitHub (cached, conditional requests), with *Connect* / *Disconnect*. |
+| `POST /repos/{owner}/{name}/connect` | Connect a repository (section 4.3). Returns the updated row. |
+| `POST /repos/{owner}/{name}/disconnect` | Disconnect and clean GitHub and disk. Returns the updated row. |
+| `GET /slots` | Fragment: slots with state (`starting`, `idle`, `busy`, `paused`, `stopping`, `failed`), start time, restart count, last exit code. |
+| `POST /slots/{id}/restart` | Restart a slot (409 while a job runs unless forced). |
+| `GET /slots/{id}/logs` | Last runner output lines as escaped text (untrusted data). |
+| `GET /events` | SSE stream of slot, repository and memory changes, with a heartbeat. |
+| `GET /config` | Effective config; secrets shown only as `set` or `unset`. |
+| `POST /reload` | Same as `SIGHUP`. Shows validation errors if the new config is invalid. |
+
+Errors are a plain page or fragment with the right status (400, 401, 403, 404, 409, 429, 503), never
+a stack trace or a secret. A read-only JSON `GET /api/v1/status` may be added in M5 for monitoring.
+
+## 8. Threat model and security checklist
+
+Assets: the GitHub token, the UI password, the host user's files, other repositories' code and
+secrets visible to jobs, the repository settings reachable through the token.
+
+| Threat | Mitigation |
+|---|---|
+| Malicious workflow (outside contributor, compromised dependency) reads host files | `bwrap` with read-only system, cleared env, only slot dirs writable (section 5). |
+| Job reads Ruche's secrets | Not in the job env; data dir not mounted; secrets only in Ruche's memory or `0600` files outside every mount; `check-config` refuses overlapping writable binds. |
+| Job reaches the UI or other local services | `RUCHE_SANDBOX_NET=pasta` (own loopback). With `host`, auth and per-source throttling. |
+| Job steals the JIT config | Assumed readable; single use, runner deleted after its job; tested. |
+| Job tampers with the runner or next jobs | Runner dir read-only; slot dirs wiped after every JIT job. |
+| Job exhausts RAM or CPU | Pinning, nice, RAM watchdog (pause), job time limit. |
+| Attacker on the network guesses the UI password | Bind to loopback by default, `RUCHE_UI_ALLOW_NON_LOOPBACK` explicit, throttling, TLS expected from a reverse proxy, `Secure` cookie. |
+| CSRF or clickjacking against the UI | Session token, `Origin` check, `SameSite=Strict`, CSP with `frame-ancestors 'none'`. |
+| XSS through runner logs or repository names | maud escapes by default; logs shown as text; no inline script. |
+| Secret leaks in logs, errors or git | `Secret` type, redaction, error scrubbing, local scan (section 10), no secret on disk. |
+| Compromised runner release | The SHA-256 comes from the same source as the archive (release notes): it detects corruption, **not a compromised release**. Updates are opt-in and the limit is documented. |
+| Over-wide token | Fine-grained token limited to managed repositories, `_FILE` in production, documented. |
+| Orphan runners on GitHub after a crash | Pending-cleanup list in `state.json`, reconciliation at start. |
+
+Out of scope: kernel or `bwrap` vulnerabilities, a hostile host owner, organisation-level runners.
+
+Checklist:
+- Secrets: `Secret` type, `_FILE` variants with permission check, redaction of known secret values
+  in every log line and error; HTTP client errors scrubbed of the `Authorization` header.
+- JIT config and registration token: memory and child environment only, never argv, never disk.
+- Signals go only to PIDs Ruche spawned (and their descendants).
+- Release archives: SHA-256 must appear in the release notes, otherwise abort and keep the old version.
+- Ruche never prints the content of the env file; `check-config` prints names and redacted values.
+
+## 9. GitHub API used
+
+All calls carry `Authorization`, `Accept: application/vnd.github+json` and the
+`X-GitHub-Api-Version` header from config, use ETags and honour rate-limit headers. Paths are
+relative to `RUCHE_GITHUB_API_URL`.
+
+| Purpose | Call | Permission (fine-grained token) |
+|---|---|---|
+| List repositories the token can see (M2) | `GET /user/repos` (paginated) | Metadata: read |
+| Create a JIT runner config (M3) | `POST /repos/{o}/{r}/actions/runners/generate-jitconfig` | Administration: write |
+| List runners, find stale ones (M3) | `GET /repos/{o}/{r}/actions/runners` | Administration: read |
+| Delete a runner (M3) | `DELETE /repos/{o}/{r}/actions/runners/{id}` | Administration: write |
+| See queued jobs (M3) | `GET /repos/{o}/{r}/actions/runs?status=queued`, then `GET .../runs/{id}/jobs` | Actions: read |
+| Registration token, `persistent` mode only (M4) | `POST /repos/{o}/{r}/actions/runners/registration-token` | Administration: write |
+| Runner release, auto update only (M5) | `GET RUCHE_RUNNER_RELEASES_API_URL` | none |
+
+To verify with the real API: exact JIT body (`labels`, `runner_group_id`, `work_folder`), whether
+default labels are added, and the behaviour of repositories that belong to an organisation.
+
+## 10. Testing and checks
+
+- Run the tests of the module you work on: `mkdir -p .tmp && TMPDIR="$PWD/.tmp" cargo test <module>`.
+  **Never the whole suite in a loop**: the full suite runs once before a PR. Build with
+  `-j 2`, at most 2 heavy jobs at once.
+- All temp dirs come from one helper (`testutil::TempDir`) that deletes them on drop; `.tmp` is
+  emptied at the end of a session.
+- Process tests use a fake runner and fake worker: a throwaway script or binary with an exact,
+  unique name, started by the test itself. Matching is by exact name among descendants of a PID the
+  test spawned, never `-f`, never `pkill`. A test never signals a process it did not start.
+- Pure logic is unit tested: config validation (including bind overlaps), `bwrap` argument builder
+  (snapshot), watchdog state machine (fake meminfo values), backoff, checksum verification, CSRF
+  and auth, route handlers.
+- GitHub client tests run against a local mock server on an ephemeral port. Real-API tests are
+  `#[ignore]`d, need `RUCHE_TEST_GITHUB_TOKEN` (obtained through the secret store, never in a chat
+  or a file) and the maintainer's approval before running against any repository.
+- Memory budget test: start the binary with the UI and one idle fake runner, read `VmRSS`, fail
+  above the budget of section 0. First-page time is measured on a local request.
+- **No CI for now** (maintainer decision). The gate is `scripts/check.sh`, run locally before each
+  PR, and its output is pasted in the PR as proof. It runs `cargo fmt --check`,
+  `cargo clippy -- -D warnings`, `cargo test` (once, not in a loop), and three repository checks:
+  1. **Hardcode check** over `src/`: absolute paths, URLs, IPv4, port numbers, token-like strings.
+  2. **Env doc check**: the set of `RUCHE_*` names in the source equals the set in `.env.example`.
+  3. **Privacy check**: no e-mail address, home-directory path or agent/internal id pattern anywhere
+     in tracked files. Secret-pattern scan on the diff.
+- **Later:** CI will run on Ruche's own deployment (Ruche supervising the runner that builds
+  Ruche). Until then no workflow file is added and no hosted runner is used. The checks are written
+  as a script so they move into a workflow unchanged.
+
+## 11. Milestones
+
+One milestone = one draft PR, then Ready for review, then review by the reviewer, then the
+maintainer. No merge, release or publication without the maintainer's approval. Milestones follow
+the maintainer's order (UI first); inside each one, steps are small commits.
+
+| M | Content | Done when |
+|---|---|---|
+| M0 | This `SPEC.md` and `.env.example`. | Spec approved by the maintainer. **Stop here: no code before.** |
+| M1 | Cargo skeleton, `config` + `secret` + `check-config` (required/optional, env file, `*_FILE`, redaction, bind-overlap refusal), `testutil::TempDir`, `scripts/check.sh` (local gate, no CI), minimal axum server with `/health`, `/login`, CSRF, CSP. Choice of HTTP client crate by measurement. | A missing required variable gives a clear error naming it; `scripts/check.sh` output in the PR (fmt, clippy, tests, three repository checks); RSS and binary size measured and recorded. |
+| M2 | `github` client (auth, ETag, rate limits, error scrubbing) and the repository list page. | With a real read-only token (approved): your repositories appear on the first page in under 1 s from cache; mock-server tests. |
+| M3 | Connect / disconnect: JIT config, `pool`, `store`, one runner per job, cleanup of GitHub and disk, pending-cleanup retry, sandbox argument builder (pure function, so no job ever runs unsandboxed), JIT config readability test. | On a throwaway repository (approved): click *Connect*, runner online in under 1 min, a workflow runs, *Disconnect* leaves nothing on GitHub or disk. |
+| M4 | Supervision and resilience: `supervisor` (restart with backoff, graceful stop, instance lock), `limits`, `watchdog` (pause/resume with hysteresis), `RUCHE_SANDBOX_NET=pasta`, reload (`SIGHUP`), state recovery at start, reboot lines documented, `persistent` mode for an existing runner. | Kill and reboot scenarios pass; fake worker paused and resumed, nothing else touched; state recovered. |
+| M5 | Hardening, docs, optional runner updater, SSE polish, security review of section 8, memory and speed checks. Release only with the maintainer's approval. | Checklist ticked, acceptance criteria of section 0 each proven. |
+
+Note on order: M3 includes the sandbox argument builder (small) so that the first real end-to-end
+run is already sandboxed; M4 adds the rest of the supervision.
+
+## 12. Open questions and points to verify
+
+Decisions by the maintainer (recorded as given):
+- The five original questions: yes (no hidden defaults with values only in `.env.example`; reload =
+  re-read config and apply at next runner start without ever interrupting a job; one shared UI
+  password; repository-level runners only; dependencies).
+- **Stack, explicit decision:** axum + tokio + htmx, with maud and SSE; the 30 MB memory budget is
+  measured from M1. This replaces the first stack (threads, `ureq`, `tiny_http`).
+- **Network isolation from the first phase:** `RUCHE_SANDBOX_NET=host|pasta` and `RUCHE_PASTA_PATH`.
+- **`pasta`: yes, to be installed on the server before M4.** It needs administrator rights, so the
+  maintainer runs it (Ruche's developer installs nothing). Source: the `passt` package of the
+  distribution (`pasta` ships in it; check with `command -v pasta` and set `RUCHE_PASTA_PATH`).
+  The exact command for the host is given to the maintainer when M4 starts.
+- JIT config assumed readable by jobs until a test proves otherwise; refusal of overlapping writable
+  binds; documented token scope and SHA-256 limit.
+- **No CI for now** (CI later on Ruche's own deployment); the local `scripts/check.sh` is the gate.
+
+Still open, each before the milestone that needs it:
+1. **Reboot survival (M4).** User crontab `@reboot` plus a once-a-minute line; does the host keep
+   user processes alive after logout?
+2. **Real tests (M2, M3).** Which throwaway repository and which token (requested through the secret
+   store, never in a chat)?
+
+To verify during implementation (not assumed):
+- Whether the JIT endpoint adds the default labels (`self-hosted`, OS, architecture) or needs them listed.
+- Whether the runner accepts the JIT config on an inherited descriptor, and what a job can read of it.
+- That a read-only runner directory works with writable bind mounts for `_work` and `_diag`, and whether to start `Runner.Listener` directly instead of the wrapper script.
+- How the runner behaves when it wants to self-update inside the read-only sandbox.
+- Idle RSS of the chosen stack against the 30 MB budget.
