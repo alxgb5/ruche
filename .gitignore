@@ -1,4 +1,3 @@
-# Rust
 /target
 **/*.rs.bk
 
@@ -10,6 +9,9 @@
 # Runtime data
 /data
 *.log
+
+# Local scratch space for tests
+/.tmp
 
 # Editors
 .idea/

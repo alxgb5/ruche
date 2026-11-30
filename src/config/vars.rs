@@ -1,0 +1,135 @@
+//! Names of every `RUCHE_*` variable. Documented in `.env.example` and `SPEC.md` section 6.
+
+pub const ENV_FILE: &str = "RUCHE_ENV_FILE";
+pub const DATA_DIR: &str = "RUCHE_DATA_DIR";
+pub const MODE: &str = "RUCHE_MODE";
+pub const LOG_LEVEL: &str = "RUCHE_LOG_LEVEL";
+pub const LOG_FILE: &str = "RUCHE_LOG_FILE";
+pub const SHUTDOWN_GRACE_SECS: &str = "RUCHE_SHUTDOWN_GRACE_SECS";
+pub const RESTART_BACKOFF_MIN_SECS: &str = "RUCHE_RESTART_BACKOFF_MIN_SECS";
+pub const RESTART_BACKOFF_MAX_SECS: &str = "RUCHE_RESTART_BACKOFF_MAX_SECS";
+
+pub const RUNNER_DIR: &str = "RUCHE_RUNNER_DIR";
+pub const RUNNER_ENTRYPOINT: &str = "RUCHE_RUNNER_ENTRYPOINT";
+pub const RUNNER_NAME_PREFIX: &str = "RUCHE_RUNNER_NAME_PREFIX";
+pub const RUNNER_LABELS: &str = "RUCHE_RUNNER_LABELS";
+pub const RUNNER_WORKER_NAME: &str = "RUCHE_RUNNER_WORKER_NAME";
+pub const RUNNER_AUTO_UPDATE: &str = "RUCHE_RUNNER_AUTO_UPDATE";
+pub const RUNNER_RELEASES_API_URL: &str = "RUCHE_RUNNER_RELEASES_API_URL";
+pub const RUNNER_ASSET_PATTERN: &str = "RUCHE_RUNNER_ASSET_PATTERN";
+pub const RUNNER_UPDATE_INTERVAL_SECS: &str = "RUCHE_RUNNER_UPDATE_INTERVAL_SECS";
+
+pub const GITHUB_API_URL: &str = "RUCHE_GITHUB_API_URL";
+pub const GITHUB_WEB_URL: &str = "RUCHE_GITHUB_WEB_URL";
+pub const GITHUB_API_VERSION: &str = "RUCHE_GITHUB_API_VERSION";
+pub const GITHUB_TOKEN: &str = "RUCHE_GITHUB_TOKEN";
+pub const GITHUB_TOKEN_FILE: &str = "RUCHE_GITHUB_TOKEN_FILE";
+pub const GITHUB_HTTP_TIMEOUT_SECS: &str = "RUCHE_GITHUB_HTTP_TIMEOUT_SECS";
+pub const GITHUB_REPOS: &str = "RUCHE_GITHUB_REPOS";
+pub const GITHUB_RUNNER_GROUP_ID: &str = "RUCHE_GITHUB_RUNNER_GROUP_ID";
+pub const POLL_INTERVAL_SECS: &str = "RUCHE_POLL_INTERVAL_SECS";
+pub const IDLE_RUNNERS: &str = "RUCHE_IDLE_RUNNERS";
+pub const MAX_CONCURRENT_JOBS: &str = "RUCHE_MAX_CONCURRENT_JOBS";
+
+pub const SANDBOX: &str = "RUCHE_SANDBOX";
+pub const BWRAP_PATH: &str = "RUCHE_BWRAP_PATH";
+pub const SANDBOX_NET: &str = "RUCHE_SANDBOX_NET";
+pub const PASTA_PATH: &str = "RUCHE_PASTA_PATH";
+pub const SANDBOX_RO_BINDS: &str = "RUCHE_SANDBOX_RO_BINDS";
+pub const SANDBOX_RW_BINDS: &str = "RUCHE_SANDBOX_RW_BINDS";
+pub const SANDBOX_SYMLINKS: &str = "RUCHE_SANDBOX_SYMLINKS";
+pub const SANDBOX_PATH: &str = "RUCHE_SANDBOX_PATH";
+pub const SANDBOX_LANG: &str = "RUCHE_SANDBOX_LANG";
+pub const SANDBOX_EXTRA_ENV: &str = "RUCHE_SANDBOX_EXTRA_ENV";
+
+pub const CPU_CORES: &str = "RUCHE_CPU_CORES";
+pub const NICE: &str = "RUCHE_NICE";
+pub const IO_PRIORITY: &str = "RUCHE_IO_PRIORITY";
+pub const JOB_MAX_SECS: &str = "RUCHE_JOB_MAX_SECS";
+pub const RAM_LOW_MB: &str = "RUCHE_RAM_LOW_MB";
+pub const RAM_HIGH_MB: &str = "RUCHE_RAM_HIGH_MB";
+pub const WATCHDOG_INTERVAL_SECS: &str = "RUCHE_WATCHDOG_INTERVAL_SECS";
+pub const PAUSE_MAX_SECS: &str = "RUCHE_PAUSE_MAX_SECS";
+
+pub const BIND_ADDR: &str = "RUCHE_BIND_ADDR";
+pub const UI_PASSWORD: &str = "RUCHE_UI_PASSWORD";
+pub const UI_PASSWORD_FILE: &str = "RUCHE_UI_PASSWORD_FILE";
+pub const UI_ALLOW_NON_LOOPBACK: &str = "RUCHE_UI_ALLOW_NON_LOOPBACK";
+pub const UI_COOKIE_SECURE: &str = "RUCHE_UI_COOKIE_SECURE";
+pub const UI_SESSION_TTL_SECS: &str = "RUCHE_UI_SESSION_TTL_SECS";
+pub const UI_LOGIN_MAX_FAILURES: &str = "RUCHE_UI_LOGIN_MAX_FAILURES";
+pub const UI_LOGIN_LOCK_SECS: &str = "RUCHE_UI_LOGIN_LOCK_SECS";
+pub const UI_SSE_KEEPALIVE_SECS: &str = "RUCHE_UI_SSE_KEEPALIVE_SECS";
+pub const LOG_BUFFER_LINES: &str = "RUCHE_LOG_BUFFER_LINES";
+
+/// Every variable the binary reads, in documentation order.
+pub const ALL: &[&str] = &[
+    ENV_FILE,
+    DATA_DIR,
+    MODE,
+    LOG_LEVEL,
+    LOG_FILE,
+    SHUTDOWN_GRACE_SECS,
+    RESTART_BACKOFF_MIN_SECS,
+    RESTART_BACKOFF_MAX_SECS,
+    RUNNER_DIR,
+    RUNNER_ENTRYPOINT,
+    RUNNER_NAME_PREFIX,
+    RUNNER_LABELS,
+    RUNNER_WORKER_NAME,
+    RUNNER_AUTO_UPDATE,
+    RUNNER_RELEASES_API_URL,
+    RUNNER_ASSET_PATTERN,
+    RUNNER_UPDATE_INTERVAL_SECS,
+    GITHUB_API_URL,
+    GITHUB_WEB_URL,
+    GITHUB_API_VERSION,
+    GITHUB_TOKEN,
+    GITHUB_TOKEN_FILE,
+    GITHUB_HTTP_TIMEOUT_SECS,
+    GITHUB_REPOS,
+    GITHUB_RUNNER_GROUP_ID,
+    POLL_INTERVAL_SECS,
+    IDLE_RUNNERS,
+    MAX_CONCURRENT_JOBS,
+    SANDBOX,
+    BWRAP_PATH,
+    SANDBOX_NET,
+    PASTA_PATH,
+    SANDBOX_RO_BINDS,
+    SANDBOX_RW_BINDS,
+    SANDBOX_SYMLINKS,
+    SANDBOX_PATH,
+    SANDBOX_LANG,
+    SANDBOX_EXTRA_ENV,
+    CPU_CORES,
+    NICE,
+    IO_PRIORITY,
+    JOB_MAX_SECS,
+    RAM_LOW_MB,
+    RAM_HIGH_MB,
+    WATCHDOG_INTERVAL_SECS,
+    PAUSE_MAX_SECS,
+    BIND_ADDR,
+    UI_PASSWORD,
+    UI_PASSWORD_FILE,
+    UI_ALLOW_NON_LOOPBACK,
+    UI_COOKIE_SECURE,
+    UI_SESSION_TTL_SECS,
+    UI_LOGIN_MAX_FAILURES,
+    UI_LOGIN_LOCK_SECS,
+    UI_SSE_KEEPALIVE_SECS,
+    LOG_BUFFER_LINES,
+];
+
+/// Variables whose value is a secret: shown as `set` or `unset`, never printed.
+pub const SECRETS: &[&str] = &[GITHUB_TOKEN, UI_PASSWORD];
+
+/// Variables whose value is a list of `KEY=VALUE`: only the keys are printed.
+pub const KEY_VALUE_LISTS: &[&str] = &[SANDBOX_EXTRA_ENV];
+
+/// Prefix of the variables that only tests read. The binary ignores them.
+pub const TEST_PREFIX: &str = "RUCHE_TEST_";
+
+/// Prefix of every variable of the project.
+pub const PREFIX: &str = "RUCHE_";

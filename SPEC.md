@@ -1,6 +1,6 @@
 # Ruche specification
 
-Status: draft for review (milestone M0). Nothing described here is implemented yet.
+Status: M0 approved. M1 (skeleton, configuration, minimal web server) is implemented; everything else described here is not yet.
 
 Ruche is one small Rust binary that supervises **self-hosted GitHub Actions runners**. It keeps the
 official runner binary, registers runners through the GitHub API, runs each runner in a
@@ -85,7 +85,7 @@ flowchart LR
 
 Stack (final crate versions and features chosen in M1 with the size and RAM budget of section 0):
 - `tokio` with a small runtime (current-thread for I/O, blocking work on a tiny pool), `axum`.
-- `reqwest` with rustls and no default features (or `octocrab` if it measures smaller; decided in M1 by measuring RSS and binary size).
+- `reqwest` with rustls and no default features, chosen in M1 by measurement (`docs/measurements.md`).
 - `maud` for HTML templates (compile-time, no template files), `htmx` vendored into the binary
   (MIT, no CDN, no external request), SSE for live updates (slot states, logs, memory).
 - `serde`/`serde_json`, `libc` or `nix` for signals and process groups.
@@ -352,11 +352,16 @@ step for the front end. Live updates use Server-Sent Events.
 Auth and CSRF:
 - `POST /login` checks the password in constant time and sets a random session cookie (`HttpOnly`,
   `SameSite=Strict`, `Secure` when configured, in-memory session store, TTL from config).
-- Failed logins are counted **per source address** with a growing delay, so one source cannot lock
-  the admin out; a global ceiling (`RUCHE_UI_LOGIN_MAX_FAILURES` within `RUCHE_UI_LOGIN_LOCK_SECS`)
-  answers 429 to every source. With `RUCHE_SANDBOX_NET=host`, jobs can reach the port, see section 5.
+- Failed logins are counted **per source address**. After each failure the source waits longer,
+  up to `RUCHE_UI_LOGIN_LOCK_SECS` once it reached `RUCHE_UI_LOGIN_MAX_FAILURES` failures; the
+  others are not affected, so one source cannot lock the admin out. A global lock (everybody gets
+  429 for `RUCHE_UI_LOGIN_LOCK_SECS`) starts only when `RUCHE_UI_LOGIN_MAX_FAILURES` **distinct**
+  sources failed within that time, which looks like a distributed guessing attempt. With `RUCHE_SANDBOX_NET=host`, jobs can reach the port, see section 5.
 - Every state-changing request needs the per-session CSRF token (header sent by htmx, or hidden
   form field) and a matching `Origin`; otherwise 403. `GET` never changes state.
+- The `Origin` check compares with the `Host` header: behind a reverse proxy, forward `Host` unchanged.
+  Failed logins are counted per peer address, which is the proxy's address in that setup (documented
+  limit, header trust is not implemented).
 - All routes except `GET /health` and the login page need a session.
 
 | Method and path | Purpose |
@@ -443,13 +448,16 @@ default labels are added, and the behaviour of repositories that belong to an or
 - GitHub client tests run against a local mock server on an ephemeral port. Real-API tests are
   `#[ignore]`d, need `RUCHE_TEST_GITHUB_TOKEN` (obtained through the secret store, never in a chat
   or a file) and the maintainer's approval before running against any repository.
-- Memory budget test: start the binary with the UI and one idle fake runner, read `VmRSS`, fail
-  above the budget of section 0. First-page time is measured on a local request.
+- Memory budget test (`scripts/check-rss.sh`): start the release binary with the UI on, do a login,
+  read `VmRSS`, fail above the budget of section 0. It also times the first page, stops the process
+  it started with `SIGTERM` and checks the exit code and that no secret reached the logs. In M1 no
+  runner is supervised yet; the figure is re-measured with one idle runner from M4.
 - **No CI for now** (maintainer decision). The gate is `scripts/check.sh`, run locally before each
   PR, and its output is pasted in the PR as proof. It runs `cargo fmt --check`,
   `cargo clippy -- -D warnings`, `cargo test` (once, not in a loop), and three repository checks:
   1. **Hardcode check** over `src/`: absolute paths, URLs, IPv4, port numbers, token-like strings.
-  2. **Env doc check**: the set of `RUCHE_*` names in the source equals the set in `.env.example`.
+  2. **Env doc check**: the set of `RUCHE_*` names read by the source, the set in `.env.example` and the
+     set described in this file are the same (`RUCHE_TEST_*` names are documented but not read).
   3. **Privacy check**: no e-mail address, home-directory path or agent/internal id pattern anywhere
      in tracked files. Secret-pattern scan on the diff.
 - **Later:** CI will run on Ruche's own deployment (Ruche supervising the runner that builds
