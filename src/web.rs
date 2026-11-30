@@ -90,16 +90,20 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Address used to count failed logins. It is the peer address, except when the peer is a
-/// configured trusted proxy: then it is the LAST address of `X-Forwarded-For`, the one that the
-/// proxy itself appended. Earlier entries are written by the client and never trusted.
+/// configured trusted proxy: then it is the LAST address of the LAST `X-Forwarded-For` line, the one
+/// that the proxy itself appended. Earlier entries are written by the client and never trusted.
 /// Limit: with `RUCHE_SANDBOX_NET=host` a job can reach the port from the same loopback address as
 /// a proxy running on this host, and then forge this header (see `SPEC.md` section 7).
 fn source_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpAddr]) -> IpAddr {
     if !trusted.contains(&peer) {
         return peer;
     }
+    // A proxy may add its own header line instead of extending the client's: the last line is
+    // the proxy's, and inside it the last address.
     headers
-        .get(FORWARDED_FOR)
+        .get_all(FORWARDED_FOR)
+        .iter()
+        .next_back()
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.rsplit(',').next())
         .and_then(|last| last.trim().parse::<IpAddr>().ok())
