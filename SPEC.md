@@ -440,15 +440,16 @@ default labels are added, and the behaviour of repositories that belong to an or
   or a file) and the maintainer's approval before running against any repository.
 - Memory budget test: start the binary with the UI and one idle fake runner, read `VmRSS`, fail
   above the budget of section 0. First-page time is measured on a local request.
-- Checks that fail the build (also runnable locally with `scripts/check.sh`, so the project does not
-  depend on any CI provider): `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, and
+- **No CI for now** (maintainer decision). The gate is `scripts/check.sh`, run locally before each
+  PR, and its output is pasted in the PR as proof. It runs `cargo fmt --check`,
+  `cargo clippy -- -D warnings`, `cargo test` (once, not in a loop), and three repository checks:
   1. **Hardcode check** over `src/`: absolute paths, URLs, IPv4, port numbers, token-like strings.
   2. **Env doc check**: the set of `RUCHE_*` names in the source equals the set in `.env.example`.
   3. **Privacy check**: no e-mail address, home-directory path or agent/internal id pattern anywhere
      in tracked files. Secret-pattern scan on the diff.
-- **Where CI runs is an open decision** (section 12): the GitHub-hosted runners are unavailable
-  while the account quota is exhausted. Until it is decided, the checks run locally with
-  `scripts/check.sh` and the PR says so.
+- **Later:** CI will run on Ruche's own deployment (Ruche supervising the runner that builds
+  Ruche). Until then no workflow file is added and no hosted runner is used. The checks are written
+  as a script so they move into a workflow unchanged.
 
 ## 11. Milestones
 
@@ -459,7 +460,7 @@ the maintainer's order (UI first); inside each one, steps are small commits.
 | M | Content | Done when |
 |---|---|---|
 | M0 | This `SPEC.md` and `.env.example`. | Spec approved by the maintainer. **Stop here: no code before.** |
-| M1 | Cargo skeleton, `config` + `secret` + `check-config` (required/optional, env file, `*_FILE`, redaction, bind-overlap refusal), `testutil::TempDir`, `scripts/check.sh` and CI, minimal axum server with `/health`, `/login`, CSRF, CSP. Choice of HTTP client crate by measurement. | A missing required variable gives a clear error naming it; check script green; RSS and binary size measured and recorded. |
+| M1 | Cargo skeleton, `config` + `secret` + `check-config` (required/optional, env file, `*_FILE`, redaction, bind-overlap refusal), `testutil::TempDir`, `scripts/check.sh` (local gate, no CI), minimal axum server with `/health`, `/login`, CSRF, CSP. Choice of HTTP client crate by measurement. | A missing required variable gives a clear error naming it; `scripts/check.sh` output in the PR (fmt, clippy, tests, three repository checks); RSS and binary size measured and recorded. |
 | M2 | `github` client (auth, ETag, rate limits, error scrubbing) and the repository list page. | With a real read-only token (approved): your repositories appear on the first page in under 1 s from cache; mock-server tests. |
 | M3 | Connect / disconnect: JIT config, `pool`, `store`, one runner per job, cleanup of GitHub and disk, pending-cleanup retry, sandbox argument builder (pure function, so no job ever runs unsandboxed), JIT config readability test. | On a throwaway repository (approved): click *Connect*, runner online in under 1 min, a workflow runs, *Disconnect* leaves nothing on GitHub or disk. |
 | M4 | Supervision and resilience: `supervisor` (restart with backoff, graceful stop, instance lock), `limits`, `watchdog` (pause/resume with hysteresis), `RUCHE_SANDBOX_NET=pasta`, reload (`SIGHUP`), state recovery at start, reboot lines documented, `persistent` mode for an existing runner. | Kill and reboot scenarios pass; fake worker paused and resumed, nothing else touched; state recovered. |
@@ -470,20 +471,21 @@ run is already sandboxed; M4 adds the rest of the supervision.
 
 ## 12. Open questions and points to verify
 
-Reviewer answers on the first round (all yes): no hidden defaults (values only in `.env.example`),
-reload = re-read config and apply at next runner start without ever interrupting a job, single
-shared password, repository-level runners only. The reviewer's condition on the single password is
-the network isolation of section 5. The stack question is settled by the maintainer's choice
-(axum, tokio, maud, htmx, SSE), under the 30 MB budget.
+Decided by the maintainer on the first review: all five original questions answered yes (no
+hidden defaults with values only in `.env.example`; reload = re-read config and apply at next
+runner start without ever interrupting a job; one shared UI password; repository-level runners
+only; stack settled as axum, tokio, maud, htmx, SSE under the 30 MB budget). Also accepted: network
+isolation from the first phase, JIT config assumed readable by jobs until a test proves otherwise,
+refusal of overlapping writable binds, documented token scope and SHA-256 limit, and **no CI for
+now** (CI later on Ruche's own deployment).
 
-For the maintainer:
-1. **CI location.** The hosted runners are out of quota. Restore the quota, or run Ruche's CI on a
-   self-hosted runner registered for this repository? Until then, `scripts/check.sh` is the gate.
-2. **Network isolation.** `pasta` is not installed on the current server. Install it (outside my
-   workspace, needs approval), or accept `RUCHE_SANDBOX_NET=host` with its warning for now?
-3. **Reboot survival.** Is a user crontab (`@reboot` plus a once-a-minute line) acceptable, and does
-   the host keep user processes alive after logout?
-4. **Real tests.** Which throwaway repository and token may be used in M2 and M3?
+Still to settle, each before the milestone that needs it:
+1. **Network isolation tool.** `pasta` is not installed on the current server and installing it is
+   outside my workspace: needs the host owner's approval before M4. Until then `host` with its warning.
+2. **Reboot survival (M4).** User crontab `@reboot` plus a once-a-minute line; does the host keep
+   user processes alive after logout?
+3. **Real tests (M2, M3).** Which throwaway repository and which token (requested through the secret
+   store, never in a chat)?
 
 To verify during implementation (not assumed):
 - Whether the JIT endpoint adds the default labels (`self-hosted`, OS, architecture) or needs them listed.
