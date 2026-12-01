@@ -14,6 +14,29 @@ use std::time::Duration;
 /// history cache, requests to this site only.
 const HTMX_CONFIG: &str = r#"{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0,"selfRequestsOnly":true}"#;
 
+/// The mark: a hexagon (a honeycomb cell), drawn for Ruche.
+fn brand() -> Markup {
+    html! {
+        svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" { path d="M12 2 21 7v10l-9 5-9-5V7z" {} }
+        "Ruche"
+    }
+}
+
+/// The bar of the signed-in pages.
+fn topbar(csrf: &str) -> Markup {
+    html! {
+        header {
+            h1 { a href="/" { (brand()) } }
+            a href="/settings" { "Settings" }
+            a href="/config" { "Configuration" }
+            form method="post" action="/logout" {
+                input type="hidden" name="csrf" value=(csrf);
+                button type="submit" { "Sign out" }
+            }
+        }
+    }
+}
+
 fn layout(title: &str, refresh: Option<Duration>, live: bool, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
@@ -44,14 +67,14 @@ pub fn login(notice: Option<&str>) -> Markup {
         false,
         html! {
             main class="narrow" {
-                h1 { "Ruche" }
+                h1 { (brand()) }
                 @if let Some(text) = notice {
                     p class="notice" role="alert" { (text) }
                 }
                 form method="post" action="/login" {
                     label for="password" { "Password" }
                     input id="password" name="password" type="password" autocomplete="current-password" required autofocus;
-                    button type="submit" { "Sign in" }
+                    button type="submit" class="primary" { "Sign in" }
                 }
             }
         },
@@ -70,15 +93,7 @@ pub fn dashboard(csrf: &str, mode: Mode, refresh: Option<Duration>, live_part: M
         refresh,
         true,
         html! {
-            header {
-                h1 { "Ruche" }
-                a href="/settings" { "Settings" }
-                a href="/config" { "Configuration" }
-                form method="post" action="/logout" {
-                    input type="hidden" name="csrf" value=(csrf);
-                    button type="submit" { "Sign out" }
-                }
-            }
+            (topbar(csrf))
             main {
                 p class="muted" { "Version " (env!("CARGO_PKG_VERSION")) ", mode " (mode_label) "." }
                 div id="live" hx-get="/live" hx-trigger="ruche:changed from:body" hx-swap="innerHTML" {
@@ -155,7 +170,7 @@ fn github_section(csrf: &str, g: &ghauth::View, suggested_name: &str) -> Markup 
                     input id="app-name" name="name" type="text" value=(suggested_name) maxlength="34" required;
                     label for="app-org" { "Organization (empty for your personal account)" }
                     input id="app-org" name="org" type="text" maxlength="64" autocomplete="off";
-                    button type="submit" { "Create my GitHub App" }
+                    button type="submit" class="primary" { "Create my GitHub App" }
                 }
             } @else if !g.connected {
                 p {
@@ -165,7 +180,7 @@ fn github_section(csrf: &str, g: &ghauth::View, suggested_name: &str) -> Markup 
                 }
                 form method="post" action="/github/connect" {
                     input type="hidden" name="csrf" value=(csrf);
-                    button type="submit" { "Connect GitHub" }
+                    button type="submit" class="primary" { "Connect GitHub" }
                 }
             } @else {
                 p {
@@ -175,7 +190,7 @@ fn github_section(csrf: &str, g: &ghauth::View, suggested_name: &str) -> Markup 
                 }
                 form method="post" action="/github/disconnect" {
                     input type="hidden" name="csrf" value=(csrf);
-                    button type="submit" { "Disconnect GitHub" }
+                    button type="submit" class="danger" { "Disconnect GitHub" }
                 }
             }
             @if g.app_slug.is_some() {
@@ -186,7 +201,7 @@ fn github_section(csrf: &str, g: &ghauth::View, suggested_name: &str) -> Markup 
                 @if !g.app_from_env {
                     form method="post" action="/github/app/forget" {
                         input type="hidden" name="csrf" value=(csrf);
-                        button type="submit" class="small" { "Forget this App" }
+                        button type="submit" class="small danger" { "Forget this App" }
                     }
                 }
             }
@@ -230,7 +245,7 @@ pub fn setup(notice: Option<&str>, min_chars: Option<usize>, insecure: bool) -> 
         false,
         html! {
             main class="narrow" {
-                h1 { "Ruche" }
+                h1 { (brand()) }
                 p { "First setup. Ruche printed a setup code on its console (or in its container log) when it started: enter it with the password you want to use." }
                 @if insecure { (insecure_notice()) }
                 @if let Some(text) = notice {
@@ -243,7 +258,7 @@ pub fn setup(notice: Option<&str>, min_chars: Option<usize>, insecure: bool) -> 
                     input id="password" name="password" type="password" autocomplete="new-password" required;
                     label for="again" { "New password again" }
                     input id="again" name="again" type="password" autocomplete="new-password" required;
-                    button type="submit" { "Save and sign in" }
+                    button type="submit" class="primary" { "Save and sign in" }
                 }
             }
         },
@@ -257,12 +272,12 @@ pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> M
         None,
         false,
         html! {
-            header { h1 { "Settings" } a href="/" { "Back" } }
+            (topbar(csrf))
             main {
                 p class="muted" { "Credentials and identity only. Values are kept in the encrypted store, are never shown again, and a value set by an environment variable always wins." }
                 @if v.insecure { (insecure_notice()) }
                 @if let Some((text, ok)) = result {
-                    p class={@if ok { "muted" } @else { "notice" }} role=[(!ok).then_some("alert")] { (text) }
+                    p class={@if ok { "good" } @else { "notice" }} role=[(!ok).then_some("alert")] { (text) }
                 }
                 section {
                     h2 { "Administrator password" }
@@ -278,7 +293,7 @@ pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> M
                             input id="new" name="new" type="password" autocomplete="new-password" required;
                             label for="again" { "New password again" }
                             input id="again" name="again" type="password" autocomplete="new-password" required;
-                            button type="submit" { "Change the password" }
+                            button type="submit" class="primary" { "Change the password" }
                         }
                     }
                 }
@@ -294,11 +309,11 @@ pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> M
                             input type="hidden" name="csrf" value=(csrf);
                             label for="tok" { "Replace it" }
                             input id="tok" name="token" type="password" autocomplete="off" required;
-                            button type="submit" { "Replace the token" }
+                            button type="submit" class="primary" { "Replace the token" }
                         }
                         form method="post" action="/settings/github-token/clear" {
                             input type="hidden" name="csrf" value=(csrf);
-                            button type="submit" { "Remove the token" }
+                            button type="submit" class="danger" { "Remove the token" }
                         }
                     },
                     TokenState::Unset => section {
@@ -308,7 +323,7 @@ pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> M
                             input type="hidden" name="csrf" value=(csrf);
                             label for="tok" { "Token" }
                             input id="tok" name="token" type="password" autocomplete="off" required;
-                            button type="submit" { "Save the token" }
+                            button type="submit" class="primary" { "Save the token" }
                         }
                     },
                     TokenState::NotUsed => {},
@@ -330,7 +345,7 @@ pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> M
                                 input id="slug" name="slug" type="text" autocomplete="off" required;
                                 label for="cs" { "Client secret" }
                                 input id="cs" name="client_secret" type="password" autocomplete="off" required;
-                                button type="submit" { "Save the App" }
+                                button type="submit" class="primary" { "Save the App" }
                             }
                         }
                     }
@@ -347,12 +362,12 @@ pub fn github_app_form(form: &ghauth::ManifestForm) -> Markup {
         None,
         false,
         html! {
-            header { h1 { "Create the GitHub App" } a href="/" { "Back" } }
+            header { h1 { a href="/" { (brand()) } } a href="/" { "Back" } }
             main {
                 p { "GitHub will show a page to confirm the name and create the App. It gets only these repository permissions: Metadata (read), Actions (read), Administration (read and write). No webhook." }
                 form method="post" action=(form.action) {
                     input type="hidden" name="manifest" value=(form.manifest);
-                    button type="submit" { "Continue to GitHub" }
+                    button type="submit" class="primary" { "Continue to GitHub" }
                 }
             }
         },
@@ -369,7 +384,7 @@ pub fn github_return(title: &str, text: &str, ok: bool) -> Markup {
         html! {
             main class="narrow" {
                 h1 { (title) }
-                p class={@if ok { "muted" } @else { "notice" }} role=[(!ok).then_some("alert")] { (text) }
+                p class={@if ok { "good" } @else { "notice" }} role=[(!ok).then_some("alert")] { (text) }
                 p { a href="/" { "Back to the dashboard" } }
             }
         },
@@ -385,7 +400,7 @@ fn slot_tools(csrf: &str, slot: &SlotView) -> Markup {
             form method="post" action={"/slots/" (slot.id) "/restart"} {
                 input type="hidden" name="csrf" value=(csrf);
                 @if busy { input type="hidden" name="force" value="1"; }
-                button type="submit" class="small" {
+                button type="submit" class={@if busy { "small danger" } @else { "small" }} {
                     @if busy { "Stop the job and restart" } @else { "Restart" }
                 }
             }
@@ -456,10 +471,10 @@ fn repo_list(csrf: &str, view: &View, runners: Option<&[RepoView]>, persistent: 
                         @let connected = runners.and_then(|rs| rs.iter().find(|r| r.name == repo.full_name));
                         tr {
                             td { (repo.full_name) }
-                            td { @if repo.private { "private" } @else { "public" } }
+                            td { span class="badge" { @if repo.private { "private" } @else { "public" } } }
                             td {
-                                @if repo.archived { "archived " }
-                                @if repo.fork { "fork" }
+                                @if repo.archived { span class="badge" { "archived" } " " }
+                                @if repo.fork { span class="badge" { "fork" } }
                             }
                             td { (runner_cell(csrf, repo, connected, runners.is_some(), persistent)) }
                         }
@@ -503,7 +518,7 @@ fn runner_cell(
             }
             form method="post" action={"/repos/" (repo.full_name) "/disconnect"} {
                 input type="hidden" name="csrf" value=(csrf);
-                button type="submit" { "Disconnect" }
+                button type="submit" class="danger" { "Disconnect" }
             }
         } @else if persistent {
             span class="muted" { "not managed in this mode" }
@@ -514,7 +529,7 @@ fn runner_cell(
         } @else if managed {
             form method="post" action={"/repos/" (repo.full_name) "/connect"} {
                 input type="hidden" name="csrf" value=(csrf);
-                button type="submit" { "Connect" }
+                button type="submit" class="primary" { "Connect" }
             }
         } @else {
             "can be connected"
@@ -539,16 +554,16 @@ pub fn config(csrf: &str, text: &str) -> Markup {
         None,
         false,
         html! {
-            header {
-                h1 { "Configuration" }
-                a href="/" { "Back" }
-            }
+            (topbar(csrf))
             main {
-                p class="muted" { "Secrets are never shown. The process environment cannot change while Ruche runs; the env file can be read again." }
-                pre { (text) }
-                form method="post" action="/reload" {
-                    input type="hidden" name="csrf" value=(csrf);
-                    button type="submit" { "Reload" }
+                section {
+                    h2 { "Configuration in force" }
+                    p class="muted" { "Secrets are never shown. The process environment cannot change while Ruche runs; the env file can be read again." }
+                    pre { (text) }
+                    form method="post" action="/reload" {
+                        input type="hidden" name="csrf" value=(csrf);
+                        button type="submit" { "Reload" }
+                    }
                 }
             }
         },
@@ -577,7 +592,7 @@ pub fn message(title: &str, text: &str) -> Markup {
         title,
         None,
         false,
-        html! { main class="narrow" { h1 { (title) } p { (text) } } },
+        html! { main class="narrow" { h1 { (title) } p { (text) } p { a href="/" { "Back to the dashboard" } } } },
     )
 }
 
@@ -612,7 +627,7 @@ pub fn logs_page(id: &str, lines: &[String]) -> Markup {
         None,
         false,
         html! {
-            header { h1 { "Output" } a href="/" { "Back" } }
+            header { h1 { a href="/" { (brand()) } } a href="/" { "Back" } }
             main { (logs_fragment(id, lines)) }
         },
     )
