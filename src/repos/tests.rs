@@ -1,4 +1,5 @@
 use super::*;
+use crate::github::Settings;
 use crate::secret::Secret;
 use crate::testutil::{MockResponse, MockServer};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,7 @@ fn cache(url: &str, ttl: Duration) -> RepoCache {
         user_agent: "ruche-test/0".to_string(),
     })
     .unwrap();
-    RepoCache::new(client, ttl)
+    RepoCache::new(Arc::new(client), ttl)
 }
 
 const ONE_REPO: &str = r#"[{"full_name":"o/a","private":false,"permissions":{"admin":true}}]"#;
@@ -105,23 +106,4 @@ async fn failure_without_a_previous_list_has_no_snapshot() {
     let v = c.get().await;
     assert!(v.snapshot.is_none());
     assert!(v.error.unwrap().contains("token"));
-}
-
-#[test]
-fn from_config_needs_every_setting() {
-    let g = crate::config::Github {
-        api_url: None,
-        web_url: None,
-        api_version: None,
-        token: None,
-        token_file: None,
-        http_timeout: None,
-        repo_list_ttl: None,
-        repos: Vec::new(),
-        runner_group_id: None,
-        poll_interval: None,
-        idle_runners: None,
-        max_concurrent_jobs: None,
-    };
-    assert!(RepoCache::from_config(&g).is_none());
 }

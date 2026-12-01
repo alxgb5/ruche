@@ -1,5 +1,6 @@
 use ruche::config::{self, Config, Loaded, SandboxKind, SandboxNet};
 use ruche::repos::RepoCache;
+use ruche::runners::{self, Manager};
 use ruche::web::{self, AppState, Settings};
 use ruche::{log, log_error, log_info, log_warn};
 use std::os::unix::fs::DirBuilderExt;
@@ -85,14 +86,15 @@ fn run() -> ExitCode {
     for w in warnings(&config) {
         log_warn!("{w}");
     }
-    let Some(ui) = config.ui.clone() else {
+    let runner_settings = runners::Settings::from_config(&config, std::env::vars().collect());
+    if runner_settings.is_none() && config.ui.is_none() {
         eprintln!(
-            "ruche: {} is not set. Supervision of runners arrives in a later milestone, \
-             for now `run` only serves the web UI.",
+            "ruche: nothing to do: {} is not set and the mode is not jit. Supervising a runner \
+             prepared by hand arrives in a later milestone.",
             config::vars::BIND_ADDR
         );
         return ExitCode::from(2);
-    };
+    }
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -104,20 +106,31 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let repos = match RepoCache::from_config(&config.github) {
-        Some(Ok(cache)) => Some(Arc::new(cache)),
+    let client = match ruche::github::client_from_config(&config.github) {
+        Some(Ok(client)) => Some(Arc::new(client)),
         Some(Err(e)) => {
             eprintln!("ruche: {e}");
             return ExitCode::FAILURE;
         }
         None => None,
     };
-    let state = AppState::new(Settings::from_config(&ui, &config.core), repos.clone());
+    let repos = client.as_ref().map(|c| {
+        Arc::new(RepoCache::new(
+            c.clone(),
+            config.github.repo_list_ttl.unwrap_or_default(),
+        ))
+    });
+    let seeds: Vec<String> = config
+        .github
+        .repos
+        .iter()
+        .map(|r| format!("{}/{}", r.owner, r.name))
+        .collect();
+    let ui = config.ui.clone();
+    let core = config.core.clone();
     let result = runtime.block_on(async move {
-        let listener = web::bind(ui.bind).await?;
-        log_info!("web UI listening on {}", listener.local_addr()?);
         // Fill the list before the first visit, so that the first page does not wait for GitHub.
-        if let Some(cache) = repos {
+        if let Some(cache) = repos.clone() {
             tokio::spawn(async move {
                 let view = cache.get().await;
                 match (&view.snapshot, &view.error) {
@@ -127,7 +140,36 @@ fn run() -> ExitCode {
                 }
             });
         }
-        web::serve(listener, state, shutdown_signal()).await
+        let manager = match (runner_settings, &client, &repos) {
+            (Some(settings), Some(client), Some(repos)) => {
+                let m = Manager::start(settings, client.clone(), repos.clone())
+                    .await
+                    .map_err(std::io::Error::other)?;
+                m.seed(&seeds);
+                Some(m)
+            }
+            _ => None,
+        };
+        let served = match ui {
+            Some(ui) => {
+                let state = AppState::new(
+                    Settings::from_config(&ui, &core),
+                    repos.clone(),
+                    manager.clone(),
+                );
+                let listener = web::bind(ui.bind).await?;
+                log_info!("web UI listening on {}", listener.local_addr()?);
+                web::serve(listener, state, shutdown_signal()).await
+            }
+            None => {
+                shutdown_signal().await;
+                Ok(())
+            }
+        };
+        if let Some(m) = manager {
+            m.shutdown().await;
+        }
+        served
     });
     match result {
         Ok(()) => {
@@ -135,7 +177,7 @@ fn run() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("ruche: web server error: {e}");
+            eprintln!("ruche: {e}");
             ExitCode::FAILURE
         }
     }
