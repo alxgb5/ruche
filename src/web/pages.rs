@@ -17,7 +17,7 @@ const HTMX_CONFIG: &str = r#"{"allowEval":false,"allowScriptTags":false,"include
 /// The mark: a hexagon (a honeycomb cell), drawn for Ruche.
 fn brand() -> Markup {
     html! {
-        svg viewBox="0 0 24 24" aria-hidden="true" { path d="M12 2 21 7v10l-9 5-9-5V7z" {} }
+        svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" { path d="M12 2 21 7v10l-9 5-9-5V7z" {} }
         "Ruche"
     }
 }
@@ -592,7 +592,7 @@ pub fn message(title: &str, text: &str) -> Markup {
         title,
         None,
         false,
-        html! { main class="narrow" { h1 { (title) } p { (text) } } },
+        html! { main class="narrow" { h1 { (title) } p { (text) } p { a href="/" { "Back to the dashboard" } } } },
     )
 }
 
