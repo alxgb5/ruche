@@ -1112,10 +1112,12 @@ async fn a_runner_that_dies_is_started_again_and_its_directories_are_kept() {
 async fn a_runner_that_keeps_ending_quickly_is_not_restarted_in_a_hot_loop() {
     let f = persistent_fixture("quick", |s| s.backoff_min = Duration::from_millis(300)).await;
     wait_for("the first failure", || pview(&f).error.is_some()).await;
+    // Two starts at least, however slow the machine is; then the starts stay spaced.
+    wait_for("a second start", || starts(&f) >= 2).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let n = starts(&f);
     assert!(
-        (2..=6).contains(&n),
+        (2..=8).contains(&n),
         "backoff should space the starts, got {n}"
     );
     assert!(pview(&f).error.unwrap().contains("code 1"));
