@@ -11,7 +11,9 @@ on her own host (real `bubblewrap`, `pasta`, a real browser).
   GitHub, `scripts/e2e-real-connect.sh`, sandbox off because the development host forbids nested
   namespaces); the same in `persistent` mode with a runner configured by hand
   (`scripts/e2e-real-persistent.sh`: idle in 3 s, a job succeeded, restart after a kill, clean stop).
-- Shown by the reviewer: `persistent` mode and the update with a real `bwrap` and `pasta`.
+- Shown by the reviewer, on her own host: `ruche run` in `persistent` mode with a **fake** runner (no
+  GitHub) under a real `bwrap` and `pasta` (registration read-only, work directory kept, restart, nice
+  inherited, clean stop), and three targeted proofs for the updater (see the table below).
 - **Not shown**: the full connect-and-run scenario with real `bwrap` by the author; the same
   scenario through the **GitHub App** connection (the flow is tested against a mock only);
   `docs/docker.md` files.
@@ -56,10 +58,10 @@ on her own host (real `bubblewrap`, `pasta`, a real browser).
 | Capability | Shown | Not shown |
 |---|---|---|
 | Live dashboard (event stream, htmx) | tests; a real Chromium replay by the reviewer (change appears without reload, no CSP violation) | long-running streams behind a buffering proxy |
-| Runner updater | real run: official runner 2.338.0 to 2.338.2 in 8 s, same registration, online again; reviewer's `bwrap` proofs | an update while a real job runs |
+| Runner updater | real run: official runner 2.338.0 to 2.338.2 in 8 s, same registration, online again (sandbox off); the reviewer proved three points under a real `bwrap`: the old directory kept for a running job, the version read inside the sandbox with a cleared environment, a chained-link archive refused | a complete update under `bwrap`; an update while a real job runs |
 | GitHub App from the UI | tests against a mock (manifest, state, PKCE, renewal, races) | **the real GitHub** |
 | Settings and first setup | tests, release-binary check, reviewer's real-browser replay | |
-| Redesign | looked at in a real browser (light, dark, mobile) for the dashboard | each other page |
+| Redesign | every page looked at in a real browser by the reviewer, light, dark and 375 px mobile | |
 | Docker / Coolify | nothing run | everything: see `docs/docker.md` |
 
 ## Before a release

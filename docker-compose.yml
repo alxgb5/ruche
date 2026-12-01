@@ -18,6 +18,9 @@ services:
       - "127.0.0.1:${RUCHE_HOST_PORT:?set the host port}:${RUCHE_CONTAINER_PORT:?set the port RUCHE_BIND_ADDR uses}"
     volumes:
       - ruche-data:/data
+    # pasta needs the tun device to give jobs a private network (drop it if you use the host network).
+    devices:
+      - /dev/net/tun
     # bubblewrap needs user namespaces, which Docker's default seccomp and AppArmor profiles refuse.
     # This weakens the container; see docs/docker.md for what it means and what to do instead.
     security_opt:

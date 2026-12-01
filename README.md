@@ -45,7 +45,9 @@ chmod 600 ruche.env
 ```
 
 Fill `ruche.env`. A complete example for `jit` mode with a token, the UI on loopback and `bwrap`
-(adapt the paths; this exact set passes `ruche check-config`):
+(adapt the paths and **the list of system directories to the host**: every entry must exist, and a
+runner that cannot start inside the sandbox stops Ruche at start with the reason; the set below
+passes `ruche check-config` and the start-up self-test on an x86-64 Ubuntu, where `/lib64` exists):
 
 ```sh
 RUCHE_MODE=jit
@@ -63,7 +65,7 @@ RUCHE_RUNNER_LABELS=self-hosted,linux
 RUCHE_SANDBOX=bwrap
 RUCHE_BWRAP_PATH=/usr/bin/bwrap
 RUCHE_SANDBOX_NET=host
-RUCHE_SANDBOX_RO_BINDS=/usr,/lib,/bin,/etc
+RUCHE_SANDBOX_RO_BINDS=/usr,/lib,/lib64,/bin,/etc
 RUCHE_SANDBOX_PATH=/usr/local/bin:/usr/bin:/bin
 RUCHE_GITHUB_AUTH=token
 RUCHE_GITHUB_TOKEN_FILE=/path/to/ruche/token

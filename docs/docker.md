@@ -24,7 +24,7 @@ Put these in `ruche.env` (see `.env.example` for all of them), besides the usual
 
 ```sh
 RUCHE_DATA_DIR=/data
-RUCHE_RUNNER_DIR=/runner
+RUCHE_RUNNER_DIR=/opt/ruche/runner     # its parent must stay writable by the ruche user (updates)
 RUCHE_BIND_ADDR=0.0.0.0:8080          # the container's own interface; see "the UI" below
 RUCHE_UI_ALLOW_NON_LOOPBACK=true
 RUCHE_UI_COOKIE_SECURE=true           # when a TLS proxy is in front (Coolify's)
@@ -43,6 +43,10 @@ it means:
 - The container is **less isolated from the host** than a default container: do not run other
   workloads in it, and run it on a host you dedicate to CI.
 - The jobs are still isolated from Ruche and from each other by `bwrap` inside the container.
+- Recent Ubuntu hosts set `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses user
+  namespaces to unconfined programs too: you may have to lift it on the host (not tried here).
+- `pasta` needs `/dev/net/tun` in the container (the compose file passes it). Without it use
+  `RUCHE_SANDBOX_NET=host`, with the limits that has.
 - If your host forbids unprivileged user namespaces altogether (some hardened kernels), `bwrap` will
   fail at start and Ruche will refuse to start with the reason (its start-up self-test). There is no
   safe fallback: `RUCHE_SANDBOX=none` exists for tests only and lets jobs read Ruche's secrets.
@@ -63,7 +67,8 @@ connection from the UI needs `RUCHE_PUBLIC_URL` to be the address your browser u
 2. Add the variables above as Coolify environment variables, and the content of your `ruche.env` as
    the file the compose file expects (or turn the `env_file` line into `environment:` entries).
 3. Give the service a domain: Coolify's proxy terminates TLS.
-4. Deploy, open the domain, enter the setup code printed in the deployment log, set your password
+4. Deploy, open the domain, enter the setup code printed in the **container** log (standard error of
+   the running container, not the build log), set your password
    (`docs/first-setup.md`), connect GitHub.
 
 The data volume holds the state and the encrypted store: back it up. Keep the key of the store
