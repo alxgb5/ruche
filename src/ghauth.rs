@@ -18,7 +18,7 @@
 
 use crate::github::Client;
 use crate::secret::Secret;
-use crate::vault::{AppIdentity, Document, Tokens, Vault};
+use crate::vault::{AppIdentity, Document, Shared, Tokens};
 use crate::{log, log_info, log_warn};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -97,12 +97,11 @@ struct Inner {
 pub struct Auth {
     settings: Settings,
     http: reqwest::Client,
-    vault: Vault,
+    /// The encrypted store, shared with the settings: every change is one step under its lock, so
+    /// two writers (a renewal, a disconnection, a password change) never interleave.
+    store: Arc<Shared>,
     client: Option<Arc<Client>>,
     inner: Mutex<Inner>,
-    /// Held across every read-modify-write of the store, so two writers (a renewal, a
-    /// disconnection, a forgotten App) never interleave and a stale writer can be told to stop.
-    store_lock: Mutex<()>,
     changed: Notify,
 }
 
@@ -227,7 +226,7 @@ impl Auth {
     /// reason: nothing is ever reset silently.
     pub fn open(
         settings: Settings,
-        vault: Vault,
+        store: Arc<Shared>,
         client: Option<Arc<Client>>,
     ) -> Result<Arc<Auth>, Error> {
         let http = reqwest::Client::builder()
@@ -237,7 +236,7 @@ impl Auth {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error(format!("cannot build the HTTP client: {}", e.without_url())))?;
-        let doc = vault.read().map_err(|e| Error(e.0))?.unwrap_or_default();
+        let doc = store.read().map_err(|e| Error(e.0))?;
         let app = settings.env_app.clone().or(doc.app);
         let tokens = doc.tokens;
         if let Some(a) = &app {
@@ -252,14 +251,13 @@ impl Auth {
         let auth = Arc::new(Auth {
             settings,
             http,
-            vault,
+            store,
             client,
             inner: Mutex::new(Inner {
                 app,
                 tokens,
                 ..Inner::default()
             }),
-            store_lock: Mutex::new(()),
             changed: Notify::new(),
         });
         Ok(auth)
@@ -537,7 +535,9 @@ impl Auth {
             inner.generation += 1;
             inner.generation
         };
-        self.save(|doc| doc.tokens = Some(tokens.clone()))?;
+        if !self.save_if(Some(generation), |doc| doc.tokens = Some(tokens.clone()))? {
+            return err("the connection was changed while GitHub was answering: start again");
+        }
         let access = tokens.access.clone();
         {
             let mut inner = lock(&self.inner);
@@ -618,26 +618,23 @@ impl Auth {
         generation: Option<u64>,
         change: impl FnOnce(&mut Document),
     ) -> Result<bool, Error> {
-        let _writer = self.store_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _writer = self.store.lock();
         if let Some(g) = generation
             && lock(&self.inner).generation != g
         {
             return Ok(false);
         }
-        let mut doc = self
-            .vault
-            .read()
-            .map_err(|e| Error(e.0))?
-            .unwrap_or_default();
+        let vault = self.store.vault();
+        let mut doc = vault.read().map_err(|e| Error(e.0))?.unwrap_or_default();
         change(&mut doc);
-        self.vault.write(&doc).map_err(|e| Error(e.0))?;
+        vault.write(&doc).map_err(|e| Error(e.0))?;
         Ok(true)
     }
 
     /// The renewal of `generation` was refused for good: end that connection (and only that one),
     /// removing its tokens from memory and from the store. `false` when it is no longer current.
     fn end_connection_if(&self, generation: u64) -> bool {
-        let _writer = self.store_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _writer = self.store.lock();
         {
             let mut inner = lock(&self.inner);
             if inner.generation != generation {
@@ -647,9 +644,10 @@ impl Auth {
             inner.error = None;
             inner.generation += 1;
         }
-        let mut doc = self.vault.read().ok().flatten().unwrap_or_default();
+        let vault = self.store.vault();
+        let mut doc = vault.read().ok().flatten().unwrap_or_default();
         doc.tokens = None;
-        let _ = self.vault.write(&doc);
+        let _ = vault.write(&doc);
         self.set_client_token(None);
         true
     }
