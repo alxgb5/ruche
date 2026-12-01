@@ -38,6 +38,7 @@ fn with_ui(t: &TempDir, e: &mut Env) {
     set(e, vars::LOG_BUFFER_LINES, "200");
     set(e, vars::GITHUB_API_URL, "https://api.example.test");
     set(e, vars::GITHUB_API_VERSION, "2022-11-28");
+    set(e, vars::GITHUB_AUTH, "token");
     set(e, vars::GITHUB_TOKEN, "tok-for-tests");
     set(e, vars::GITHUB_HTTP_TIMEOUT_SECS, "20");
     set(e, vars::GITHUB_REPO_LIST_TTL_SECS, "300");
@@ -199,7 +200,7 @@ fn jit_mode_requires_its_variables() {
         vars::RUNNER_LABELS,
         vars::GITHUB_API_URL,
         vars::GITHUB_API_VERSION,
-        vars::GITHUB_TOKEN,
+        vars::GITHUB_AUTH,
         vars::GITHUB_HTTP_TIMEOUT_SECS,
         vars::GITHUB_REPO_LIST_TTL_SECS,
         vars::GITHUB_RUNNER_GROUP_ID,
@@ -359,7 +360,7 @@ fn ui_requires_its_variables_and_a_loopback_address() {
         vars::UI_SSE_MAX_STREAMS,
         vars::LOG_BUFFER_LINES,
         vars::GITHUB_API_URL,
-        vars::GITHUB_TOKEN,
+        vars::GITHUB_AUTH,
     ] {
         assert!(
             v.iter().any(|x| x == name),
@@ -940,4 +941,164 @@ fn read_only_mounts_are_parsed_and_checked() {
             "{bad}"
         );
     }
+}
+
+// ---------------------------------------------------------------- GitHub connection from the UI
+
+/// A configuration in `app` mode: UI on, public address, web address, no token.
+fn app_env(t: &TempDir) -> Env {
+    let mut e = base(t);
+    with_ui(t, &mut e);
+    e.remove(vars::GITHUB_TOKEN);
+    set(&mut e, vars::GITHUB_AUTH, "app");
+    set(&mut e, vars::PUBLIC_URL, "https://ruche.example.test");
+    set(&mut e, vars::GITHUB_WEB_URL, "https://github.example.test");
+    e
+}
+
+#[test]
+fn app_mode_needs_no_token_but_its_own_addresses() {
+    let t = TempDir::new();
+    let e = app_env(&t);
+    let c = Config::load(&e).unwrap().config;
+    assert_eq!(c.github.auth, Some(GithubAuth::App));
+    let app = c.github.app.unwrap();
+    assert_eq!(app.public_url, "https://ruche.example.test");
+    assert!(app.key_file.is_none() && app.env_app.is_none());
+    assert!(c.github.token.is_none());
+    for name in [vars::PUBLIC_URL, vars::GITHUB_WEB_URL] {
+        let mut e = app_env(&t);
+        e.remove(name);
+        assert_eq!(
+            vars_in(&Config::load(&e).unwrap_err()),
+            vec![name],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn app_mode_refuses_a_token_and_a_missing_ui() {
+    let t = TempDir::new();
+    let mut e = app_env(&t);
+    set(&mut e, vars::GITHUB_TOKEN, "tok");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::GITHUB_TOKEN]
+    );
+    let mut e = app_env(&t);
+    e.remove(vars::BIND_ADDR);
+    let errors = Config::load(&e).unwrap_err();
+    assert!(vars_in(&errors).contains(&vars::GITHUB_AUTH), "{errors:?}");
+}
+
+#[test]
+fn token_mode_needs_its_token_and_a_choice_is_required() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    e.remove(vars::GITHUB_TOKEN);
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::GITHUB_TOKEN]
+    );
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    e.remove(vars::GITHUB_AUTH);
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::GITHUB_AUTH]
+    );
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    set(&mut e, vars::GITHUB_AUTH, "oauth");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::GITHUB_AUTH]
+    );
+}
+
+#[test]
+fn the_public_address_is_https_or_loopback_with_no_path() {
+    let t = TempDir::new();
+    for (value, ok) in [
+        ("https://ruche.example.test", true),
+        ("https://ruche.example.test:8443", true),
+        ("http://127.0.0.1:8080", true),
+        ("http://localhost:8080", false),
+        ("http://[::1]:8080", true),
+        ("http://ruche.example.test", false),
+        ("http://192.0.2.5:8080", false),
+        ("https://ruche.example.test/app", false),
+        ("https://", false),
+        ("ruche.example.test", false),
+    ] {
+        let mut e = app_env(&t);
+        set(&mut e, vars::PUBLIC_URL, value);
+        assert_eq!(Config::load(&e).is_ok(), ok, "{value}");
+    }
+}
+
+#[test]
+fn the_web_address_is_https_unless_loopback() {
+    let t = TempDir::new();
+    let mut e = app_env(&t);
+    set(&mut e, vars::GITHUB_WEB_URL, "http://github.example.test");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::GITHUB_WEB_URL]
+    );
+    set(&mut e, vars::GITHUB_WEB_URL, "http://127.0.0.1:9000");
+    assert!(Config::load(&e).is_ok());
+}
+
+#[test]
+fn an_app_made_by_hand_is_given_whole_or_not_at_all() {
+    let t = TempDir::new();
+    let mut e = app_env(&t);
+    set(&mut e, vars::GITHUB_APP_CLIENT_ID, "Iv1.fake");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::GITHUB_APP_CLIENT_ID]
+    );
+    set(&mut e, vars::GITHUB_APP_SLUG, "my-app");
+    set(&mut e, vars::GITHUB_APP_CLIENT_SECRET, "secret-for-tests");
+    let c = Config::load(&e).unwrap().config;
+    let app = c.github.app.clone().unwrap().env_app.unwrap();
+    assert_eq!(
+        (app.client_id.as_str(), app.slug.as_str()),
+        ("Iv1.fake", "my-app")
+    );
+    // The secret is hidden like the others.
+    let text = describe(&Config::load(&e).unwrap().values);
+    assert!(
+        text.contains("RUCHE_GITHUB_APP_CLIENT_SECRET=set") && !text.contains("secret-for-tests")
+    );
+    assert_eq!(
+        c.redactor().redact("x secret-for-tests y"),
+        "x [redacted] y"
+    );
+}
+
+#[test]
+fn the_store_key_file_is_a_protected_path_for_binds() {
+    let t = TempDir::new();
+    let key = t.file("keys/store.key", "");
+    let mut e = app_env(&t);
+    with_bwrap(&t, &mut e);
+    set(&mut e, vars::TOKEN_STORE_KEY_FILE, key.to_str().unwrap());
+    set(
+        &mut e,
+        vars::SANDBOX_RO_BINDS,
+        key.parent().unwrap().to_str().unwrap(),
+    );
+    let errors = Config::load(&e).unwrap_err();
+    let hit = errors
+        .iter()
+        .find(|x| x.var == vars::SANDBOX_RO_BINDS)
+        .expect("refused");
+    assert!(
+        hit.to_string().contains(vars::TOKEN_STORE_KEY_FILE),
+        "{hit}"
+    );
 }
