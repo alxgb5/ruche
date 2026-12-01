@@ -96,7 +96,7 @@ for _ in $(seq 1 60); do [ "$(my_runner | awk '{print $2}')" = online ] && { onl
 [ $online = 1 ] && say "B. GitHub sees the same runner online again (no new registration)" || bad "B. the runner is not online"
 left=$(ls -A "$work" "$work/data/updates" 2>/dev/null | grep -c 'ruche-\|\.part' || true)
 [ "$left" -eq 0 ] && say "B. no staging directory, old copy or download left" || bad "B. leftovers: $(ls -A "$work" "$work/data/updates")"
-pgrep -f "$work/runner/bin/Runner.Listener" >/dev/null && say "B. the new runner process is running" || bad "B. no runner process"
+[ -n "$(pgrep -P "$pid" || true)" ] && say "B. the new runner process is running (child of Ruche)" || bad "B. no runner process"
 
 # C. Stop
 kill -TERM "$pid"; code=0; wait "$pid" || code=$?; pid=""
