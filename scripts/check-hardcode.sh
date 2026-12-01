@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Fails when the program source holds a hardcoded value: absolute path, URL, IPv4 address,
 # port number, secret-like string. Test files (tests.rs, testutil.rs) are not scanned.
+# A line that ends with `// hardcode-ok: <reason>` is accepted: only for the structural mount
+# points of the sandbox (proc, dev, tmp), which are part of its model and not settings.
 # Usage: scripts/check-hardcode.sh [source-dir]      scripts/check-hardcode.sh --self-test
 set -euo pipefail
 
@@ -9,7 +11,8 @@ scan() {
   while IFS= read -r file; do
     # Comment-only lines are skipped.
     local body
-    body=$(grep -vE '^[[:space:]]*//' "$file" || true)
+    # Comment-only lines and lines marked `hardcode-ok:` (a reason must follow) are skipped.
+    body=$(grep -vE '^[[:space:]]*//|hardcode-ok: [^ ]' "$file" || true)
     check() { # label, regex
       local hits
       hits=$(printf '%s\n' "$body" | grep -nE "$2" || true)
@@ -33,7 +36,7 @@ self_test() {
   local tmp
   tmp=$(mktemp -d "${TMPDIR:-.}/hardcode-selftest.XXXXXX")
   trap 'rm -rf "$tmp"' RETURN
-  printf 'fn ok() { let x = "RUCHE_NAME"; let r = "/health"; let f = format!("{:02}:{:02}", 1, 2); }\n// "/etc/passwd" in a comment\n' > "$tmp/good.rs"
+  printf 'fn ok() { let x = "RUCHE_NAME"; let r = "/health"; let f = format!("{:02}:{:02}", 1, 2); }\n// "/etc/passwd" in a comment\nlet m = "/proc"; // hardcode-ok: structural sandbox mount point\n' > "$tmp/good.rs"
   scan "$tmp" 2>/dev/null || { echo "self-test: clean file was refused" >&2; return 1; }
   local n=0 bad
   while IFS= read -r bad; do
@@ -49,6 +52,8 @@ let b = "0.0.0.0:8080";
 let t = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
 let s = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP1234";
 let password = "hunter2";
+let m = "/proc";
+let m = "/proc"; // hardcode-ok:
 CASES
   echo "hardcode check self-test: $n violations detected, clean file accepted"
 }

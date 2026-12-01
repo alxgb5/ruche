@@ -369,3 +369,230 @@ async fn repositories_are_sorted_by_name_ignoring_case() {
     let names: Vec<&str> = repos.iter().map(|r| r.full_name.as_str()).collect();
     assert_eq!(names, vec!["A/alpha", "a/beta", "b/zeta"]);
 }
+
+#[tokio::test]
+async fn jit_runner_is_created_with_the_given_name_and_labels() {
+    let server = MockServer::start(|r| {
+        assert!(
+            r.request_line
+                .starts_with("POST /repos/o/r/actions/runners/generate-jitconfig ")
+        );
+        MockResponse::json(
+            201,
+            r#"{"runner":{"id":42,"name":"n"},"encoded_jit_config":"cfg-secret-value"}"#,
+        )
+    })
+    .await;
+    let c = client(&server.url());
+    let labels = vec!["self-hosted".to_string(), "Linux".to_string()];
+    let jit = c.generate_jit("o/r", "ruche-1", &labels, 1).await.unwrap();
+    assert_eq!(jit.id, 42);
+    assert_eq!(jit.config.expose(), "cfg-secret-value");
+    assert!(
+        !format!("{jit:?}").contains("cfg-secret-value"),
+        "Debug hides the config"
+    );
+}
+
+#[tokio::test]
+async fn jit_request_body_holds_name_group_and_labels() {
+    use std::sync::{Arc, Mutex};
+    // The mock records headers only, so read the body through a raw listener of our own.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let s2 = seen.clone();
+    tokio::spawn(async move {
+        let (mut st, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let mut total = 0;
+        loop {
+            let n = st.read(&mut buf[total..]).await.unwrap();
+            total += n;
+            let text = String::from_utf8_lossy(&buf[..total]).to_string();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                if body.len() >= len {
+                    *s2.lock().unwrap() = body.to_string();
+                    break;
+                }
+            }
+        }
+        let resp = r#"{"runner":{"id":7},"encoded_jit_config":"x"}"#;
+        let out = format!(
+            "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp}",
+            resp.len()
+        );
+        st.write_all(out.as_bytes()).await.unwrap();
+    });
+    let c = client(&format!("http://{addr}"));
+    let labels = vec!["a".to_string(), "b".to_string()];
+    c.generate_jit("o/r", "ruche-7", &labels, 3).await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()).unwrap();
+    assert_eq!(body["name"], "ruche-7");
+    assert_eq!(body["runner_group_id"], 3);
+    assert_eq!(body["labels"], serde_json::json!(["a", "b"]));
+}
+
+#[tokio::test]
+async fn jit_failures_are_mapped_and_never_echo_the_token() {
+    let server = MockServer::start(|r| {
+        let echoed = header(r, "authorization").unwrap_or("").to_string();
+        MockResponse::json(
+            422,
+            &format!(r#"{{"message":"Validation failed {echoed}"}}"#),
+        )
+    })
+    .await;
+    let err = client(&server.url())
+        .generate_jit("o/r", "n", &[], 1)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Status(422, _)));
+    assert!(!err.to_string().contains(TOKEN));
+
+    let server = MockServer::start(|_| {
+        MockResponse::json(201, r#"{"runner":{"id":1},"encoded_jit_config":""}"#)
+    })
+    .await;
+    assert_eq!(
+        client(&server.url())
+            .generate_jit("o/r", "n", &[], 1)
+            .await
+            .unwrap_err(),
+        Error::Parse
+    );
+}
+
+#[tokio::test]
+async fn repository_names_that_could_change_the_path_are_refused() {
+    let server = MockServer::start(|_| MockResponse::json(200, r#"{"runners":[]}"#)).await;
+    let c = client(&server.url());
+    for bad in [
+        "",
+        "no-slash",
+        "o/",
+        "/r",
+        "o/r/extra",
+        "../x/y",
+        "o/..",
+        "o/r?x=1",
+        "o /r",
+    ] {
+        let err = c.list_runners(bad).await.unwrap_err();
+        assert!(matches!(err, Error::Setup(_)), "{bad:?} -> {err:?}");
+    }
+    assert_eq!(server.count(), 0);
+}
+
+#[tokio::test]
+async fn runners_are_listed_across_pages() {
+    let server = MockServer::start(|r| {
+        let page2 = r.request_line.contains("page=2");
+        let items: Vec<String> = (0..if page2 { 1 } else { PAGE_SIZE })
+            .map(|i| {
+                format!(
+                    r#"{{"id":{},"name":"r{}","status":"online","busy":false}}"#,
+                    i + if page2 { 1000 } else { 0 },
+                    i
+                )
+            })
+            .collect();
+        MockResponse::json(
+            200,
+            &format!(r#"{{"total_count":0,"runners":[{}]}}"#, items.join(",")),
+        )
+    })
+    .await;
+    let runners = client(&server.url()).list_runners("o/r").await.unwrap();
+    assert_eq!(runners.len(), PAGE_SIZE as usize + 1);
+    assert_eq!(runners[0].status, "online");
+    assert_eq!(server.count(), 2);
+}
+
+#[tokio::test]
+async fn deleting_a_runner_that_is_gone_is_fine() {
+    let server = MockServer::start(|r| {
+        if r.request_line.contains("/runners/1 ") {
+            MockResponse::json(204, "")
+        } else if r.request_line.contains("/runners/2 ") {
+            MockResponse::json(404, r#"{"message":"Not Found"}"#)
+        } else {
+            MockResponse::json(
+                403,
+                r#"{"message":"Resource not accessible by personal access token"}"#,
+            )
+        }
+    })
+    .await;
+    let c = client(&server.url());
+    assert!(c.delete_runner("o/r", 1).await.is_ok());
+    assert!(c.delete_runner("o/r", 2).await.is_ok());
+    assert!(matches!(
+        c.delete_runner("o/r", 3).await.unwrap_err(),
+        Error::Forbidden(_)
+    ));
+}
+
+#[tokio::test]
+async fn queued_jobs_only_count_jobs_these_runners_can_take() {
+    let server = MockServer::start(|r| {
+        if r.request_line.contains("/actions/runs?status=queued") {
+            MockResponse::json(200, r#"{"workflow_runs":[{"id":10},{"id":11}]}"#)
+        } else if r.request_line.contains("/runs/10/jobs") {
+            MockResponse::json(
+                200,
+                r#"{"jobs":[
+                {"status":"queued","labels":["self-hosted","Linux"]},
+                {"status":"in_progress","labels":["self-hosted"]},
+                {"status":"queued","labels":["self-hosted","gpu"]}]}"#,
+            )
+        } else {
+            MockResponse::json(
+                200,
+                r#"{"jobs":[{"status":"queued","labels":["SELF-HOSTED"]}]}"#,
+            )
+        }
+    })
+    .await;
+    let ours = vec!["self-hosted".to_string(), "linux".to_string()];
+    assert_eq!(
+        client(&server.url())
+            .queued_jobs("o/r", &ours)
+            .await
+            .unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_applies_to_every_call() {
+    let server = MockServer::start(|_| {
+        MockResponse::json(429, r#"{"message":"slow down"}"#).header("retry-after", "30")
+    })
+    .await;
+    let c = client(&server.url());
+    assert!(matches!(
+        c.delete_runner("o/r", 1).await.unwrap_err(),
+        Error::RateLimited { .. }
+    ));
+    assert!(matches!(
+        c.list_runners("o/r").await.unwrap_err(),
+        Error::RateLimited { .. }
+    ));
+    assert!(matches!(
+        c.generate_jit("o/r", "n", &[], 1).await.unwrap_err(),
+        Error::RateLimited { .. }
+    ));
+    assert_eq!(server.count(), 1);
+}

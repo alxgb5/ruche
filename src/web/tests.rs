@@ -14,12 +14,13 @@ fn settings() -> Settings {
         session_ttl: Duration::from_secs(3600),
         login_max_failures: 3,
         login_lock: Duration::from_secs(60),
+        refresh: None,
         mode: Mode::Jit,
     }
 }
 
 fn app_with(settings: Settings) -> Router {
-    router(AppState::new(settings, None))
+    router(AppState::new(settings, None, None))
 }
 
 fn addr(last: u8) -> SocketAddr {
@@ -341,7 +342,7 @@ async fn get_requests_never_change_state() {
 #[tokio::test]
 async fn real_server_answers_and_stops_gracefully() {
     use std::io::{Read, Write};
-    let state = AppState::new(settings(), None);
+    let state = AppState::new(settings(), None, None);
     let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
     let local = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -435,7 +436,7 @@ async fn garbage_forwarded_for_falls_back_to_the_peer() {
 
 #[tokio::test]
 async fn throttling_survives_a_poisoned_lock() {
-    let state = AppState::new(settings(), None);
+    let state = AppState::new(settings(), None, None);
     let poisoner = state.clone();
     let result = std::thread::spawn(move || {
         let _guard = poisoner.throttle.lock().unwrap();
@@ -525,8 +526,8 @@ mod repo_list {
             user_agent: "ruche-test/0".to_string(),
         })
         .unwrap();
-        let cache = RepoCache::new(client, Duration::from_secs(3600));
-        router(AppState::new(settings(), Some(Arc::new(cache))))
+        let cache = RepoCache::new(Arc::new(client), Duration::from_secs(3600));
+        router(AppState::new(settings(), Some(Arc::new(cache)), None))
     }
 
     #[tokio::test]
@@ -628,5 +629,219 @@ mod repo_list {
         let resp = send(&app, Req::get("/").cookie(&cookie)).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(started.elapsed() < Duration::from_millis(100));
+    }
+}
+
+mod runner_routes {
+    use super::*;
+    use crate::config::{Sandbox, SandboxKind};
+    use crate::github::{Client, Settings as GithubSettings};
+    use crate::runners::{Manager, Settings as RunnerSettings};
+    use crate::testutil::{MockResponse, MockServer, TempDir};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    const REPOS: &str = r#"[
+        {"full_name":"o/r","private":true,"archived":false,"permissions":{"admin":true}},
+        {"full_name":"o/old","private":true,"archived":true,"permissions":{"admin":true}},
+        {"full_name":"o/other","private":true,"archived":false,"permissions":{"admin":false}}
+    ]"#;
+
+    struct Env {
+        _t: TempDir,
+        _server: MockServer,
+        manager: Arc<Manager>,
+        app: Router,
+    }
+
+    /// A manager that never starts a process (no idle runner wanted, no queued job).
+    async fn env(refresh: Option<Duration>) -> Env {
+        let t = TempDir::new();
+        let server = MockServer::start(|r| {
+            if r.request_line.starts_with("GET /user/repos") {
+                MockResponse::json(200, REPOS)
+            } else if r.request_line.contains("/actions/runs?status=queued") {
+                MockResponse::json(200, r#"{"workflow_runs":[]}"#)
+            } else if r.request_line.contains("/actions/runners") {
+                MockResponse::json(200, r#"{"runners":[]}"#)
+            } else {
+                MockResponse::json(404, r#"{"message":"Not Found"}"#)
+            }
+        })
+        .await;
+        let client = Arc::new(
+            Client::new(GithubSettings {
+                api_url: server.url(),
+                api_version: "2022-11-28".to_string(),
+                token: Secret::new("tok-routes-test".to_string()),
+                timeout: Duration::from_secs(5),
+                user_agent: "ruche-test/0".to_string(),
+            })
+            .unwrap(),
+        );
+        let repos = Arc::new(RepoCache::new(client.clone(), Duration::from_secs(3600)));
+        let runner_dir = t.dir("runner");
+        t.file("runner/bin/Runner.Listener", "#!/bin/sh\n");
+        let settings_for_runners = RunnerSettings {
+            data_dir: t.dir("data"),
+            runner_dir,
+            entrypoint: PathBuf::from("bin/Runner.Listener"),
+            args: vec![],
+            name_prefix: "web-".to_string(),
+            labels: vec!["self-hosted".to_string()],
+            group_id: 1,
+            idle: 0,
+            max_jobs: 2,
+            poll_interval: Duration::from_millis(100),
+            grace: Duration::from_secs(1),
+            backoff_min: Duration::from_millis(100),
+            backoff_max: Duration::from_secs(1),
+            http_timeout: Duration::from_secs(5),
+            log_lines: 10,
+            sandbox: Sandbox {
+                kind: SandboxKind::None,
+                bwrap_path: None,
+                net: None,
+                pasta_path: None,
+                ro_binds: vec![],
+                rw_binds: vec![],
+                symlinks: vec![],
+                path: None,
+                lang: None,
+                pass_env: vec![],
+                extra_env: vec![],
+            },
+            host_env: HashMap::new(),
+        };
+        let manager = Manager::start(settings_for_runners, client, repos.clone())
+            .await
+            .unwrap();
+        let mut s = settings();
+        s.refresh = refresh;
+        let app = router(AppState::new(s, Some(repos), Some(manager.clone())));
+        Env {
+            _t: t,
+            _server: server,
+            manager,
+            app,
+        }
+    }
+
+    async fn dashboard(e: &Env, cookie: &str) -> String {
+        text(send(&e.app, Req::get("/").cookie(cookie)).await).await
+    }
+
+    #[tokio::test]
+    async fn connect_and_disconnect_from_the_dashboard() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let html = dashboard(&e, &cookie).await;
+        let csrf = csrf_in(&html);
+        assert!(
+            html.contains("/repos/o/r/connect"),
+            "a connectable repository has a Connect button"
+        );
+        assert!(!html.contains("/repos/o/old/connect") && !html.contains("/repos/o/other/connect"));
+        assert!(html.contains("needs admin rights") && html.contains("archived"));
+
+        let ok = send(
+            &e.app,
+            Req::post("/repos/o/r/connect", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        assert!(e.manager.is_connected("o/r"));
+        let html = dashboard(&e, &cookie).await;
+        assert!(html.contains("connected, no runner yet"));
+        assert!(html.contains("/repos/o/r/disconnect") && !html.contains("/repos/o/r/connect\""));
+
+        let gone = send(
+            &e.app,
+            Req::post("/repos/o/r/disconnect", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(gone.status(), StatusCode::SEE_OTHER);
+        assert!(!e.manager.is_connected("o/r"));
+        assert!(dashboard(&e, &cookie).await.contains("/repos/o/r/connect"));
+    }
+
+    #[tokio::test]
+    async fn changing_routes_need_a_session_and_the_csrf_token() {
+        let e = env(None).await;
+        let anonymous = send(&e.app, Req::post("/repos/o/r/connect", "csrf=x")).await;
+        assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
+        assert_eq!(header(&anonymous, "location"), Some("/login"));
+        let cookie = login(&e.app).await;
+        let csrf = csrf_in(&dashboard(&e, &cookie).await);
+        for path in ["/repos/o/r/connect", "/repos/o/r/disconnect"] {
+            let wrong = send(&e.app, Req::post(path, "csrf=wrong").cookie(&cookie)).await;
+            assert_eq!(wrong.status(), StatusCode::FORBIDDEN, "{path}");
+            let no_origin = send(
+                &e.app,
+                Req::post(path, &format!("csrf={csrf}"))
+                    .cookie(&cookie)
+                    .origin(None),
+            )
+            .await;
+            assert_eq!(no_origin.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        assert!(!e.manager.is_connected("o/r"));
+        let get = send(&e.app, Req::get("/repos/o/r/connect").cookie(&cookie)).await;
+        assert_eq!(
+            get.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "a GET never changes anything"
+        );
+        assert!(!e.manager.is_connected("o/r"));
+    }
+
+    #[tokio::test]
+    async fn a_repository_that_cannot_be_connected_gets_a_clear_answer() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let csrf = csrf_in(&dashboard(&e, &cookie).await);
+        let post = |path: &'static str| {
+            let body = format!("csrf={csrf}");
+            let cookie = cookie.clone();
+            let app = e.app.clone();
+            async move { send(&app, Req::post(path, &body).cookie(&cookie)).await }
+        };
+        let archived = post("/repos/o/old/connect").await;
+        assert_eq!(archived.status(), StatusCode::CONFLICT);
+        assert!(text(archived).await.contains("archived"));
+        let other = post("/repos/o/other/connect").await;
+        assert_eq!(other.status(), StatusCode::CONFLICT);
+        assert!(text(other).await.contains("administrator"));
+        let unknown = post("/repos/o/nope/connect").await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn without_a_runner_manager_the_routes_say_so() {
+        let t = TempDir::new();
+        let _ = t;
+        let app = app_with(settings());
+        let cookie = login(&app).await;
+        let csrf = csrf_in(&text(send(&app, Req::get("/").cookie(&cookie)).await).await);
+        let resp = send(
+            &app,
+            Req::post("/repos/o/r/connect", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_reloads_itself_when_a_period_is_configured() {
+        let e = env(Some(Duration::from_secs(7))).await;
+        let cookie = login(&e.app).await;
+        assert!(
+            dashboard(&e, &cookie)
+                .await
+                .contains(r#"<meta http-equiv="refresh" content="7">"#)
+        );
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        assert!(!dashboard(&e, &cookie).await.contains("http-equiv"));
     }
 }
