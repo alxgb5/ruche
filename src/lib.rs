@@ -1,6 +1,7 @@
 //! Ruche: a small supervisor for self-hosted GitHub Actions runners.
 //! See `SPEC.md` for the design.
 
+pub mod admin;
 pub mod config;
 pub mod ghauth;
 pub mod github;
