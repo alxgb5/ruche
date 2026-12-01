@@ -26,7 +26,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -46,7 +46,7 @@ const SLOTS_DIR: &str = "slots";
 /// directory holds caches), unlike the slots of just-in-time runners.
 const PERSISTENT_DIR: &str = "persistent";
 /// Name of that runner as slot and as repository key (fixed internal name).
-const PERSISTENT_ID: &str = "persistent";
+pub const PERSISTENT_ID: &str = "persistent";
 /// Longest runner output line kept (the rest is cut).
 const LINE_MAX_CHARS: usize = 2000;
 
@@ -268,6 +268,39 @@ pub struct SlotView {
     pub pid: Option<u32>,
 }
 
+/// Why a restart was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartError {
+    Unknown,
+    JobRunning,
+    Stopping,
+    Closing,
+}
+
+impl fmt::Display for RestartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            RestartError::Unknown => "there is no such runner",
+            RestartError::JobRunning => {
+                "a job is running on this runner; force the restart to stop it"
+            }
+            RestartError::Stopping => "this runner is already stopping",
+            RestartError::Closing => "Ruche is stopping",
+        })
+    }
+}
+
+/// What the monitoring route reports.
+#[derive(Debug, Default, Clone)]
+pub struct StatusView {
+    pub repos: usize,
+    pub starting: usize,
+    pub idle: usize,
+    pub busy: usize,
+    pub stopping: usize,
+    pub watch: Option<WatchView>,
+}
+
 /// The runner of `persistent` mode as the UI shows it.
 #[derive(Clone, Debug)]
 pub struct PersistentView {
@@ -350,6 +383,8 @@ pub struct Manager {
     inner: Mutex<Inner>,
     wake: Notify,
     changed: Notify,
+    /// Counts the changes, so a stream cannot miss one between two waits.
+    version: AtomicU64,
     closing: AtomicBool,
     /// The runner program is being replaced: nothing new is started meanwhile.
     held: AtomicBool,
@@ -440,6 +475,7 @@ impl Manager {
             }),
             wake: Notify::new(),
             changed: Notify::new(),
+            version: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             held: AtomicBool::new(false),
             update: Mutex::new(None),
@@ -643,6 +679,7 @@ impl Manager {
             }
         }
         log_info!("repository {repo} connected");
+        self.touch();
         self.wake.notify_one();
         Ok(())
     }
@@ -696,6 +733,7 @@ impl Manager {
             .filter(|p| p.repo == repo)
             .count();
         log_info!("repository {repo} disconnected");
+        self.touch();
         DisconnectReport {
             slots_left,
             swept,
@@ -1019,7 +1057,7 @@ impl Manager {
                 self.record_failure(PERSISTENT_ID, message);
             }
         }
-        self.changed.notify_waiters();
+        self.touch();
         self.wake.notify_one();
     }
 
@@ -1066,7 +1104,7 @@ impl Manager {
         })
     }
 
-    fn set_update(&self, text: String, failed: bool) {
+    pub(crate) fn set_update(&self, text: String, failed: bool) {
         *lock(&self.update) = Some(UpdateState {
             at: Instant::now(),
             text,
@@ -1106,8 +1144,90 @@ impl Manager {
         }
     }
 
+    /// Something changed (a slot, a phase, the repositories): wakes the waiters and bumps the version.
+    fn touch(&self) {
+        self.version.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// How many changes happened so far. A live stream keeps the last value it announced.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the version differs from `seen` or `limit` passes; returns the version then.
+    pub async fn wait_version(&self, seen: u64, limit: Duration) -> u64 {
+        let notified = self.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        // Checked after the registration: a change in between is not lost.
+        let now = self.version();
+        if now != seen {
+            return now;
+        }
+        let _ = tokio::time::timeout(limit, notified).await;
+        self.version()
+    }
+
+    /// True while Ruche is stopping.
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// Restarts one runner: it is stopped (its job included) and the pool, or the supervisor in
+    /// `persistent` mode, starts another. Refused while a job runs unless `force`.
+    pub fn restart_slot(&self, id: &str, force: bool) -> Result<(), RestartError> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(RestartError::Closing);
+        }
+        {
+            let inner = lock(&self.inner);
+            let slot = inner.slots.get(id).ok_or(RestartError::Unknown)?;
+            match slot.phase {
+                Phase::Stopping => return Err(RestartError::Stopping),
+                Phase::Busy if !force => return Err(RestartError::JobRunning),
+                _ => {}
+            }
+        }
+        log_info!(
+            "slot {id}: restart requested{}",
+            if force { " (forced)" } else { "" }
+        );
+        self.stop_slot(id);
+        self.touch();
+        Ok(())
+    }
+
+    /// Counts for the status page and the monitoring route.
+    pub fn status(&self) -> StatusView {
+        let inner = lock(&self.inner);
+        let mut v = StatusView {
+            repos: inner.state.repos.len(),
+            ..StatusView::default()
+        };
+        for slot in inner.slots.values() {
+            match slot.phase {
+                Phase::Starting => v.starting += 1,
+                Phase::Idle => v.idle += 1,
+                Phase::Busy => v.busy += 1,
+                Phase::Stopping => v.stopping += 1,
+            }
+        }
+        drop(inner);
+        v.watch = self.watch_view();
+        v
+    }
+
     pub fn is_connected(&self, repo: &str) -> bool {
         lock(&self.inner).state.repos.iter().any(|r| r == repo)
+    }
+
+    /// Last lines of a slot's output, `None` when there is no such slot.
+    pub fn slot_lines(&self, id: &str) -> Option<Vec<String>> {
+        lock(&self.inner)
+            .slots
+            .get(id)
+            .map(|s| s.log.iter().cloned().collect())
     }
 
     /// Last lines of a slot's output (already redacted).
@@ -1415,7 +1535,7 @@ impl Manager {
             slot.since = Instant::now();
         }
         drop(inner);
-        self.changed.notify_waiters();
+        self.touch();
     }
 
     /// Ends a slot: the runner is deleted on GitHub, the directories wiped, the record removed.
@@ -1466,7 +1586,7 @@ impl Manager {
         if let Some(message) = failure {
             self.record_failure(&record.repo, message);
         }
-        self.changed.notify_waiters();
+        self.touch();
         self.wake.notify_one();
     }
 
