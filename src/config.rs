@@ -63,6 +63,9 @@ pub struct AutoUpdate {
     pub releases_api_url: String,
     pub asset_pattern: String,
     pub interval: Duration,
+    pub max_download_bytes: u64,
+    pub max_unpacked_bytes: u64,
+    pub timeout: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -354,10 +357,14 @@ fn build(r: &mut Reader) -> Option<Config> {
         .list(vars::RUNNER_ARGS, Need::Optional)
         .unwrap_or_default();
     let bwrap = r.raw(vars::SANDBOX) == Some("bwrap");
+    let updates = r.raw(vars::RUNNER_AUTO_UPDATE) == Some("true");
     let check_args = r
         .list(
             vars::RUNNER_CHECK_ARGS,
-            Need::When(bwrap, "when the sandbox is bwrap (start-up self-test)"),
+            Need::When(
+                bwrap || updates,
+                "when the sandbox is bwrap (start-up self-test) or the runner auto update is on (it reads the version)",
+            ),
         )
         .unwrap_or_default();
     if let (Some(dir), Some(Mode::Persistent)) = (&runner_dir, mode)
@@ -496,6 +503,9 @@ fn build_auto_update(r: &mut Reader) -> Option<AutoUpdate> {
     let url = r.text(vars::RUNNER_RELEASES_API_URL, Need::When(on, why));
     let pattern = r.text(vars::RUNNER_ASSET_PATTERN, Need::When(on, why));
     let interval = r.seconds(vars::RUNNER_UPDATE_INTERVAL_SECS, Need::When(on, why));
+    let max_download = r.uint(vars::RUNNER_UPDATE_MAX_DOWNLOAD_MB, Need::When(on, why), 1);
+    let max_unpacked = r.uint(vars::RUNNER_UPDATE_MAX_UNPACKED_MB, Need::When(on, why), 1);
+    let timeout = r.seconds(vars::RUNNER_UPDATE_TIMEOUT_SECS, Need::When(on, why));
     if let Some(u) = &url {
         check_url(r, vars::RUNNER_RELEASES_API_URL, u);
     }
@@ -512,6 +522,9 @@ fn build_auto_update(r: &mut Reader) -> Option<AutoUpdate> {
             releases_api_url: url?,
             asset_pattern: pattern?,
             interval: interval?,
+            max_download_bytes: max_download?.saturating_mul(1024 * 1024),
+            max_unpacked_bytes: max_unpacked?.saturating_mul(1024 * 1024),
+            timeout: timeout?,
         })
     } else {
         None

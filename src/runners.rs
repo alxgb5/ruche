@@ -15,7 +15,9 @@ use crate::procfs::{self, Proc, ProcInfo};
 use crate::repos::RepoCache;
 use crate::sandbox::{self, SlotDirs};
 use crate::secret::{Redactor, Secret};
+use crate::selftest;
 use crate::store::{PendingCleanup, SlotRecord, State, Store};
+use crate::updater;
 use crate::watchdog::{Action, Resume, Watchdog};
 use crate::{log_debug, log_info, log_warn};
 use std::collections::{HashMap, VecDeque};
@@ -89,6 +91,8 @@ pub struct Settings {
     pub sandbox: Sandbox,
     /// Ruche's own environment, for the variables named in `sandbox.pass_env`.
     pub host_env: HashMap<String, String>,
+    /// The runner updater, when it is on (not changed by a reload).
+    pub auto_update: Option<updater::Settings>,
 }
 
 /// A pool setting: required in just-in-time mode, replaced by an unused value otherwise.
@@ -166,6 +170,23 @@ impl Settings {
             job_max: config.limits.job_max,
             sandbox: config.sandbox.clone(),
             host_env,
+            auto_update: config
+                .runner
+                .auto_update
+                .as_ref()
+                .map(|a| updater::Settings {
+                    releases_api_url: a.releases_api_url.clone(),
+                    asset_pattern: a.asset_pattern.clone(),
+                    interval: a.interval,
+                    max_download: a.max_download_bytes,
+                    max_unpacked: a.max_unpacked_bytes,
+                    timeout: a.timeout,
+                    runner_dir: config.runner.dir.clone(),
+                    entrypoint: config.runner.entrypoint.clone(),
+                    check_args: config.runner.check_args.clone(),
+                    data_dir: config.core.data_dir.clone(),
+                    persistent,
+                }),
         })
     }
 }
@@ -291,6 +312,28 @@ pub struct PersistentView {
     pub retry_in: Option<Duration>,
 }
 
+/// What the runner updater last did, as the UI shows it.
+#[derive(Clone, Debug)]
+pub struct UpdateView {
+    /// When it looked, how long ago.
+    pub age: Duration,
+    /// What it found: up to date, updated, waiting, or why it failed.
+    pub text: String,
+    pub failed: bool,
+}
+
+/// A runner directory that an update replaced: removed once no slot started before the exchange
+struct Retired {
+    path: PathBuf,
+    at: Instant,
+}
+
+struct UpdateState {
+    at: Instant,
+    text: String,
+    failed: bool,
+}
+
 /// A connected repository as the UI shows it.
 #[derive(Clone, Debug)]
 pub struct RepoView {
@@ -350,6 +393,12 @@ pub struct Manager {
     /// Counts the changes, so a stream cannot miss one between two waits.
     version: AtomicU64,
     closing: AtomicBool,
+    /// The runner program is being replaced: nothing new is started meanwhile.
+    held: AtomicBool,
+    /// What the updater last did, for the UI.
+    update: Mutex<Option<UpdateState>>,
+    /// Runner directories replaced by an update that running slots may still mount.
+    retired: Mutex<Vec<Retired>>,
     watch: Mutex<WatchState>,
 }
 
@@ -437,6 +486,9 @@ impl Manager {
             changed: Notify::new(),
             version: AtomicU64::new(0),
             closing: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            update: Mutex::new(None),
+            retired: Mutex::new(Vec::new()),
             watch,
         });
         let main_loop = manager.clone();
@@ -453,6 +505,16 @@ impl Manager {
         ) {
             let guard = manager.clone();
             tokio::spawn(async move { guard.watchdog_loop(Proc::new(&dir), every).await });
+        }
+        if let Some(u) = manager.cfg().auto_update.clone() {
+            let agent = format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            match updater::Updater::new(u, &agent) {
+                Ok(updater) => {
+                    let m = manager.clone();
+                    tokio::spawn(async move { m.update_loop(updater).await });
+                }
+                Err(e) => log_warn!("the runner updater is off: {e}"),
+            }
         }
         Ok(manager)
     }
@@ -936,6 +998,9 @@ impl Manager {
 
     fn start_persistent_runner(self: &Arc<Self>) {
         let stop = Arc::new(Notify::new());
+        if self.held.load(Ordering::SeqCst) {
+            return;
+        }
         {
             let mut inner = lock(&self.inner);
             if inner.slots.contains_key(PERSISTENT_ID) {
@@ -1040,6 +1105,82 @@ impl Manager {
             .collect()
     }
 
+    /// What the runner updater last did (`None` when it is off or has not looked yet).
+    pub fn update_view(&self) -> Option<UpdateView> {
+        lock(&self.update).as_ref().map(|u| UpdateView {
+            age: u.at.elapsed(),
+            text: u.text.clone(),
+            failed: u.failed,
+        })
+    }
+
+    pub(crate) fn set_update(&self, text: String, failed: bool) {
+        *lock(&self.update) = Some(UpdateState {
+            at: Instant::now(),
+            text,
+            failed,
+        });
+        self.changed.notify_waiters();
+    }
+
+    /// Removes the retired runner directories that no running slot can still use: a slot started
+    /// before the exchange mounts files of the old directory (`bwrap` binds them from the host),
+    /// so it must outlive them.
+    fn sweep_retired(&self) {
+        let starts: Vec<Instant> = lock(&self.inner)
+            .slots
+            .values()
+            .map(|s| s.started)
+            .collect();
+        let due: Vec<PathBuf> = {
+            let mut retired = lock(&self.retired);
+            let (done, keep): (Vec<Retired>, Vec<Retired>) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|r| !starts.iter().any(|s| *s < r.at));
+            *retired = keep;
+            done.into_iter().map(|r| r.path).collect()
+        };
+        for path in due {
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = updater::remove_all(&path) {
+                    log_warn!("cannot remove the old runner directory: {e}");
+                }
+            });
+        }
+    }
+
+    /// Looks for a newer runner now, then at every interval, until Ruche stops.
+    async fn update_loop(self: Arc<Self>, updater: updater::Updater) {
+        updater::remove_leftovers(&updater.settings.runner_dir);
+        let hooks = UpdateHooks(self.clone());
+        loop {
+            if self.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            match updater.run_once(&hooks).await {
+                Ok(updater::Outcome::UpToDate(v)) => {
+                    log_debug!("runner {v} is the latest");
+                    self.set_update(format!("runner {v} is the latest"), false);
+                }
+                Ok(updater::Outcome::Updated { from, to }) => {
+                    self.set_update(format!("updated from {from} to {to}"), false);
+                }
+                Ok(updater::Outcome::Postponed(v)) => {
+                    log_info!("runner update to {v} waits: a job is running");
+                    self.set_update(
+                        format!("update to {v} waits for the next check (a job is running)"),
+                        false,
+                    );
+                }
+                Err(e) => {
+                    log_warn!("runner update failed: {e}");
+                    self.set_update(format!("update failed: {e}"), true);
+                }
+            }
+            tokio::time::sleep(updater.settings.interval).await;
+        }
+    }
+
     /// Something changed (a slot, a phase, the repositories): wakes the waiters and bumps the version.
     fn touch(&self) {
         self.version.fetch_add(1, Ordering::SeqCst);
@@ -1141,6 +1282,7 @@ impl Manager {
                 return;
             }
             self.retry_pending().await;
+            self.sweep_retired();
             self.enforce_job_limit();
             let repos: Vec<String> = lock(&self.inner).state.repos.clone();
             for repo in repos {
@@ -1154,7 +1296,7 @@ impl Manager {
     }
 
     async fn tick_repo(self: &Arc<Self>, repo: &str) {
-        if self.closing.load(Ordering::SeqCst) {
+        if self.closing.load(Ordering::SeqCst) || self.held.load(Ordering::SeqCst) {
             return;
         }
         let (supply, total) = {
@@ -1482,6 +1624,7 @@ impl Manager {
         if let Some(message) = failure {
             self.record_failure(&record.repo, message);
         }
+        self.sweep_retired();
         self.touch();
         self.wake.notify_one();
     }
@@ -1500,6 +1643,83 @@ impl Manager {
         rt.blocked_until = Some(Instant::now() + delay);
         log_warn!("{repo}: {message} (next try in {} s)", delay.as_secs());
         rt.last_error = Some(message);
+    }
+}
+
+/// The supervisor's part of a runner update.
+struct UpdateHooks(Arc<Manager>);
+
+impl updater::Hooks for UpdateHooks {
+    fn job_running(&self) -> bool {
+        let m = &self.0;
+        m.cfg().persistent
+            && lock(&m.inner)
+                .slots
+                .get(PERSISTENT_ID)
+                .is_some_and(|s| s.phase == Phase::Busy)
+    }
+
+    async fn hold(&self) -> Result<(), String> {
+        let m = &self.0;
+        m.held.store(true, Ordering::SeqCst);
+        if !m.cfg().persistent {
+            // Running slots keep their own copy of the program; only new ones wait.
+            return Ok(());
+        }
+        // The runner of `persistent` mode is replaced in place: it must be idle, and stops.
+        let busy = lock(&m.inner)
+            .slots
+            .get(PERSISTENT_ID)
+            .is_some_and(|s| s.phase == Phase::Busy);
+        if busy {
+            self.release();
+            return Err("a job is running".to_string());
+        }
+        m.stop_slot(PERSISTENT_ID);
+        let deadline = Instant::now() + m.cfg().grace + Duration::from_secs(1);
+        if m.wait_slots(deadline, |_| true).await > 0 {
+            self.release();
+            return Err("the runner did not stop in time".to_string());
+        }
+        Ok(())
+    }
+
+    fn release(&self) {
+        self.0.held.store(false, Ordering::SeqCst);
+        self.0.wake.notify_one();
+    }
+
+    async fn read_version(&self, dir: &Path) -> Result<Vec<u64>, String> {
+        let cfg = self.0.cfg();
+        let limit = cfg.auto_update.as_ref().map_or(cfg.grace, |u| u.timeout);
+        let text = selftest::version_output(&cfg, dir, limit).await?;
+        updater::version_in_output(&text).ok_or_else(|| "the runner printed no version".to_string())
+    }
+
+    fn installed(&self, old: PathBuf) {
+        let m = &self.0;
+        if m.cfg().persistent {
+            // The runner was stopped for the exchange: nothing mounts the old directory.
+            if let Err(e) = updater::remove_all(&old) {
+                log_warn!("cannot remove the old runner directory: {e}");
+            }
+            return;
+        }
+        // Just-in-time mode: running slots keep mounting the old directory until they end.
+        lock(&m.retired).push(Retired {
+            path: old,
+            at: Instant::now(),
+        });
+        // Idle runners are replaced so that they use the new program.
+        let idle: Vec<String> = lock(&m.inner)
+            .slots
+            .iter()
+            .filter(|(_, s)| s.phase == Phase::Idle)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in idle {
+            m.stop_slot(&id);
+        }
     }
 }
 
