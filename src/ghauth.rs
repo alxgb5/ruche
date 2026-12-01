@@ -868,6 +868,7 @@ impl Auth {
             inner.error = None;
         }
         self.set_client_token(Some(access));
+        log_info!("GitHub token renewed");
         self.changed.notify_waiters();
         Ok(())
     }
