@@ -50,6 +50,7 @@ fn with_bwrap(t: &TempDir, e: &mut Env) {
     set(e, vars::SANDBOX_NET, "host");
     set(e, vars::SANDBOX_RO_BINDS, ro.to_str().unwrap());
     set(e, vars::SANDBOX_PATH, ro.to_str().unwrap());
+    set(e, vars::RUNNER_CHECK_ARGS, "--version");
 }
 
 fn vars_in(errors: &[ConfigError]) -> Vec<&str> {
@@ -212,6 +213,7 @@ fn bwrap_requires_its_variables() {
         vars::SANDBOX_NET,
         vars::SANDBOX_RO_BINDS,
         vars::SANDBOX_PATH,
+        vars::RUNNER_CHECK_ARGS,
     ] {
         assert!(
             v.iter().any(|x| x == name),
@@ -260,8 +262,10 @@ fn ram_thresholds_come_in_pairs_and_are_ordered() {
         .collect::<Vec<_>>();
     assert!(v.iter().any(|x| x == vars::RUNNER_WORKER_NAME));
     assert!(v.iter().any(|x| x == vars::WATCHDOG_INTERVAL_SECS));
+    assert!(vars_in(&Config::load(&e).unwrap_err()).contains(&vars::PROC_DIR));
     set(&mut e, vars::RUNNER_WORKER_NAME, "Worker");
     set(&mut e, vars::WATCHDOG_INTERVAL_SECS, "5");
+    set(&mut e, vars::PROC_DIR, t.dir("fake-proc").to_str().unwrap());
     let c = Config::load(&e).unwrap().config;
     assert_eq!(
         c.limits.ram,
@@ -697,6 +701,35 @@ fn runner_args_pass_env_and_refresh_are_optional_and_validated() {
         assert_eq!(
             vars_in(&Config::load(&e).unwrap_err()),
             vec![vars::SANDBOX_PASS_ENV],
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn read_only_mounts_are_parsed_and_checked() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_bwrap(&t, &mut e);
+    let host = t.file("real-resolv", "nameserver x");
+    set(
+        &mut e,
+        vars::SANDBOX_RO_MOUNTS,
+        format!("{}:/inside/resolv", host.display()),
+    );
+    let m = Config::load(&e).unwrap().config.sandbox.ro_mounts;
+    assert_eq!(m, vec![(host.clone(), PathBuf::from("/inside/resolv"))]);
+    for bad in [
+        "no-colon".to_string(),
+        format!("{}:relative", host.display()),
+        "relative:/inside".to_string(),
+        format!("{}:/a/../b", host.display()),
+        "/does/not/exist:/inside".to_string(),
+    ] {
+        set(&mut e, vars::SANDBOX_RO_MOUNTS, &bad);
+        assert_eq!(
+            vars_in(&Config::load(&e).unwrap_err()),
+            vec![vars::SANDBOX_RO_MOUNTS],
             "{bad}"
         );
     }

@@ -70,6 +70,8 @@ pub struct Runner {
     pub dir: PathBuf,
     pub entrypoint: PathBuf,
     pub args: Vec<String>,
+    /// Arguments that make the runner start, print and exit: the sandbox self-test.
+    pub check_args: Vec<String>,
     pub name_prefix: Option<String>,
     pub labels: Vec<String>,
     pub worker_name: Option<String>,
@@ -99,6 +101,8 @@ pub struct Sandbox {
     pub net: Option<SandboxNet>,
     pub pasta_path: Option<PathBuf>,
     pub ro_binds: Vec<PathBuf>,
+    /// Host file shown at another path inside the sandbox (host path, path inside).
+    pub ro_mounts: Vec<(PathBuf, PathBuf)>,
     pub rw_binds: Vec<PathBuf>,
     pub symlinks: Vec<(String, String)>,
     pub path: Option<String>,
@@ -122,6 +126,8 @@ pub struct Limits {
     pub job_max: Option<Duration>,
     pub ram: Option<RamThresholds>,
     pub watchdog_interval: Option<Duration>,
+    /// Where the kernel shows processes and memory (the `proc` file system).
+    pub proc_dir: Option<PathBuf>,
     pub pause_max: Option<Duration>,
 }
 
@@ -346,6 +352,13 @@ fn build(r: &mut Reader) -> Option<Config> {
     let args = r
         .list(vars::RUNNER_ARGS, Need::Optional)
         .unwrap_or_default();
+    let bwrap = r.raw(vars::SANDBOX) == Some("bwrap");
+    let check_args = r
+        .list(
+            vars::RUNNER_CHECK_ARGS,
+            Need::When(bwrap, "when the sandbox is bwrap (start-up self-test)"),
+        )
+        .unwrap_or_default();
     let name_prefix = r.text(vars::RUNNER_NAME_PREFIX, Need::When(jit, "in jit mode"));
     let labels = r
         .list(vars::RUNNER_LABELS, Need::When(jit, "in jit mode"))
@@ -418,6 +431,7 @@ fn build(r: &mut Reader) -> Option<Config> {
             dir: runner_dir?,
             entrypoint: entrypoint?,
             args,
+            check_args,
             name_prefix,
             labels,
             worker_name,
@@ -591,6 +605,7 @@ fn build_sandbox(r: &mut Reader) -> Option<Sandbox> {
         ),
     );
     let ro_binds = bind_list(r, vars::SANDBOX_RO_BINDS, Need::When(bwrap, why), true);
+    let ro_mounts = build_mounts(r);
     let rw_binds = bind_list(r, vars::SANDBOX_RW_BINDS, Need::Optional, false);
     let symlinks = build_symlinks(r);
     let path = r.text(vars::SANDBOX_PATH, Need::When(bwrap, why));
@@ -603,6 +618,7 @@ fn build_sandbox(r: &mut Reader) -> Option<Sandbox> {
         net,
         pasta_path,
         ro_binds,
+        ro_mounts,
         rw_binds,
         symlinks,
         path,
@@ -626,6 +642,32 @@ fn bind_list(r: &mut Reader, name: &str, need: Need, must_exist: bool) -> Vec<Pa
             } else {
                 out.push(p);
             }
+        }
+    }
+    out
+}
+
+fn build_mounts(r: &mut Reader) -> Vec<(PathBuf, PathBuf)> {
+    let Some(items) = r.list(vars::SANDBOX_RO_MOUNTS, Need::Optional) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let parsed = item.split_once(':').and_then(|(host, inside)| {
+            let (host, inside) = (PathBuf::from(host), PathBuf::from(inside));
+            let ok = host.is_absolute()
+                && inside.is_absolute()
+                && !paths::has_parent_component(&host)
+                && !paths::has_parent_component(&inside)
+                && host.exists();
+            ok.then_some((host, inside))
+        });
+        match parsed {
+            Some(pair) => out.push(pair),
+            None => r.error(
+                vars::SANDBOX_RO_MOUNTS,
+                "each item must look like /host/path:/path/inside, both absolute without '..', the host path must exist",
+            ),
         }
     }
     out
@@ -756,6 +798,10 @@ fn build_limits(r: &mut Reader) -> Limits {
         vars::WATCHDOG_INTERVAL_SECS,
         Need::When(ram.is_some(), "when the RAM watchdog is on"),
     );
+    let proc_dir = r.existing_dir(
+        vars::PROC_DIR,
+        Need::When(ram.is_some(), "when the RAM watchdog is on"),
+    );
     let pause_max = r.seconds(vars::PAUSE_MAX_SECS, Need::Optional);
     Limits {
         cpu_cores,
@@ -764,6 +810,7 @@ fn build_limits(r: &mut Reader) -> Limits {
         job_max,
         ram,
         watchdog_interval,
+        proc_dir,
         pause_max,
     }
 }
