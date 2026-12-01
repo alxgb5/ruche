@@ -104,6 +104,18 @@ pub fn check_password(password: &str, record: &PasswordRecord) -> bool {
     .is_ok()
 }
 
+/// Only the letters and digits of a text, in capitals.
+fn letters_and_digits(text: &str) -> String {
+    text.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+/// Iterations below which Ruche warns at start (a recommendation for PBKDF2-HMAC-SHA256, shown in
+/// `.env.example` and the docs: lower is accepted, only slower to guess for nobody).
+pub const RECOMMENDED_MIN_ITERATIONS: u32 = 600_000;
+
 /// A fresh setup code like `K7QM-2XPD`: no 0/O or 1/I, 8 characters (about 40 bits), for a code that
 /// is used once, in minutes, behind the login throttle.
 fn new_setup_code() -> Result<String, Error> {
@@ -172,6 +184,16 @@ impl Admin {
         self.settings.env.is_none() && self.settings.store.is_some()
     }
 
+    /// A warning when the hash of a password set here is cheaper than the recommendation.
+    pub fn cost_warning(&self) -> Option<String> {
+        let n = self.settings.iterations?.get();
+        (self.settings.env.is_none() && n < RECOMMENDED_MIN_ITERATIONS).then(|| {
+            format!(
+                "RUCHE_PASSWORD_HASH_ITERATIONS is {n}, under the recommended {RECOMMENDED_MIN_ITERATIONS}: a stolen store is cheaper to guess against"
+            )
+        })
+    }
+
     pub fn min_chars(&self) -> Option<usize> {
         self.settings.min_chars
     }
@@ -232,13 +254,11 @@ impl Admin {
         let Some(expected) = expected else {
             return err("the first setup is already done");
         };
-        // Spaces and case do not matter when copying a code from a terminal.
-        let given: String = code
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_uppercase();
-        if !constant_time_eq(given.as_bytes(), expected.as_bytes()) {
+        // Spaces, hyphens and case do not matter when copying a code from a terminal.
+        if !constant_time_eq(
+            letters_and_digits(code).as_bytes(),
+            letters_and_digits(&expected).as_bytes(),
+        ) {
             return err("the setup code is wrong");
         }
         self.check_new(new, again)?;
