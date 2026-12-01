@@ -161,11 +161,34 @@ impl fmt::Debug for Tokens {
     }
 }
 
+/// The administrator's password as a salted, slow hash (never the password).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasswordRecord {
+    pub salt: Vec<u8>,
+    pub iterations: u32,
+    pub hash: Vec<u8>,
+}
+
 /// What the store holds.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Document {
     pub app: Option<AppIdentity>,
     pub tokens: Option<Tokens>,
+    /// A GitHub token typed in the settings screen (`RUCHE_GITHUB_AUTH=token` without the variable).
+    pub github_token: Option<Secret>,
+    /// The administrator's password, set at the first setup or changed in the settings screen.
+    pub password: Option<PasswordRecord>,
+}
+
+impl fmt::Debug for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Document")
+            .field("app", &self.app)
+            .field("tokens", &self.tokens)
+            .field("github_token", &self.github_token)
+            .field("password", &self.password.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -185,9 +208,33 @@ struct WireTokens {
 }
 
 #[derive(Serialize, Deserialize, Default)]
+struct WirePassword {
+    salt: String,
+    iterations: u32,
+    hash: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
 struct Wire {
     app: Option<WireApp>,
     tokens: Option<WireTokens>,
+    #[serde(default)]
+    github_token: Option<String>,
+    #[serde(default)]
+    password: Option<WirePassword>,
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len() / 2)
+        .map(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok())
+        .collect()
 }
 
 impl Document {
@@ -204,6 +251,12 @@ impl Document {
                 refresh: t.refresh.as_ref().map(|r| r.expose().to_string()),
                 refresh_expires: t.refresh_expires,
                 login: t.login.clone(),
+            }),
+            github_token: self.github_token.as_ref().map(|t| t.expose().to_string()),
+            password: self.password.as_ref().map(|p| WirePassword {
+                salt: to_hex(&p.salt),
+                iterations: p.iterations,
+                hash: to_hex(&p.hash),
             }),
         };
         serde_json::to_vec(&wire).map_err(|_| Error("cannot encode the store".to_string()))
@@ -225,7 +278,59 @@ impl Document {
                 refresh_expires: t.refresh_expires,
                 login: t.login,
             }),
+            github_token: wire.github_token.filter(|t| !t.is_empty()).map(Secret::new),
+            password: match wire.password {
+                Some(p) => Some(PasswordRecord {
+                    salt: from_hex(&p.salt)
+                        .ok_or_else(|| Error("the stored settings are not valid".to_string()))?,
+                    iterations: p.iterations,
+                    hash: from_hex(&p.hash)
+                        .ok_or_else(|| Error("the stored settings are not valid".to_string()))?,
+                }),
+                None => None,
+            },
         })
+    }
+}
+
+/// The store shared by everything that writes to it. Every read-modify-write is one step under one
+/// lock, so a renewal of the GitHub token, a password change and a typed token never interleave.
+pub struct Shared {
+    vault: Vault,
+    lock: std::sync::Mutex<()>,
+}
+
+impl Shared {
+    pub fn new(vault: Vault) -> Shared {
+        Shared {
+            vault,
+            lock: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// Takes the store lock. Hold it for a whole read-modify-write.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The store itself; reading or writing it without holding `lock` is for a single step only.
+    pub fn vault(&self) -> &Vault {
+        &self.vault
+    }
+
+    /// What the store holds now (empty when nothing was stored).
+    pub fn read(&self) -> Result<Document, Error> {
+        let _g = self.lock();
+        Ok(self.vault.read()?.unwrap_or_default())
+    }
+
+    /// Reads, lets `change` modify, writes: one step.
+    pub fn update<R>(&self, change: impl FnOnce(&mut Document) -> R) -> Result<R, Error> {
+        let _g = self.lock();
+        let mut doc = self.vault.read()?.unwrap_or_default();
+        let out = change(&mut doc);
+        self.vault.write(&doc)?;
+        Ok(out)
     }
 }
 

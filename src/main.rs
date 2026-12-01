@@ -4,7 +4,7 @@ use ruche::reload::Reloader;
 use ruche::repos::RepoCache;
 use ruche::runners::{self, Manager};
 use ruche::selftest;
-use ruche::vault::{self, AppIdentity, Key, Vault};
+use ruche::vault::{self, AppIdentity, Key, Shared, Vault};
 use ruche::web::{self, AppState, Settings};
 use ruche::{log, log_debug, log_error, log_info, log_warn};
 use std::os::unix::fs::DirBuilderExt;
@@ -244,7 +244,10 @@ fn run() -> ExitCode {
                     user_agent: format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
                     env_app,
                 },
-                Vault::new(config.core.data_dir.join(vault::STORE_FILE), key),
+                Arc::new(Shared::new(Vault::new(
+                    config.core.data_dir.join(vault::STORE_FILE),
+                    key,
+                ))),
             ))
         }
         _ => None,

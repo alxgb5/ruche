@@ -1344,7 +1344,7 @@ mod github_routes {
     use crate::github::{Client, Settings as GithubSettings};
     use crate::secret::Secret;
     use crate::testutil::{MockResponse, MockServer, TempDir};
-    use crate::vault::{Key, Vault};
+    use crate::vault::{Key, Shared, Vault};
     use std::time::Duration;
 
     const PUBLIC: &str = "https://ruche.example.test";
@@ -1411,7 +1411,7 @@ mod github_routes {
                 user_agent: "ruche-test/0".to_string(),
                 env_app: None,
             },
-            Vault::new(t.path().join("vault.bin"), key),
+            Arc::new(Shared::new(Vault::new(t.path().join("vault.bin"), key))),
             Some(client.clone()),
         )
         .unwrap();

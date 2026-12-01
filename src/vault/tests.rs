@@ -15,6 +15,12 @@ fn doc() -> Document {
             refresh_expires: Some(2_000),
             login: Some("octo".to_string()),
         }),
+        github_token: Some(Secret::new("ghp_typed-token".to_string())),
+        password: Some(PasswordRecord {
+            salt: vec![1, 2, 3, 4],
+            iterations: 7,
+            hash: vec![9, 8, 7],
+        }),
     }
 }
 
@@ -44,6 +50,12 @@ fn what_is_written_is_read_back() {
         (Some(1_000), Some(2_000))
     );
     assert_eq!(tokens.login.as_deref(), Some("octo"));
+    assert_eq!(back.github_token.unwrap().expose(), "ghp_typed-token");
+    let p = back.password.unwrap();
+    assert_eq!(
+        (p.salt, p.iterations, p.hash),
+        (vec![1, 2, 3, 4], 7, vec![9, 8, 7])
+    );
 }
 
 #[test]

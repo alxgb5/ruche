@@ -1,7 +1,7 @@
 use super::*;
 use crate::github::Settings as GithubSettings;
 use crate::testutil::{MockResponse, MockServer, Recorded, TempDir};
-use crate::vault::Key;
+use crate::vault::{Key, Shared, Vault};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PUBLIC: &str = "https://ruche.example.test";
@@ -52,7 +52,7 @@ async fn scene_with(handler: Handler, ttl: Duration, env_app: Option<AppIdentity
     let server = MockServer::start(handler).await;
     let keyfile = t.path().join("key");
     let (key, _) = Key::load_or_create(&keyfile).unwrap();
-    let vault = Vault::new(t.path().join("vault.bin"), key);
+    let vault = Arc::new(Shared::new(Vault::new(t.path().join("vault.bin"), key)));
     let client = client_for(&server);
     let auth = Auth::open(settings(&server, ttl, env_app), vault, Some(client.clone())).unwrap();
     Scene {
@@ -72,17 +72,16 @@ fn reopen(s: &Scene) -> Result<Arc<Auth>, Error> {
     let (key, _) = Key::load_or_create(&s.keyfile).unwrap();
     Auth::open(
         settings(&s.server, Duration::from_secs(600), None),
-        Vault::new(s.t.path().join("vault.bin"), key),
+        Arc::new(Shared::new(Vault::new(s.t.path().join("vault.bin"), key))),
         Some(s.client.clone()),
     )
 }
 
 fn stored(s: &Scene) -> Document {
     let (key, _) = Key::load_or_create(&s.keyfile).unwrap();
-    Vault::new(s.t.path().join("vault.bin"), key)
+    Arc::new(Shared::new(Vault::new(s.t.path().join("vault.bin"), key)))
         .read()
         .unwrap()
-        .unwrap_or_default()
 }
 
 /// A GitHub that knows one App and gives tokens.
@@ -621,7 +620,7 @@ async fn after_a_restart_the_stored_connection_is_used_again() {
     let (key, _) = Key::load_or_create(&s.keyfile).unwrap();
     let again = Auth::open(
         settings(&s.server, Duration::from_secs(600), None),
-        Vault::new(s.t.path().join("vault.bin"), key),
+        Arc::new(Shared::new(Vault::new(s.t.path().join("vault.bin"), key))),
         Some(fresh.clone()),
     )
     .unwrap();
@@ -646,7 +645,7 @@ async fn a_store_that_cannot_be_read_stops_the_start_with_the_reason() {
         .0;
     let e = Auth::open(
         settings(&s.server, Duration::from_secs(600), None),
-        Vault::new(s.t.path().join("vault.bin"), other),
+        Arc::new(Shared::new(Vault::new(s.t.path().join("vault.bin"), other))),
         None,
     )
     .err()
