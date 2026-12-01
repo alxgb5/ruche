@@ -274,6 +274,27 @@ fn the_unpacked_size_is_limited() {
     assert!(err.0.contains("MAX_UNPACKED"), "{err}");
 }
 
+/// Runs a program directly to read its version (tests only: Ruche itself runs it like a job).
+async fn program_version(
+    dir: &Path,
+    entrypoint: &Path,
+    check_args: &[String],
+    limit: Duration,
+) -> Result<Vec<u64>, Error> {
+    let mut command = tokio::process::Command::new(dir.join(entrypoint));
+    command
+        .args(check_args)
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(limit, command.output())
+        .await
+        .map_err(|_| Error("no answer in time".to_string()))?
+        .map_err(|e| Error(format!("cannot run the runner: {e}")))?;
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    version_in_output(&text).ok_or_else(|| Error("no version".to_string()))
+}
+
 // ---------------------------------------------------------------- one attempt
 
 struct Fake {
@@ -310,7 +331,18 @@ impl Hooks for Fake {
     fn release(&self) {
         self.releases.fetch_add(1, Ordering::SeqCst);
     }
-    fn installed(&self) {
+    async fn read_version(&self, dir: &Path) -> Result<Vec<u64>, String> {
+        program_version(
+            dir,
+            Path::new("bin/Runner.Listener"),
+            &["--version".to_string()],
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|e| e.0)
+    }
+    fn installed(&self, old: PathBuf) {
+        let _ = remove_all(&old);
         self.installed.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -661,4 +693,114 @@ async fn an_unreachable_release_address_is_a_plain_error() {
     let e = u.run_once(&Fake::new()).await.unwrap_err();
     assert!(e.0.contains("cannot read the latest release"), "{e}");
     assert!(!e.0.contains("127.0.0.1"), "no address in the message: {e}");
+}
+
+// ---------------------------------------------------------------- review points of #11
+
+#[test]
+fn a_chain_of_links_that_climbs_out_is_refused_after_unpacking() {
+    // `x -> ../..` is inside (the root), `q -> x/../..` looks fine lexically but resolves two
+    // levels above the new directory.
+    let t = TempDir::new();
+    let archive = t.path().join("a.tar.gz");
+    fs::write(
+        &archive,
+        targz(|b| {
+            add_raw(b, "d1/d2/x", tar::EntryType::Symlink, Some("../.."), b"");
+            add_raw(b, "d1/d2/q", tar::EntryType::Symlink, Some("x/../.."), b"");
+        }),
+    )
+    .unwrap();
+    let e = unpack(&archive, &t.path().join("dest"), 1 << 20).unwrap_err();
+    assert!(e.0.contains("leaves its directory"), "{e}");
+}
+
+#[test]
+fn a_link_to_nothing_is_refused() {
+    let t = TempDir::new();
+    let archive = t.path().join("a.tar.gz");
+    fs::write(
+        &archive,
+        targz(|b| add_raw(b, "l", tar::EntryType::Symlink, Some("missing"), b"")),
+    )
+    .unwrap();
+    let e = unpack(&archive, &t.path().join("dest"), 1 << 20).unwrap_err();
+    assert!(e.0.contains("points nowhere"), "{e}");
+}
+
+#[tokio::test]
+async fn a_registration_name_planted_as_a_link_in_the_archive_cannot_redirect_the_copy() {
+    // The archive makes `.credentials` a link to the runner script; copying the registration
+    // over it must replace the link, not write through it.
+    let s = scene("2.8.0", "2.9.0", true, |a, hash, _| {
+        *a = targz(|b| {
+            add_file(b, "bin/Runner.Listener", 0o755, program("2.9.0").as_bytes());
+            add_raw(
+                b,
+                ".credentials",
+                tar::EntryType::Symlink,
+                Some("bin/Runner.Listener"),
+                b"",
+            );
+            add_raw(
+                b,
+                ".runner",
+                tar::EntryType::Symlink,
+                Some("bin/Runner.Listener"),
+                b"",
+            );
+        });
+        *hash = sha_of(a);
+    })
+    .await;
+    s.updater.run_once(&Fake::new()).await.unwrap();
+    let meta = fs::symlink_metadata(s.runner.join(".credentials")).unwrap();
+    assert!(meta.file_type().is_file(), "a regular file, not a link");
+    assert_eq!(
+        fs::read_to_string(s.runner.join(".credentials")).unwrap(),
+        "{\"secret\":1}"
+    );
+    assert_eq!(
+        fs::read_to_string(s.runner.join(".runner")).unwrap(),
+        "{\"registration\":1}"
+    );
+    assert_eq!(
+        fs::read_to_string(s.runner.join("bin/Runner.Listener")).unwrap(),
+        program("2.9.0"),
+        "the program was not overwritten"
+    );
+}
+
+#[tokio::test]
+async fn a_release_answer_over_the_limit_is_refused() {
+    let s = scene("2.8.0", "2.9.0", false, |_, _, _| {}).await;
+    let mut settings = s.updater.settings.clone();
+    settings.max_download = 10; // smaller than any release answer
+    let u = Updater::new(settings, "ruche-test/0").unwrap();
+    let e = u.run_once(&Fake::new()).await.unwrap_err();
+    assert!(e.0.contains("too big"), "{e}");
+}
+
+#[test]
+fn the_scheme_of_an_address_is_read() {
+    assert_eq!(scheme_of("https://a.example.test/x"), "https");
+    assert_eq!(scheme_of("http://a"), "http");
+    assert_eq!(scheme_of("nonsense"), "");
+}
+
+#[test]
+fn leftovers_are_removed_only_when_the_runner_directory_is_there() {
+    let t = TempDir::new();
+    let dir = t.dir("home/runner");
+    let stale_new = t.dir("home/.runner.ruche-new");
+    let stale_old = t.dir("home/.runner.ruche-old-123");
+    let unrelated = t.dir("home/.other.ruche-new");
+    remove_leftovers(&dir);
+    assert!(!stale_new.exists() && !stale_old.exists());
+    assert!(unrelated.exists(), "other names are left alone");
+    // The runner directory is missing: the old copy may be the only one, keep it.
+    let t = TempDir::new();
+    let old = t.dir("home/.runner.ruche-old-123");
+    remove_leftovers(&t.path().join("home/runner"));
+    assert!(old.exists());
 }

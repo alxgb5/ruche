@@ -225,12 +225,18 @@ the log and the dashboard, the next try comes at the next interval).
    one in the release notes on the line that names the archive (none, or two different ones: refused).
 3. It is unpacked next to the runner directory (same file system), entry by entry: no absolute path,
    no `..`, no link leaving the directory, no hard link, device or fifo, at most
-   `RUCHE_RUNNER_UPDATE_MAX_UNPACKED_MB`. The new program must run and report the expected version.
+   `RUCHE_RUNNER_UPDATE_MAX_UNPACKED_MB`. Every link is then resolved for real and must end inside the
+   new directory (chains of links that climb out are refused). The installed and the new program are
+   asked for their version like a job is run (in the configured sandbox, cleared environment), never
+   as Ruche itself; the new one must report the expected version. A release or download redirected
+   to another protocol is refused, and the release answer is read only up to the download limit.
 4. `persistent` mode: nothing is downloaded while a job runs; the runner must be idle, it is stopped,
    its registration files are copied into the new directory, the two directories are exchanged by two
-   renames (the old one is put back if the second fails), the runner starts again. `jit` mode: new
-   runners wait for the exchange, running ones keep the program they started with, idle ones are
-   replaced so that they use the new one.
+   renames (the old one is put back if the second fails), the runner starts again; registration files
+   are re-created exclusively without following links. `jit` mode: new runners wait for the exchange;
+   running slots mount files of the old directory (`bwrap` binds them from the host), so **the old
+   directory is kept until no slot started before the exchange is left**, then removed; idle ones are
+   replaced so that they use the new program.
 5. The parent of the runner directory must be writable (the new directory is a hidden sibling). If
    Ruche is killed between the two renames, the old directory is the hidden sibling named
    `.<name>.ruche-old-<pid>`: rename it back.

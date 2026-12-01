@@ -36,6 +36,8 @@ struct Job<'a> {
     host_env: &'a HashMap<String, String>,
     limit: Duration,
     extra_ro: &'a [PathBuf],
+    /// Return the standard output too (the version request), not only the error output.
+    capture: bool,
 }
 
 /// Runs the check command in the sandbox. `Ok` when the sandbox is off (tests only) or when the
@@ -61,6 +63,7 @@ pub async fn run(s: &Settings) -> Result<(), String> {
         host_env: &s.host_env,
         limit: s.grace,
         extra_ro: &[],
+        capture: false,
     };
     let mut result = run_in(&job).await.map(|_| ());
     if result.is_ok() && s.sandbox.net == Some(SandboxNet::Pasta) {
@@ -95,6 +98,7 @@ async fn probe(
         host_env: &s.host_env,
         limit: s.grace,
         extra_ro: &extra,
+        capture: false,
     })
     .await
 }
@@ -185,16 +189,26 @@ async fn check_network(s: &Settings, dirs: &SlotDirs) -> Result<(), String> {
 /// Runs a command in the sandbox and returns what it printed on its error output.
 async fn run_in(job: &Job<'_>) -> Result<String, String> {
     let entries = sandbox::runner_entries(job.runner_dir).map_err(|e| e.to_string())?;
-    let plan = sandbox::build(&sandbox::Spec {
-        config: job.sandbox,
-        runner_dir: job.runner_dir,
-        runner_entries: &entries,
-        entrypoint: job.entrypoint,
-        args: job.args,
-        slot: job.dirs,
-        extra_ro_binds: job.extra_ro,
-    })
-    .map_err(|e| e.to_string())?;
+    let plan = if job.sandbox.kind == SandboxKind::None {
+        // Tests only: no sandbox, the program of the directory itself (never the host's own
+        // environment: it is cleared below like in every other case).
+        sandbox::Plan {
+            program: job.runner_dir.join(job.entrypoint),
+            args: job.args.iter().map(std::ffi::OsString::from).collect(),
+            cwd: job.runner_dir.to_path_buf(),
+        }
+    } else {
+        sandbox::build(&sandbox::Spec {
+            config: job.sandbox,
+            runner_dir: job.runner_dir,
+            runner_entries: &entries,
+            entrypoint: job.entrypoint,
+            args: job.args,
+            slot: job.dirs,
+            extra_ro_binds: job.extra_ro,
+        })
+        .map_err(|e| e.to_string())?
+    };
     let mut command = Command::new(&plan.program);
     command
         .args(&plan.args)
@@ -202,7 +216,11 @@ async fn run_in(job: &Job<'_>) -> Result<String, String> {
         .env_clear()
         .envs(sandbox::environment(job.sandbox, job.dirs, job.host_env))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if job.capture {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     command.as_std_mut().process_group(0);
@@ -212,11 +230,10 @@ async fn run_in(job: &Job<'_>) -> Result<String, String> {
     let pid = child.id();
     match tokio::time::timeout(job.limit, child.wait_with_output()).await {
         Ok(Ok(out)) => {
-            let stderr: String = String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .chars()
-                .take(OUTPUT_MAX_CHARS)
-                .collect();
+            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+            text.push(' ');
+            text.push_str(&String::from_utf8_lossy(&out.stderr));
+            let stderr: String = text.trim().chars().take(OUTPUT_MAX_CHARS).collect();
             if out.status.success() {
                 Ok(stderr)
             } else {
@@ -240,6 +257,33 @@ async fn run_in(job: &Job<'_>) -> Result<String, String> {
             ))
         }
     }
+}
+
+/// What the runner program in `dir` prints for its check arguments (its version), run like a job:
+/// in the configured sandbox, with a cleared environment, in a throwaway slot directory.
+pub async fn version_output(s: &Settings, dir: &Path, limit: Duration) -> Result<String, String> {
+    if s.check_args.is_empty() {
+        return Err("RUCHE_RUNNER_CHECK_ARGS is empty".to_string());
+    }
+    let work = s.data_dir.join(DIR_NAME).join("version");
+    let _ = remove_tree(&work);
+    let dirs = SlotDirs::under(&work);
+    dirs.create()
+        .map_err(|e| format!("cannot create the throwaway directories: {e}"))?;
+    let job = Job {
+        sandbox: &s.sandbox,
+        runner_dir: dir,
+        entrypoint: &s.entrypoint,
+        args: &s.check_args,
+        dirs: &dirs,
+        host_env: &s.host_env,
+        limit,
+        extra_ro: &[],
+        capture: true,
+    };
+    let result = run_in(&job).await;
+    let _ = remove_tree(&work);
+    result
 }
 
 /// Tries a TCP connection to `host:port` (the name is resolved) within `timeout`.

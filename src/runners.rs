@@ -15,6 +15,7 @@ use crate::procfs::{self, Proc, ProcInfo};
 use crate::repos::RepoCache;
 use crate::sandbox::{self, SlotDirs};
 use crate::secret::{Redactor, Secret};
+use crate::selftest;
 use crate::store::{PendingCleanup, SlotRecord, State, Store};
 use crate::updater;
 use crate::watchdog::{Action, Resume, Watchdog};
@@ -321,6 +322,12 @@ pub struct UpdateView {
     pub failed: bool,
 }
 
+/// A runner directory that an update replaced: removed once no slot started before the exchange
+struct Retired {
+    path: PathBuf,
+    at: Instant,
+}
+
 struct UpdateState {
     at: Instant,
     text: String,
@@ -390,6 +397,8 @@ pub struct Manager {
     held: AtomicBool,
     /// What the updater last did, for the UI.
     update: Mutex<Option<UpdateState>>,
+    /// Runner directories replaced by an update that running slots may still mount.
+    retired: Mutex<Vec<Retired>>,
     watch: Mutex<WatchState>,
 }
 
@@ -479,6 +488,7 @@ impl Manager {
             closing: AtomicBool::new(false),
             held: AtomicBool::new(false),
             update: Mutex::new(None),
+            retired: Mutex::new(Vec::new()),
             watch,
         });
         let main_loop = manager.clone();
@@ -1113,8 +1123,35 @@ impl Manager {
         self.changed.notify_waiters();
     }
 
+    /// Removes the retired runner directories that no running slot can still use: a slot started
+    /// before the exchange mounts files of the old directory (`bwrap` binds them from the host),
+    /// so it must outlive them.
+    fn sweep_retired(&self) {
+        let starts: Vec<Instant> = lock(&self.inner)
+            .slots
+            .values()
+            .map(|s| s.started)
+            .collect();
+        let due: Vec<PathBuf> = {
+            let mut retired = lock(&self.retired);
+            let (done, keep): (Vec<Retired>, Vec<Retired>) = std::mem::take(&mut *retired)
+                .into_iter()
+                .partition(|r| !starts.iter().any(|s| *s < r.at));
+            *retired = keep;
+            done.into_iter().map(|r| r.path).collect()
+        };
+        for path in due {
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = updater::remove_all(&path) {
+                    log_warn!("cannot remove the old runner directory: {e}");
+                }
+            });
+        }
+    }
+
     /// Looks for a newer runner now, then at every interval, until Ruche stops.
     async fn update_loop(self: Arc<Self>, updater: updater::Updater) {
+        updater::remove_leftovers(&updater.settings.runner_dir);
         let hooks = UpdateHooks(self.clone());
         loop {
             if self.closing.load(Ordering::SeqCst) {
@@ -1245,6 +1282,7 @@ impl Manager {
                 return;
             }
             self.retry_pending().await;
+            self.sweep_retired();
             self.enforce_job_limit();
             let repos: Vec<String> = lock(&self.inner).state.repos.clone();
             for repo in repos {
@@ -1586,6 +1624,7 @@ impl Manager {
         if let Some(message) = failure {
             self.record_failure(&record.repo, message);
         }
+        self.sweep_retired();
         self.touch();
         self.wake.notify_one();
     }
@@ -1650,12 +1689,28 @@ impl updater::Hooks for UpdateHooks {
         self.0.wake.notify_one();
     }
 
-    fn installed(&self) {
-        // Idle runners of just-in-time mode are replaced so that they use the new program.
+    async fn read_version(&self, dir: &Path) -> Result<Vec<u64>, String> {
+        let cfg = self.0.cfg();
+        let limit = cfg.auto_update.as_ref().map_or(cfg.grace, |u| u.timeout);
+        let text = selftest::version_output(&cfg, dir, limit).await?;
+        updater::version_in_output(&text).ok_or_else(|| "the runner printed no version".to_string())
+    }
+
+    fn installed(&self, old: PathBuf) {
         let m = &self.0;
         if m.cfg().persistent {
+            // The runner was stopped for the exchange: nothing mounts the old directory.
+            if let Err(e) = updater::remove_all(&old) {
+                log_warn!("cannot remove the old runner directory: {e}");
+            }
             return;
         }
+        // Just-in-time mode: running slots keep mounting the old directory until they end.
+        lock(&m.retired).push(Retired {
+            path: old,
+            at: Instant::now(),
+        });
+        // Idle runners are replaced so that they use the new program.
         let idle: Vec<String> = lock(&m.inner)
             .slots
             .iter()
