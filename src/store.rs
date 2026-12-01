@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 const FILE_NAME: &str = "state.json";
 /// Name of the temporary file the new state is written to before it replaces the old one.
 const TEMP_NAME: &str = "state.json.tmp";
+/// Name of the lock file inside the data directory (fixed internal name).
+const LOCK_NAME: &str = "ruche.lock";
 /// Version of the file format.
 const VERSION: u32 = 1;
 
@@ -70,6 +72,18 @@ impl Default for State {
             pending: Vec::new(),
         }
     }
+}
+
+/// Takes the instance lock of a data directory: `Ok(Some(file))` while this process is the only
+/// Ruche using it (keep the file open), `Ok(None)` when another one holds it.
+pub fn lock_instance(data_dir: &Path) -> std::io::Result<Option<fs::File>> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(data_dir.join(LOCK_NAME))?;
+    Ok(crate::proc::try_lock(&file)?.then_some(file))
 }
 
 pub struct Store {

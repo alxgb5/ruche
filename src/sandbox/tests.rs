@@ -131,12 +131,45 @@ fn no_secret_and_no_environment_on_the_command_line() {
 }
 
 #[test]
-fn pasta_is_refused_until_m4() {
+fn pasta_wraps_the_whole_bwrap_command_and_turns_off_every_shortcut_to_the_host() {
     let mut cfg = config(SandboxKind::Bwrap);
     cfg.net = Some(SandboxNet::Pasta);
+    cfg.pasta_path = Some(PathBuf::from("/x/pasta"));
     let slot = SlotDirs::under(Path::new("/d/slots/s1"));
-    let err = build(&spec(&cfg, &slot, &["bin".to_string()], &[])).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(_)));
+    let entries = vec!["bin".to_string()];
+    let host = {
+        let mut c = cfg.clone();
+        c.net = Some(SandboxNet::Host);
+        build(&spec(&c, &slot, &entries, &[])).unwrap()
+    };
+    let plan = build(&spec(&cfg, &slot, &entries, &[])).unwrap();
+    assert_eq!(plan.program, PathBuf::from("/x/pasta"));
+    let a = text(&plan);
+    let dash = a.iter().position(|x| x == "--").unwrap();
+    // Options before the separator, then bwrap and exactly the arguments of the host mode.
+    assert_eq!(&a[..dash], PASTA_OPTIONS);
+    assert_eq!(a[dash + 1], "/x/bwrap");
+    assert_eq!(a[dash + 2..], text(&host)[..]);
+    assert!(
+        a.contains(&"--no-map-gw".to_string()),
+        "the gateway is not a way to the host loopback"
+    );
+    for flag in ["-t", "-u", "-T", "-U"] {
+        let i = a.iter().position(|x| x == flag).unwrap();
+        assert_eq!(a[i + 1], "none", "{flag}: no forwarded port");
+    }
+}
+
+#[test]
+fn pasta_without_its_path_is_reported() {
+    let mut cfg = config(SandboxKind::Bwrap);
+    cfg.net = Some(SandboxNet::Pasta);
+    cfg.pasta_path = None;
+    let slot = SlotDirs::under(Path::new("/d/slots/s1"));
+    assert!(matches!(
+        build(&spec(&cfg, &slot, &["bin".to_string()], &[])),
+        Err(Error::Missing(_))
+    ));
 }
 
 #[test]

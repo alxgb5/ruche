@@ -70,6 +70,8 @@ pub struct Runner {
     pub dir: PathBuf,
     pub entrypoint: PathBuf,
     pub args: Vec<String>,
+    /// Arguments that make the runner start, print and exit: the sandbox self-test.
+    pub check_args: Vec<String>,
     pub name_prefix: Option<String>,
     pub labels: Vec<String>,
     pub worker_name: Option<String>,
@@ -122,6 +124,8 @@ pub struct Limits {
     pub job_max: Option<Duration>,
     pub ram: Option<RamThresholds>,
     pub watchdog_interval: Option<Duration>,
+    /// Where the kernel shows processes and memory (the `proc` file system).
+    pub proc_dir: Option<PathBuf>,
     pub pause_max: Option<Duration>,
 }
 
@@ -346,6 +350,13 @@ fn build(r: &mut Reader) -> Option<Config> {
     let args = r
         .list(vars::RUNNER_ARGS, Need::Optional)
         .unwrap_or_default();
+    let bwrap = r.raw(vars::SANDBOX) == Some("bwrap");
+    let check_args = r
+        .list(
+            vars::RUNNER_CHECK_ARGS,
+            Need::When(bwrap, "when the sandbox is bwrap (start-up self-test)"),
+        )
+        .unwrap_or_default();
     let name_prefix = r.text(vars::RUNNER_NAME_PREFIX, Need::When(jit, "in jit mode"));
     let labels = r
         .list(vars::RUNNER_LABELS, Need::When(jit, "in jit mode"))
@@ -418,6 +429,7 @@ fn build(r: &mut Reader) -> Option<Config> {
             dir: runner_dir?,
             entrypoint: entrypoint?,
             args,
+            check_args,
             name_prefix,
             labels,
             worker_name,
@@ -756,6 +768,10 @@ fn build_limits(r: &mut Reader) -> Limits {
         vars::WATCHDOG_INTERVAL_SECS,
         Need::When(ram.is_some(), "when the RAM watchdog is on"),
     );
+    let proc_dir = r.existing_dir(
+        vars::PROC_DIR,
+        Need::When(ram.is_some(), "when the RAM watchdog is on"),
+    );
     let pause_max = r.seconds(vars::PAUSE_MAX_SECS, Need::Optional);
     Limits {
         cpu_cores,
@@ -764,6 +780,7 @@ fn build_limits(r: &mut Reader) -> Limits {
         job_max,
         ram,
         watchdog_interval,
+        proc_dir,
         pause_max,
     }
 }

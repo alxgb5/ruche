@@ -91,3 +91,23 @@ Limit of this measurement: the development environment does not allow `bwrap` to
 namespaces, so this run used `RUCHE_SANDBOX=none` (an isolated copy of the runner per slot, made of
 hard links). The same script runs with `RUCHE_TEST_SANDBOX=bwrap` on a host that allows it. The whole scenario
 was run twice, with the same result.
+
+## Limits on the real runner (M4a)
+
+Same scenario as above (`scripts/e2e-real-connect.sh`, no sandbox), with `RUCHE_NICE=10`,
+`RUCHE_CPU_CORES=2,3`, `RUCHE_IO_PRIORITY=idle`, the memory guard on (thresholds far from the host's
+real memory, so it stays idle), `RUCHE_JOB_MAX_SECS=120`:
+
+| Item | Measured |
+|---|---|
+| Niceness of the official runner process | 19 (Ruche's own was 10, plus 10, capped at 19) |
+| CPU cores of the official runner process | 2-3 |
+| What a workflow job printed | `JOB_NICE=19`, `JOB_CPUS=2-3`: the job inherits the limits |
+| Ruche's own memory with one idle runner and the guard on | 6.0 MiB |
+| Connect to idle runner | 5.3 s |
+| Rest of the scenario (job, replacement, stop, restart, disconnect) | same result as before |
+
+On the release binary (`scripts/check-supervision.sh`): a second instance on the same data directory
+leaves with code 0 and an empty error output; `SIGHUP` applies a valid change and refuses an invalid one
+while Ruche keeps serving; a sandbox program that refuses to start stops Ruche with exit code 1 and the
+reason.
