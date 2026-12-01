@@ -50,7 +50,10 @@ anyone else's account.
    want (choose "Only select repositories"). The repository list in Ruche shows exactly those.
 
 The App is yours: GitHub's settings page for it lets you rename, transfer or delete it. *Disconnect*
-in Ruche forgets the tokens; revoking the authorization is done in your GitHub settings, Applications.
+(and *Forget this App*) drop the tokens in Ruche and ask GitHub to revoke the access token (the App
+authenticates itself with its client secret). That request is best effort: if GitHub cannot be reached
+the log says so and the token simply expires; you can also revoke the authorization in your GitHub
+settings, Applications.
 
 ### An App you created by hand
 

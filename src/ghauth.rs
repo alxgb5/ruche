@@ -100,6 +100,9 @@ pub struct Auth {
     vault: Vault,
     client: Option<Arc<Client>>,
     inner: Mutex<Inner>,
+    /// Held across every read-modify-write of the store, so two writers (a renewal, a
+    /// disconnection, a forgotten App) never interleave and a stale writer can be told to stop.
+    store_lock: Mutex<()>,
     changed: Notify,
 }
 
@@ -256,6 +259,7 @@ impl Auth {
                 tokens,
                 ..Inner::default()
             }),
+            store_lock: Mutex::new(()),
             changed: Notify::new(),
         });
         Ok(auth)
@@ -455,10 +459,11 @@ impl Auth {
 
     /// Forgets the App created from the UI (and the connection that went with it). An App given
     /// by variables cannot be changed here.
-    pub fn forget_app(&self) -> Result<(), Error> {
+    pub async fn forget_app(&self) -> Result<(), Error> {
         if self.settings.env_app.is_some() {
             return err("the App is set by the environment: change it there");
         }
+        let revoke = self.current_credentials();
         self.drop_connection();
         self.save(|doc| {
             doc.app = None;
@@ -466,6 +471,7 @@ impl Auth {
         })?;
         lock(&self.inner).app = None;
         self.changed.notify_waiters();
+        self.revoke(revoke).await;
         Ok(())
     }
 
@@ -524,15 +530,20 @@ impl Auth {
         let mut tokens = self.tokens_from(answer, None)?;
         // The account name is for the screen only: a failure here does not stop the connection.
         tokens.login = self.fetch_login(&tokens.access).await;
-        self.save(|doc| doc.tokens = Some(tokens.clone()))?;
-        let access = tokens.access.clone();
+        // A new generation first: a renewal of the previous connection that is still running must
+        // find itself stale and write nothing after this.
         let generation = {
             let mut inner = lock(&self.inner);
-            inner.tokens = Some(tokens);
-            inner.error = None;
             inner.generation += 1;
             inner.generation
         };
+        self.save(|doc| doc.tokens = Some(tokens.clone()))?;
+        let access = tokens.access.clone();
+        {
+            let mut inner = lock(&self.inner);
+            inner.tokens = Some(tokens);
+            inner.error = None;
+        }
         self.set_client_token(Some(access));
         self.spawn_refresher(generation);
         log_info!("GitHub connected");
@@ -541,12 +552,48 @@ impl Auth {
     }
 
     /// Drops the tokens (the App stays).
-    pub fn disconnect(&self) -> Result<(), Error> {
+    pub async fn disconnect(&self) -> Result<(), Error> {
+        let revoke = self.current_credentials();
         self.drop_connection();
         self.save(|doc| doc.tokens = None)?;
         self.changed.notify_waiters();
         log_info!("GitHub disconnected");
+        self.revoke(revoke).await;
         Ok(())
+    }
+
+    /// The App identity and the access token now in use, to revoke the token after it is dropped.
+    fn current_credentials(&self) -> Option<(AppIdentity, Secret)> {
+        let inner = lock(&self.inner);
+        Some((inner.app.clone()?, inner.tokens.as_ref()?.access.clone()))
+    }
+
+    /// Asks GitHub to revoke an access token (best effort: a failure is logged and nothing more,
+    /// the connection is already dropped here and the token expires on its own).
+    async fn revoke(&self, credentials: Option<(AppIdentity, Secret)>) {
+        let Some((app, token)) = credentials else {
+            return;
+        };
+        let url = format!("{}/applications/{}/token", self.api(), app.client_id);
+        let result = self
+            .http
+            .delete(&url)
+            .header("Accept", "application/vnd.github+json")
+            .basic_auth(&app.client_id, Some(app.client_secret.expose()))
+            .json(&serde_json::json!({ "access_token": token.expose() }))
+            .send()
+            .await;
+        match result {
+            Ok(r) if r.status().is_success() => log_info!("GitHub token revoked"),
+            Ok(r) => log_warn!(
+                "GitHub did not revoke the token (answer {}): revoke it in your GitHub settings",
+                r.status().as_u16()
+            ),
+            Err(e) => log_warn!(
+                "could not ask GitHub to revoke the token ({}): revoke it in your GitHub settings",
+                e.without_url()
+            ),
+        }
     }
 
     fn drop_connection(&self) {
@@ -561,13 +608,50 @@ impl Auth {
 
     /// Rewrites the store: what it holds now, changed by `change`.
     fn save(&self, change: impl FnOnce(&mut Document)) -> Result<(), Error> {
+        self.save_if(None, change).map(|_| ())
+    }
+
+    /// Like `save`, but only while the connection is still of `generation`: the check and the write
+    /// are one step under the store lock. `Ok(false)`: stale, nothing was written.
+    fn save_if(
+        &self,
+        generation: Option<u64>,
+        change: impl FnOnce(&mut Document),
+    ) -> Result<bool, Error> {
+        let _writer = self.store_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(g) = generation
+            && lock(&self.inner).generation != g
+        {
+            return Ok(false);
+        }
         let mut doc = self
             .vault
             .read()
             .map_err(|e| Error(e.0))?
             .unwrap_or_default();
         change(&mut doc);
-        self.vault.write(&doc).map_err(|e| Error(e.0))
+        self.vault.write(&doc).map_err(|e| Error(e.0))?;
+        Ok(true)
+    }
+
+    /// The renewal of `generation` was refused for good: end that connection (and only that one),
+    /// removing its tokens from memory and from the store. `false` when it is no longer current.
+    fn end_connection_if(&self, generation: u64) -> bool {
+        let _writer = self.store_lock.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut inner = lock(&self.inner);
+            if inner.generation != generation {
+                return false;
+            }
+            inner.tokens = None;
+            inner.error = None;
+            inner.generation += 1;
+        }
+        let mut doc = self.vault.read().ok().flatten().unwrap_or_default();
+        doc.tokens = None;
+        let _ = self.vault.write(&doc);
+        self.set_client_token(None);
+        true
     }
 
     fn tokens_from(&self, answer: TokenAnswer, login: Option<String>) -> Result<Tokens, Error> {
@@ -674,12 +758,12 @@ impl Auth {
             match self.refresh_once(generation).await {
                 Ok(()) => {}
                 Err(Refresh::Rejected(m)) => {
-                    log_warn!("GitHub connection ended: {m}");
-                    self.drop_connection();
-                    let _ = self.save(|doc| doc.tokens = None);
-                    self.set_error(Some(format!(
-                        "The GitHub connection could not be renewed ({m}): connect again"
-                    )));
+                    if self.end_connection_if(generation) {
+                        log_warn!("GitHub connection ended: {m}");
+                        self.set_error(Some(format!(
+                            "The GitHub connection could not be renewed ({m}): connect again"
+                        )));
+                    }
                     return;
                 }
                 Err(Refresh::Transient(m)) => {
@@ -726,8 +810,14 @@ impl Auth {
         // The refresh token just used is dead and the new one exists only here: it goes to disk
         // first. If that fails, the old pair is kept in memory and the renewal is tried again,
         // which GitHub will refuse; the operator is told to connect again.
-        self.save(|doc| doc.tokens = Some(tokens.clone()))
+        let written = self
+            .save_if(Some(generation), |doc| doc.tokens = Some(tokens.clone()))
             .map_err(|e| Refresh::Transient(e.0))?;
+        if !written {
+            // The connection was dropped or replaced while GitHub was answering: nothing is
+            // written, nothing is used.
+            return Ok(());
+        }
         let access = tokens.access.clone();
         {
             let mut inner = lock(&self.inner);

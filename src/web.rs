@@ -755,7 +755,7 @@ async fn github_disconnect(
     let Some(auth) = &state.auth else {
         return no_auth();
     };
-    match auth.disconnect() {
+    match auth.disconnect().await {
         Ok(()) => Redirect::to("/").into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -776,7 +776,7 @@ async fn github_app_forget(
     let Some(auth) = &state.auth else {
         return no_auth();
     };
-    match auth.forget_app() {
+    match auth.forget_app().await {
         Ok(()) => Redirect::to("/").into_response(),
         Err(e) => (
             StatusCode::CONFLICT,

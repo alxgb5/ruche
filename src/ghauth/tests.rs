@@ -384,7 +384,14 @@ async fn an_app_given_by_the_environment_is_used_and_cannot_be_changed_here() {
     let v = s.auth.view();
     assert!(v.app_from_env && v.app_slug.as_deref() == Some("env-app"));
     assert!(s.auth.manifest_form("x", None).is_err(), "no second App");
-    assert!(s.auth.forget_app().unwrap_err().0.contains("environment"));
+    assert!(
+        s.auth
+            .forget_app()
+            .await
+            .unwrap_err()
+            .0
+            .contains("environment")
+    );
     let url = s.auth.authorize_url().unwrap();
     assert!(url.contains("client_id=Iv1.fromenv"));
 }
@@ -593,12 +600,12 @@ async fn disconnecting_keeps_the_app_and_forgetting_it_removes_everything() {
     let s = scene(github(Arc::new(AtomicUsize::new(0)), 3600)).await;
     create_app(&s).await;
     connect(&s).await;
-    s.auth.disconnect().unwrap();
+    s.auth.disconnect().await.unwrap();
     assert!(!s.auth.view().connected && !s.client.is_connected());
     let doc = stored(&s);
     assert!(doc.tokens.is_none() && doc.app.is_some());
     connect(&s).await;
-    s.auth.forget_app().unwrap();
+    s.auth.forget_app().await.unwrap();
     let doc = stored(&s);
     assert!(doc.tokens.is_none() && doc.app.is_none());
     assert!(s.auth.view().app_slug.is_none() && !s.client.is_connected());
@@ -646,4 +653,247 @@ async fn a_store_that_cannot_be_read_stops_the_start_with_the_reason() {
     .unwrap();
     assert!(e.0.contains("wrong key or damaged"), "{e}");
     assert!(reopen(&s).is_ok(), "with the right key it opens");
+}
+
+// ---------------------------------------------------------------- races and revocation
+
+/// A GitHub whose renewal answers slowly (`delay`) with a new pair named after `tag`.
+fn slow_renewal(delay: Duration, tag: &'static str, revokes: Arc<AtomicUsize>) -> Handler {
+    Box::new(move |r| {
+        let line = r.request_line.as_str();
+        if line.starts_with("POST /app-manifests/") {
+            return json(
+                201,
+                serde_json::json!({"slug": "s", "client_id": "Iv1.x", "client_secret": "cs"}),
+            );
+        }
+        if line.starts_with("DELETE /applications/") {
+            revokes.fetch_add(1, Ordering::SeqCst);
+            return MockResponse::json(204, "");
+        }
+        if line.starts_with("POST /login/oauth/access_token") {
+            let body: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+            if body["grant_type"] == "refresh_token" {
+                return json(200, serde_json::json!({"access_token": format!("renewed-{tag}"), "expires_in": 3600, "refresh_token": format!("refresh-{tag}")})).delayed(delay);
+            }
+            let code = body["code"].as_str().unwrap_or("");
+            return json(
+                200,
+                serde_json::json!({"access_token": format!("first-{code}"), "expires_in": 2, "refresh_token": format!("r-{code}")}),
+            );
+        }
+        if line.starts_with("GET /user ") {
+            return json(200, serde_json::json!({"login": "octocat"}));
+        }
+        json(404, serde_json::json!({}))
+    })
+}
+
+async fn wait_until_renewal_is_in_flight(s: &Scene) {
+    // The access token lives 2 s: the renewal starts after 1 s and the answer takes longer.
+    for _ in 0..100 {
+        if s.server.recorded().iter().any(|r| {
+            r.request_line.starts_with("POST /login/oauth/access_token")
+                && r.body.contains("refresh_token")
+        }) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("no renewal started");
+}
+
+#[tokio::test]
+async fn a_disconnection_during_a_renewal_is_not_undone_by_the_answer() {
+    let s = scene(slow_renewal(
+        Duration::from_millis(1500),
+        "a",
+        Arc::new(AtomicUsize::new(0)),
+    ))
+    .await;
+    create_app(&s).await;
+    let url = s.auth.authorize_url().unwrap();
+    s.auth
+        .finish_authorize("c1", &state_of(&url))
+        .await
+        .unwrap();
+    wait_until_renewal_is_in_flight(&s).await;
+    s.auth.disconnect().await.unwrap();
+    assert!(stored(&s).tokens.is_none());
+    // The slow answer arrives now.
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert!(
+        stored(&s).tokens.is_none(),
+        "the store was not written again"
+    );
+    assert!(!s.auth.view().connected && !s.client.is_connected());
+    // And after a restart it is still disconnected.
+    let again = reopen(&s).unwrap();
+    again.start();
+    assert!(!again.view().connected);
+}
+
+#[tokio::test]
+async fn forgetting_the_app_during_a_renewal_leaves_nothing_behind() {
+    let s = scene(slow_renewal(
+        Duration::from_millis(1500),
+        "b",
+        Arc::new(AtomicUsize::new(0)),
+    ))
+    .await;
+    create_app(&s).await;
+    let url = s.auth.authorize_url().unwrap();
+    s.auth
+        .finish_authorize("c1", &state_of(&url))
+        .await
+        .unwrap();
+    wait_until_renewal_is_in_flight(&s).await;
+    s.auth.forget_app().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let doc = stored(&s);
+    assert!(doc.tokens.is_none() && doc.app.is_none(), "{doc:?}");
+    let again = reopen(&s).unwrap();
+    again.start();
+    let v = again.view();
+    assert!(!v.connected && v.app_slug.is_none());
+}
+
+#[tokio::test]
+async fn a_new_sign_in_during_a_renewal_of_the_old_connection_keeps_the_new_tokens() {
+    let s = scene(slow_renewal(
+        Duration::from_millis(1500),
+        "old",
+        Arc::new(AtomicUsize::new(0)),
+    ))
+    .await;
+    create_app(&s).await;
+    let url = s.auth.authorize_url().unwrap();
+    s.auth
+        .finish_authorize("c1", &state_of(&url))
+        .await
+        .unwrap();
+    wait_until_renewal_is_in_flight(&s).await;
+    let url2 = s.auth.authorize_url().unwrap();
+    s.auth
+        .finish_authorize("c2", &state_of(&url2))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let tokens = stored(&s).tokens.unwrap();
+    assert_eq!(
+        tokens.access.expose(),
+        "first-c2",
+        "the late answer of the old renewal was dropped"
+    );
+    assert!(s.client.is_connected());
+}
+
+#[tokio::test]
+async fn a_refused_renewal_of_an_old_connection_does_not_end_the_new_one() {
+    // The old connection's renewal is refused; meanwhile a new sign-in replaced it.
+    let handler: Handler = Box::new(|r| {
+        let line = r.request_line.as_str();
+        if line.starts_with("POST /app-manifests/") {
+            return json(
+                201,
+                serde_json::json!({"slug": "s", "client_id": "Iv1.x", "client_secret": "cs"}),
+            );
+        }
+        if line.starts_with("POST /login/oauth/access_token") {
+            let body: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+            if body["grant_type"] == "refresh_token" {
+                return json(200, serde_json::json!({"error": "bad_refresh_token"}))
+                    .delayed(Duration::from_millis(1200));
+            }
+            let code = body["code"].as_str().unwrap_or("");
+            // The first sign-in is short lived (renewal soon), the second is long lived.
+            let life = if code == "c1" { 2 } else { 3600 };
+            return json(
+                200,
+                serde_json::json!({"access_token": format!("t-{code}"), "expires_in": life, "refresh_token": format!("r-{code}")}),
+            );
+        }
+        json(404, serde_json::json!({}))
+    });
+    let s = scene(handler).await;
+    create_app(&s).await;
+    let url = s.auth.authorize_url().unwrap();
+    s.auth
+        .finish_authorize("c1", &state_of(&url))
+        .await
+        .unwrap();
+    wait_until_renewal_is_in_flight(&s).await;
+    let url2 = s.auth.authorize_url().unwrap();
+    s.auth
+        .finish_authorize("c2", &state_of(&url2))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert!(
+        s.auth.view().connected && s.client.is_connected(),
+        "the new connection stands"
+    );
+    assert_eq!(stored(&s).tokens.unwrap().access.expose(), "t-c2");
+}
+
+#[tokio::test]
+async fn disconnecting_revokes_the_token_at_github_and_a_failure_to_do_so_changes_nothing() {
+    let revokes = Arc::new(AtomicUsize::new(0));
+    let s = scene(slow_renewal(
+        Duration::from_millis(10),
+        "r",
+        revokes.clone(),
+    ))
+    .await;
+    create_app(&s).await;
+    let url = s.auth.authorize_url().unwrap();
+    s.auth
+        .finish_authorize("c9", &state_of(&url))
+        .await
+        .unwrap();
+    s.auth.disconnect().await.unwrap();
+    assert_eq!(revokes.load(Ordering::SeqCst), 1);
+    let call = s
+        .server
+        .recorded()
+        .into_iter()
+        .find(|r| {
+            r.request_line
+                .starts_with("DELETE /applications/Iv1.x/token")
+        })
+        .expect("a revocation");
+    assert!(
+        call.headers
+            .get("authorization")
+            .is_some_and(|h| h.starts_with("Basic ")),
+        "the App authenticates itself"
+    );
+    let body: serde_json::Value = serde_json::from_str(&call.body).unwrap();
+    assert_eq!(body["access_token"], "first-c9");
+    assert!(!s.auth.view().connected);
+
+    // A GitHub that refuses (or is down) does not stop the disconnection.
+    let handler: Handler = Box::new(|r| {
+        if r.request_line.starts_with("POST /app-manifests/") {
+            return json(
+                201,
+                serde_json::json!({"slug": "s", "client_id": "Iv1.x", "client_secret": "cs"}),
+            );
+        }
+        if r.request_line.starts_with("DELETE ") {
+            return json(500, serde_json::json!({}));
+        }
+        if r.request_line.starts_with("POST /login/oauth/access_token") {
+            return json(
+                200,
+                serde_json::json!({"access_token": "a", "expires_in": 3600, "refresh_token": "r"}),
+            );
+        }
+        json(404, serde_json::json!({}))
+    });
+    let s = scene(handler).await;
+    create_app(&s).await;
+    connect(&s).await;
+    s.auth.disconnect().await.unwrap();
+    assert!(!s.auth.view().connected && stored(&s).tokens.is_none());
 }
