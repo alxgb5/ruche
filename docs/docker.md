@@ -1,38 +1,57 @@
 # Docker, Compose and Coolify
 
-> **Not tested by its author.** The development host has no Docker. `Dockerfile` and
-> `docker-compose.yml` are written from the documented behaviour of Docker and of `bubblewrap`; the
-> first person to run them should expect to adjust something and is asked to report it. Everything
-> else in Ruche is covered by the checks in `scripts/check.sh`.
+> **Not tested by its author.** The development host has no Docker. `Dockerfile`,
+> `docker-compose.yml` and `docker-compose.local.yml` are written from the documented behaviour of
+> Docker, of Coolify and of `bubblewrap`; the first person to run them should expect to adjust
+> something and is asked to report it. What *is* checked on every change (`scripts/check-compose.sh`):
+> every variable the compose file sets is documented, and the values it writes are a valid
+> configuration for the real binary. Everything else in Ruche is covered by `scripts/check.sh`.
 
 ## What the files do
 
-- `Dockerfile`: builds Ruche from source, downloads the **official runner** and checks its SHA-256
-  against the value you give, and assembles a small Debian image with `bubblewrap`, `passt` (`pasta`),
-  `git` and the libraries the runner needs. It runs as an unprivileged user. Add to the image what
-  your jobs need (a toolchain, Node, ...): jobs only see what is in the image.
-- `docker-compose.yml`: one service, an `env_file` named `ruche.env`, a volume for the data
-  directory, the UI published on the loopback address of the host, a health check on `/health`.
+- `Dockerfile`: builds Ruche from source and assembles a small Debian image with `bubblewrap`,
+  `passt` (`pasta`), `git` and the libraries the runner needs. It runs as an unprivileged user. The
+  image holds **no runner**: Ruche installs the official one at its first start and keeps it current
+  (see "The runner" below). Add to the image what your jobs need (a toolchain, Node, ...): jobs only
+  see what is in the image.
+- `docker-compose.yml`: one service. **Every value a container needs is written in it, in plain
+  sight**: the paths inside the container, the address the web page listens on, the sandbox, the
+  limits, the GitHub App mode, the runner updater. Ruche itself has no built-in default; the compose
+  file is where the defaults of the container live, so there is nothing to type into a file or into
+  Coolify (the 82 variables of `.env.example` are the reference, not a form to fill in).
+- `docker-compose.local.yml`: for a plain `docker compose` without a proxy, publishes the page on the
+  loopback address of the host (plain HTTP).
 
-The runner version and its hash have **no default**: take both from the release notes of
-<https://github.com/actions/runner/releases> for your platform (the compose file refuses to build
-without them).
+What stays as a variable of the platform, each with a default you can leave alone:
 
-## Settings for a container
+| Variable | Default | When to set it |
+|---|---|---|
+| `RUCHE_PUBLIC_URL` | Coolify's generated address of the service (`SERVICE_URL_RUCHE_8080`), else `http://127.0.0.1:8080` | Only if the address your browser uses is not the one Coolify generated (a domain you set later is followed). With plain `docker compose` behind your own proxy, set it to the proxy's address. |
+| `RUCHE_SANDBOX_NET` | `pasta` | `host` if names do not resolve inside the jobs (see "Network of the jobs"). |
+| `RUCHE_UI_TRUSTED_PROXY` | empty | The address of the reverse proxy in front, when you want the login throttle to see real clients (see "The web page"). |
 
-Put these in `ruche.env` (see `.env.example` for all of them), besides the usual ones:
+What the sandbox runs, what it mounts, what the page listens on and where tokens go are **not**
+variables of the platform and are not meant to be editable from the web page: they are what keeps a
+stolen session from running code outside the sandbox. To change one, edit the compose
+file.
 
-```sh
-RUCHE_DATA_DIR=/data
-RUCHE_RUNNER_DIR=/opt/ruche/runner     # its parent must stay writable by the ruche user (updates)
-RUCHE_BIND_ADDR=0.0.0.0:8080          # the container's own interface; see "the UI" below
-RUCHE_UI_ALLOW_NON_LOOPBACK=true
-RUCHE_UI_COOKIE_SECURE=true           # when a TLS proxy is in front (Coolify's)
-RUCHE_PUBLIC_URL=https://ruche.example.org     # only with RUCHE_GITHUB_AUTH=app
-```
+## The runner
 
-and for `docker compose`: `RUNNER_VERSION`, `RUNNER_SHA256`, `RUCHE_HOST_PORT` and
-`RUCHE_CONTAINER_PORT` (the port in `RUCHE_BIND_ADDR`).
+The image has no runner. At the first start the data of the `ruche-runner` volume is empty and Ruche
+installs the latest official runner there (the same updater that later keeps it current: it reads the
+latest release, takes the SHA-256 published in its notes, checks the archive against it, unpacks it
+safely, then asks the new program for its version). If that fails (no route to GitHub, a release
+without a hash) Ruche refuses to start and says why. The hash comes from the notes of the same
+release, over TLS: it protects against a corrupted download, not against someone who controls the
+release itself.
+
+To pin a version instead, give both values at build time (take them from the release notes of
+<https://github.com/actions/runner/releases>, for your platform) and the image will carry it into a
+fresh volume: `docker build --build-arg RUNNER_VERSION=<x.y.z> --build-arg RUNNER_SHA256=<hash> -t ruche .`
+A volume that already exists keeps the runner it has (and the updater, which is on, keeps it current:
+set `RUCHE_RUNNER_AUTO_UPDATE: "false"` in the compose file to stop that). The archive name in the
+compose file is for `x64`; for `arm64` change `RUCHE_RUNNER_ASSET_PATTERN` and `/lib64` in the
+read-only binds.
 
 ## `bubblewrap` inside a container: read this
 
@@ -53,23 +72,52 @@ it means:
 - A custom seccomp profile that only allows the calls `bwrap` needs is better than `unconfined`; none
   is provided here because it could not be tested.
 
-## The UI
+### Network of the jobs
 
-Never publish the UI plainly on a network. Either keep the loopback publication of the compose file
-and reach it through an SSH tunnel, or put a reverse proxy with TLS in front (Coolify does) and:
-set `RUCHE_UI_COOKIE_SECURE=true`, forward the `Host` header unchanged, set `RUCHE_UI_TRUSTED_PROXY` to
-the proxy's address, and **turn off response buffering for `/events`** (the live stream). The GitHub
-connection from the UI needs `RUCHE_PUBLIC_URL` to be the address your browser uses.
+With `pasta` each job gets a network of its own. `pasta` copies the resolver list of the container;
+inside a Docker user-defined network that list is Docker's embedded resolver on a loopback address,
+which a network of its own cannot reach. **If the start-up self-test says it cannot resolve
+`github.com`**, that is the cause: set `RUCHE_SANDBOX_NET=host`. Then jobs share the container's
+network and can reach every service on its loopback address, including Ruche's own web page (it asks
+for the password, and the first-setup code is never on the network); the container's network is
+already apart from the host's. This was not tried here.
+
+## The web page
+
+Never publish it plainly on a network. On Coolify its proxy terminates TLS and reaches the container
+on port 8080 (the compose file's `SERVICE_URL_RUCHE_8080` tells Coolify which port). With plain
+`docker compose`, either use `docker-compose.local.yml` and an SSH tunnel, or put a reverse proxy
+with TLS in front and: keep `RUCHE_UI_COOKIE_SECURE` true (it is), forward the `Host` header
+unchanged, set `RUCHE_PUBLIC_URL`, and **turn off response buffering for `/events`** (the live stream).
+
+Set `RUCHE_UI_TRUSTED_PROXY` to the address the proxy connects from (`docker network inspect` on
+the network it shares with Ruche shows it) so that a failed login is counted against the real
+client. Left empty, every client looks like the proxy: five wrong passwords from anybody lock
+the page for everybody for five minutes. That is safe, not comfortable.
 
 ## Coolify
 
-1. New resource, Docker Compose, from this repository (or your fork).
-2. Add the variables above as Coolify environment variables, and the content of your `ruche.env` as
-   the file the compose file expects (or turn the `env_file` line into `environment:` entries).
-3. Give the service a domain: Coolify's proxy terminates TLS.
-4. Deploy, open the domain, enter the setup code printed in the **container** log (standard error of
-   the running container, not the build log), set your password
-   (`docs/first-setup.md`), connect GitHub.
+1. New resource, Docker Compose, from this repository (or your fork). Nothing to add in the
+   variables: Coolify shows `RUCHE_PUBLIC_URL`, `RUCHE_SANDBOX_NET` and `RUCHE_UI_TRUSTED_PROXY`
+   with their defaults; leave them.
+2. Give the service a domain (Coolify generates one if you do not); its proxy terminates TLS.
+3. Deploy, open the domain, enter the setup code printed in the **container** log (standard error of
+   the running container, not the build log), set your password (`docs/first-setup.md`), connect
+   GitHub (`docs/github-connection.md`).
 
-The data volume holds the state and the encrypted store: back it up. Keep the key of the store
-(`RUCHE_TOKEN_STORE_KEY_FILE`) in a separate secret mount if you can.
+What to look at at the first deployment, and to report if it differs:
+
+1. The build finishes (the Rust build needs a few GB of memory and several minutes).
+2. The container log shows the runner being installed, then `sandbox self-test passed`. If it says
+   `bwrap` cannot create a namespace: see "`bubblewrap` inside a container". If it says it cannot
+   resolve `github.com`: see "Network of the jobs".
+3. `RUCHE_PUBLIC_URL` in the container is the domain you see in the browser (the page "GitHub" shows
+   the callback address it will give to GitHub).
+4. The health check turns healthy in under a minute.
+5. After a redeploy the password, the App and the runner are still there (the two volumes).
+
+The `ruche-data` volume holds the state, the encrypted store **and the key of the store** (Ruche
+creates the key next to the data at the first start). That protects against a copy of the store file
+alone, not against someone who can read the volume: back the volume up as a secret, or keep the key
+elsewhere (a secret file mounted read-only, and `RUCHE_TOKEN_STORE_KEY_FILE` pointing at it; add the
+variable and the mount to the compose file). The `ruche-runner` volume holds only the public runner.
