@@ -57,6 +57,11 @@ impl Sessions {
         self.map.get(id).map(|s| s.csrf.as_str())
     }
 
+    /// Ends every session but one (after a password change the other sign-ins are over).
+    pub fn retain_only(&mut self, id: &str) {
+        self.map.retain(|k, _| k == id);
+    }
+
     pub fn remove(&mut self, id: &str) {
         self.map.remove(id);
     }

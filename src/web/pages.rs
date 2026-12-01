@@ -72,6 +72,7 @@ pub fn dashboard(csrf: &str, mode: Mode, refresh: Option<Duration>, live_part: M
         html! {
             header {
                 h1 { "Ruche" }
+                a href="/settings" { "Settings" }
                 a href="/config" { "Configuration" }
                 form method="post" action="/logout" {
                     input type="hidden" name="csrf" value=(csrf);
@@ -191,6 +192,152 @@ fn github_section(csrf: &str, g: &ghauth::View, suggested_name: &str) -> Markup 
             }
         }
     }
+}
+
+/// Where the GitHub token of `token` mode comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenState {
+    Environment,
+    Stored,
+    Unset,
+    /// Not applicable (an App is used, or nothing can be stored).
+    NotUsed,
+}
+
+pub struct SettingsView {
+    pub password_from_env: bool,
+    pub password_changeable: bool,
+    pub min_chars: Option<usize>,
+    pub token: TokenState,
+    pub app: Option<ghauth::View>,
+    /// The page is reached over plain HTTP on a non-loopback address.
+    pub insecure: bool,
+}
+
+fn insecure_notice() -> Markup {
+    html! {
+        p class="notice" role="alert" {
+            "This page is not served over HTTPS and Ruche listens on a non-loopback address: what you type here (passwords, tokens) can be read on the way. Put Ruche behind a TLS proxy and set the secure-cookie option."
+        }
+    }
+}
+
+/// First setup: the code printed on the console, and the new password.
+pub fn setup(notice: Option<&str>, min_chars: Option<usize>, insecure: bool) -> Markup {
+    layout(
+        "First setup",
+        None,
+        false,
+        html! {
+            main class="narrow" {
+                h1 { "Ruche" }
+                p { "First setup. Ruche printed a setup code on its console (or in its container log) when it started: enter it with the password you want to use." }
+                @if insecure { (insecure_notice()) }
+                @if let Some(text) = notice {
+                    p class="notice" role="alert" { (text) }
+                }
+                form method="post" action="/setup" autocomplete="off" {
+                    label for="code" { "Setup code" }
+                    input id="code" name="code" type="text" autocomplete="off" required autofocus;
+                    label for="password" { "New password" @if let Some(n) = min_chars { " (at least " (n) " characters)" } }
+                    input id="password" name="password" type="password" autocomplete="new-password" required;
+                    label for="again" { "New password again" }
+                    input id="again" name="again" type="password" autocomplete="new-password" required;
+                    button type="submit" { "Save and sign in" }
+                }
+            }
+        },
+    )
+}
+
+/// The settings screen: credentials and identity only. Secrets are never shown again.
+pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> Markup {
+    layout(
+        "Settings",
+        None,
+        false,
+        html! {
+            header { h1 { "Settings" } a href="/" { "Back" } }
+            main {
+                p class="muted" { "Credentials and identity only. Values are kept in the encrypted store, are never shown again, and a value set by an environment variable always wins." }
+                @if v.insecure { (insecure_notice()) }
+                @if let Some((text, ok)) = result {
+                    p class={@if ok { "muted" } @else { "notice" }} role=[(!ok).then_some("alert")] { (text) }
+                }
+                section {
+                    h2 { "Administrator password" }
+                    @if v.password_from_env {
+                        p class="muted" { "Set by the environment (read only)." }
+                    } @else if v.password_changeable {
+                        p class="muted" { "Set here." }
+                        form method="post" action="/settings/password" autocomplete="off" {
+                            input type="hidden" name="csrf" value=(csrf);
+                            label for="cur" { "Current password" }
+                            input id="cur" name="current" type="password" autocomplete="current-password" required;
+                            label for="new" { "New password" @if let Some(n) = v.min_chars { " (at least " (n) " characters)" } }
+                            input id="new" name="new" type="password" autocomplete="new-password" required;
+                            label for="again" { "New password again" }
+                            input id="again" name="again" type="password" autocomplete="new-password" required;
+                            button type="submit" { "Change the password" }
+                        }
+                    }
+                }
+                @match v.token {
+                    TokenState::Environment => section {
+                        h2 { "GitHub token" }
+                        p class="muted" { "Set by the environment (read only)." }
+                    },
+                    TokenState::Stored => section {
+                        h2 { "GitHub token" }
+                        p class="muted" { "Set here." }
+                        form method="post" action="/settings/github-token" autocomplete="off" {
+                            input type="hidden" name="csrf" value=(csrf);
+                            label for="tok" { "Replace it" }
+                            input id="tok" name="token" type="password" autocomplete="off" required;
+                            button type="submit" { "Replace the token" }
+                        }
+                        form method="post" action="/settings/github-token/clear" {
+                            input type="hidden" name="csrf" value=(csrf);
+                            button type="submit" { "Remove the token" }
+                        }
+                    },
+                    TokenState::Unset => section {
+                        h2 { "GitHub token" }
+                        p class="muted" { "Not set. A fine-grained token with Administration (read and write) and Actions (read) on the repositories to manage." }
+                        form method="post" action="/settings/github-token" autocomplete="off" {
+                            input type="hidden" name="csrf" value=(csrf);
+                            label for="tok" { "Token" }
+                            input id="tok" name="token" type="password" autocomplete="off" required;
+                            button type="submit" { "Save the token" }
+                        }
+                    },
+                    TokenState::NotUsed => {},
+                }
+                @if let Some(app) = &v.app {
+                    section {
+                        h2 { "GitHub App" }
+                        @if app.app_from_env {
+                            p class="muted" { "Set by the environment (read only)." }
+                        } @else if app.app_slug.is_some() {
+                            p class="muted" { "Set: " b { (app.app_slug.as_deref().unwrap_or("")) } ". Use \"Forget this App\" on the dashboard to change it." }
+                        } @else {
+                            p class="muted" { "No App yet. Create one from the dashboard, or enter an App you created by hand (its callback address must be your public address followed by /github/callback)." }
+                            form method="post" action="/settings/app" autocomplete="off" {
+                                input type="hidden" name="csrf" value=(csrf);
+                                label for="cid" { "Client id" }
+                                input id="cid" name="client_id" type="text" autocomplete="off" required;
+                                label for="slug" { "Slug" }
+                                input id="slug" name="slug" type="text" autocomplete="off" required;
+                                label for="cs" { "Client secret" }
+                                input id="cs" name="client_secret" type="password" autocomplete="off" required;
+                                button type="submit" { "Save the App" }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
 }
 
 /// The page that posts the manifest to GitHub (a button the administrator presses).

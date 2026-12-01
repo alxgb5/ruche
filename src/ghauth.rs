@@ -455,6 +455,48 @@ impl Auth {
         Ok(())
     }
 
+    /// Records an App created by hand and typed in the settings screen (client id, slug, client
+    /// secret), as an alternative to creating it from the manifest. Not possible when an App is
+    /// already set up or given by the environment.
+    pub fn set_app_identity(
+        &self,
+        client_id: &str,
+        slug: &str,
+        client_secret: &str,
+    ) -> Result<(), Error> {
+        if self.settings.env_app.is_some() {
+            return err("the App is set by the environment: change it there");
+        }
+        if lock(&self.inner).app.is_some() {
+            return err("an App is already set up: forget it first");
+        }
+        let plain = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 100
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        };
+        if !plain(client_id.trim()) || !plain(slug.trim()) {
+            return err(
+                "the client id and the slug may only hold letters, digits, dots, hyphens and underscores",
+            );
+        }
+        let secret = client_secret.trim();
+        if secret.is_empty() || secret.chars().any(char::is_control) {
+            return err("the client secret is empty or holds invalid characters");
+        }
+        let identity = AppIdentity {
+            client_id: client_id.trim().to_string(),
+            client_secret: Secret::new(secret.to_string()),
+            slug: slug.trim().to_string(),
+        };
+        log::register_secret(&identity.client_secret);
+        self.save(|doc| doc.app = Some(identity.clone()))?;
+        lock(&self.inner).app = Some(identity);
+        self.set_error(None);
+        Ok(())
+    }
+
     /// Forgets the App created from the UI (and the connection that went with it). An App given
     /// by variables cannot be changed here.
     pub async fn forget_app(&self) -> Result<(), Error> {
