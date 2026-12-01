@@ -1,4 +1,5 @@
 use super::*;
+use crate::repos::RepoCache;
 use axum::body::{Body, to_bytes};
 use tower::ServiceExt;
 
@@ -18,7 +19,7 @@ fn settings() -> Settings {
 }
 
 fn app_with(settings: Settings) -> Router {
-    router(AppState::new(settings))
+    router(AppState::new(settings, None))
 }
 
 fn addr(last: u8) -> SocketAddr {
@@ -340,7 +341,7 @@ async fn get_requests_never_change_state() {
 #[tokio::test]
 async fn real_server_answers_and_stops_gracefully() {
     use std::io::{Read, Write};
-    let state = AppState::new(settings());
+    let state = AppState::new(settings(), None);
     let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
     let local = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -434,7 +435,7 @@ async fn garbage_forwarded_for_falls_back_to_the_peer() {
 
 #[tokio::test]
 async fn throttling_survives_a_poisoned_lock() {
-    let state = AppState::new(settings());
+    let state = AppState::new(settings(), None);
     let poisoner = state.clone();
     let result = std::thread::spawn(move || {
         let _guard = poisoner.throttle.lock().unwrap();
@@ -502,4 +503,130 @@ async fn only_the_last_forwarded_for_line_counts() {
         StatusCode::SEE_OTHER,
         "a client line naming a blocked address does not count"
     );
+}
+
+mod repo_list {
+    use super::*;
+    use crate::github::{Client, Settings as GithubSettings};
+    use crate::testutil::{MockResponse, MockServer};
+
+    const REPOS: &str = r#"[
+        {"full_name":"o/open","private":false,"archived":false,"fork":false,"permissions":{"admin":true}},
+        {"full_name":"o/secret-one","private":true,"archived":false,"fork":true,"permissions":{"admin":false}},
+        {"full_name":"o/old","private":false,"archived":true,"fork":false,"permissions":{"admin":true}}
+    ]"#;
+
+    fn app_for(url: &str) -> Router {
+        let client = Client::new(GithubSettings {
+            api_url: url.to_string(),
+            api_version: "2022-11-28".to_string(),
+            token: Secret::new("tok-dashboard-test".to_string()),
+            timeout: Duration::from_secs(5),
+            user_agent: "ruche-test/0".to_string(),
+        })
+        .unwrap();
+        let cache = RepoCache::new(client, Duration::from_secs(3600));
+        router(AppState::new(settings(), Some(Arc::new(cache))))
+    }
+
+    #[tokio::test]
+    async fn dashboard_lists_the_repositories_from_the_cache() {
+        let server = MockServer::start(|_| MockResponse::json(200, REPOS)).await;
+        let app = app_for(&server.url());
+        let cookie = login(&app).await;
+        for _ in 0..2 {
+            let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+            assert!(
+                html.contains("o/open") && html.contains("o/secret-one") && html.contains("o/old")
+            );
+            assert!(html.contains("3 repositories, 1 where runners can be connected"));
+            assert!(html.contains("can be connected"));
+            assert!(html.contains("needs admin rights"));
+            assert!(html.contains("private") && html.contains("fork") && html.contains("archived"));
+            assert!(!html.contains("tok-dashboard-test"));
+        }
+        assert_eq!(server.count(), 1, "the second visit is served from memory");
+    }
+
+    #[tokio::test]
+    async fn api_error_text_is_escaped_and_kept_away_from_secrets() {
+        let server = MockServer::start(|r| {
+            let echoed = r.headers.get("authorization").cloned().unwrap_or_default();
+            MockResponse::json(
+                500,
+                &format!(r#"{{"message":"<script>alert(1)</script> {echoed}"}}"#),
+            )
+        })
+        .await;
+        let app = app_for(&server.url());
+        let cookie = login(&app).await;
+        let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        assert!(html.contains("&lt;script&gt;"));
+        assert!(!html.contains("<script>alert"));
+        assert!(!html.contains("tok-dashboard-test"));
+        assert!(html.contains("The list may be out of date"));
+    }
+
+    #[tokio::test]
+    async fn refresh_needs_a_session_and_the_csrf_token() {
+        let server = MockServer::start(|_| MockResponse::json(200, REPOS)).await;
+        let app = app_for(&server.url());
+
+        let anonymous = send(&app, Req::post("/repos/refresh", "csrf=whatever")).await;
+        assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
+        assert_eq!(header(&anonymous, "location"), Some("/login"));
+        assert_eq!(server.count(), 0, "no GitHub call without a session");
+
+        let cookie = login(&app).await;
+        let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        let csrf = csrf_in(&html);
+        assert_eq!(server.count(), 1);
+
+        let wrong = send(
+            &app,
+            Req::post("/repos/refresh", "csrf=wrong").cookie(&cookie),
+        )
+        .await;
+        assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+        assert_eq!(server.count(), 1);
+
+        let no_origin = send(
+            &app,
+            Req::post("/repos/refresh", &format!("csrf={csrf}"))
+                .cookie(&cookie)
+                .origin(None),
+        )
+        .await;
+        assert_eq!(no_origin.status(), StatusCode::FORBIDDEN);
+        assert_eq!(server.count(), 1);
+
+        let ok = send(
+            &app,
+            Req::post("/repos/refresh", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        assert_eq!(header(&ok, "location"), Some("/"));
+        assert_eq!(server.count(), 2, "an explicit refresh asks GitHub again");
+    }
+
+    #[tokio::test]
+    async fn dashboard_without_github_access_says_so() {
+        let app = app_with(settings());
+        let cookie = login(&app).await;
+        let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        assert!(html.contains("GitHub access is not configured"));
+    }
+
+    #[tokio::test]
+    async fn first_page_is_fast_once_the_list_is_cached() {
+        let server = MockServer::start(|_| MockResponse::json(200, REPOS)).await;
+        let app = app_for(&server.url());
+        let cookie = login(&app).await;
+        send(&app, Req::get("/").cookie(&cookie)).await; // fills the cache
+        let started = std::time::Instant::now();
+        let resp = send(&app, Req::get("/").cookie(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
 }

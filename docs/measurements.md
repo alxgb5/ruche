@@ -26,9 +26,25 @@ Measured by `scripts/check-rss.sh` (release build, UI on, one login and one dash
 
 | Item | Budget | Measured |
 |---|---|---|
-| Idle resident memory | 30 MB | 3.0 MiB (807 KiB binary) |
+| Idle resident memory | 30 MB | 4.7 MiB with the GitHub client (M1 alone: 3.0 MiB). Binary 3.1 MiB (M1 alone: 807 KiB) |
 | First page (login page) | 1 s | 0.3 ms (local request) |
 | Stop on SIGTERM | 5 s | under 1 s, exit code 0 |
 
 The script prints the figures on every run; the pull request of each milestone holds the output.
-These M1 figures are for the UI only, with no runner supervised yet.
+These figures are for the UI only, with no runner supervised yet. They are measured with the
+release build with the GitHub client linked in (the GitHub address of the
+check is unreachable, so the list fails to load at start).
+
+## Repository list against the real GitHub API (M2)
+
+Measured by `scripts/e2e-real-list.sh` and the ignored test `tests/real_github.rs`, with a read-only
+token on a real account (85 repositories, one page of 100):
+
+| Item | Measured |
+|---|---|
+| First call to GitHub (whole list) | about 0.9 s |
+| Revalidation of the same list (`If-None-Match`) | about 0.7 s (network round trip, no change) |
+| Dashboard with the list, served from memory | under 1 ms |
+
+GitHub alone takes close to a second, which is why the list is loaded at start and kept in memory
+(`RUCHE_GITHUB_REPO_LIST_TTL_SECS`): the first page after a start is not slowed by it.
