@@ -2,6 +2,7 @@
 //! See `SPEC.md` for the design.
 
 pub mod config;
+pub mod ghauth;
 pub mod github;
 pub mod log;
 pub mod proc;
@@ -14,6 +15,7 @@ pub mod secret;
 pub mod selftest;
 pub mod store;
 pub mod updater;
+pub mod vault;
 pub mod watchdog;
 pub mod web;
 
