@@ -16,6 +16,7 @@ bad() { echo "supervision check: $*" >&2; fail=1; }
 
 mkdir -p "$work/runner/bin" "$work/data" "$work/data2"
 : > "$work/runner/bin/runner"; chmod +x "$work/runner/bin/runner"
+: > "$work/runner/.runner"
 umask 077
 printf 'password-for-the-check\n' > "$work/ui-password"
 printf 'not-a-real-token\n' > "$work/token"
