@@ -386,34 +386,50 @@ fn build(r: &mut Reader) -> Option<Config> {
     // UI
     let ui = if ui_on { build_ui(r) } else { None };
 
-    // Writable binds must never cover the runner, the data, the env file or a secret file.
+    // Nothing mounted in the sandbox may expose what jobs must not read: the data directory (the
+    // work directories of the other slots), the env file and the secret files. Read-only binds
+    // are checked as well as writable ones, and the host side of read-only mounts. The runner
+    // directory itself may be bound read-only (it is the template), but never writable.
     if let Some(sb) = &sandbox {
-        let mut protected: Vec<(&str, PathBuf)> = Vec::new();
-        if let Some(p) = &runner_dir {
-            protected.push((vars::RUNNER_DIR, p.clone()));
-        }
+        let mut secret: Vec<(&str, PathBuf)> = Vec::new();
         if let Some(p) = &data_dir {
-            protected.push((vars::DATA_DIR, p.clone()));
+            secret.push((vars::DATA_DIR, p.clone()));
         }
         if let Some(p) = &env_file {
-            protected.push((vars::ENV_FILE, p.clone()));
+            secret.push((vars::ENV_FILE, p.clone()));
         }
         if let Some(p) = &github.token_file {
-            protected.push((vars::GITHUB_TOKEN_FILE, p.clone()));
+            secret.push((vars::GITHUB_TOKEN_FILE, p.clone()));
         }
         if let Some(p) = ui.as_ref().and_then(|u| u.password_file.clone()) {
-            protected.push((vars::UI_PASSWORD_FILE, p));
+            secret.push((vars::UI_PASSWORD_FILE, p));
         }
-        for bind in &sb.rw_binds {
-            for (name, path) in &protected {
-                if paths::overlaps(bind, path) {
-                    r.error(
-                        vars::SANDBOX_RW_BINDS,
-                        format!("an entry overlaps {name}, a writable mount there would break the sandbox"),
-                    );
-                }
-            }
+        let mut writable = secret.clone();
+        if let Some(p) = &runner_dir {
+            writable.push((vars::RUNNER_DIR, p.clone()));
         }
+        check_overlaps(
+            r,
+            vars::SANDBOX_RW_BINDS,
+            &sb.rw_binds,
+            &writable,
+            "a writable mount there would break the sandbox or expose it",
+        );
+        check_overlaps(
+            r,
+            vars::SANDBOX_RO_BINDS,
+            &sb.ro_binds,
+            &secret,
+            "every job could read it through that mount",
+        );
+        let hosts: Vec<PathBuf> = sb.ro_mounts.iter().map(|(host, _)| host.clone()).collect();
+        check_overlaps(
+            r,
+            vars::SANDBOX_RO_MOUNTS,
+            &hosts,
+            &secret,
+            "every job could read it through that mount (host side)",
+        );
     }
 
     Some(Config {
@@ -442,6 +458,23 @@ fn build(r: &mut Reader) -> Option<Config> {
         limits,
         ui: if ui_on { Some(ui?) } else { None },
     })
+}
+
+/// One error per entry and protected path it overlaps (either way: parent, same or child).
+fn check_overlaps(
+    r: &mut Reader,
+    var: &str,
+    entries: &[PathBuf],
+    protected: &[(&str, PathBuf)],
+    why: &str,
+) {
+    for entry in entries {
+        for (name, path) in protected {
+            if paths::overlaps(entry, path) {
+                r.error(var, format!("an entry overlaps {name}: {why}"));
+            }
+        }
+    }
 }
 
 fn build_auto_update(r: &mut Reader) -> Option<AutoUpdate> {
