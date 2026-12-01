@@ -1,7 +1,7 @@
 # Visual assets
 
 Original artwork made for Ruche, under the MIT licence of the repository. No third-party mark or
-font is included (the SVG text uses the system's Arial).
+font is included (the text of the banners is converted to outlines).
 
 | File | Use |
 |---|---|
