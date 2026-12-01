@@ -502,6 +502,141 @@ fn writable_bind_cannot_cover_runner_data_env_file_or_secret_file() {
     assert!(Config::load(&e).is_ok());
 }
 
+/// A configuration with a token file, an env file and a UI password file, for the overlap checks.
+struct Protected {
+    secret: PathBuf,
+    password: PathBuf,
+    env_file: PathBuf,
+}
+
+fn with_protected_files(t: &TempDir, e: &mut Env) -> Protected {
+    use std::fs::{Permissions, set_permissions};
+    with_ui(t, e);
+    let secret = t.file("secrets/token", "t\n");
+    let password = t.file("secrets/password", "p\n");
+    let env_file = t.file("conf/ruche.env", "");
+    for f in [&secret, &password, &env_file] {
+        set_permissions(f, Permissions::from_mode(0o600)).unwrap();
+    }
+    e.remove(vars::GITHUB_TOKEN);
+    e.remove(vars::UI_PASSWORD);
+    set(e, vars::GITHUB_TOKEN_FILE, secret.to_str().unwrap());
+    set(e, vars::UI_PASSWORD_FILE, password.to_str().unwrap());
+    set(e, vars::ENV_FILE, env_file.to_str().unwrap());
+    Protected {
+        secret,
+        password,
+        env_file,
+    }
+}
+
+#[test]
+fn read_only_bind_cannot_expose_the_data_env_file_or_secret_files() {
+    let t = TempDir::new();
+    let data = t.path().join("data");
+    t.dir("data/slots");
+    let harmless = t.dir("toolchain");
+    let mut probe = base(&t);
+    let p = with_protected_files(&t, &mut probe);
+    let cases: Vec<(PathBuf, &str, &str)> = vec![
+        // (entry, what it is, variable that must be named)
+        (
+            t.path().to_path_buf(),
+            "an ancestor of everything",
+            vars::DATA_DIR,
+        ),
+        (
+            p.secret.parent().unwrap().to_path_buf(),
+            "the folder of the token file",
+            vars::GITHUB_TOKEN_FILE,
+        ),
+        (
+            p.secret.clone(),
+            "the token file itself",
+            vars::GITHUB_TOKEN_FILE,
+        ),
+        (
+            p.password.clone(),
+            "the UI password file itself",
+            vars::UI_PASSWORD_FILE,
+        ),
+        (p.env_file.clone(), "the env file itself", vars::ENV_FILE),
+        (data.clone(), "the data dir itself", vars::DATA_DIR),
+        (
+            data.join("slots"),
+            "a descendant of the data dir",
+            vars::DATA_DIR,
+        ),
+    ];
+    for (entry, label, named) in cases {
+        for var in [vars::SANDBOX_RO_BINDS, vars::SANDBOX_RO_MOUNTS] {
+            let mut e = base(&t);
+            with_bwrap(&t, &mut e);
+            with_protected_files(&t, &mut e);
+            let value = if var == vars::SANDBOX_RO_MOUNTS {
+                format!("{}:/inside", entry.display())
+            } else {
+                entry.display().to_string()
+            };
+            set(&mut e, var, value);
+            let errors = Config::load(&e).unwrap_err();
+            let hit = errors.iter().find(|x| x.var == var);
+            let hit = hit.unwrap_or_else(|| panic!("{label} must be refused in {var}: {errors:?}"));
+            assert!(
+                hit.to_string().contains(named),
+                "{label}: the message must name {named}: {hit}"
+            );
+        }
+    }
+    // An unrelated path is accepted, and so is the runner directory (the read-only template).
+    for entry in [harmless.clone(), t.path().join("runner")] {
+        let mut e = base(&t);
+        with_bwrap(&t, &mut e);
+        with_protected_files(&t, &mut e);
+        set(&mut e, vars::SANDBOX_RO_BINDS, entry.to_str().unwrap());
+        set(
+            &mut e,
+            vars::SANDBOX_RO_MOUNTS,
+            format!("{}:/inside", entry.display()),
+        );
+        assert!(
+            Config::load(&e).is_ok(),
+            "{}: {:?}",
+            entry.display(),
+            Config::load(&e).err()
+        );
+    }
+    // The inside path of a mount is not a host path: only the host side is checked.
+    let mut e = base(&t);
+    with_bwrap(&t, &mut e);
+    with_protected_files(&t, &mut e);
+    set(
+        &mut e,
+        vars::SANDBOX_RO_MOUNTS,
+        format!("{}:{}", harmless.display(), p.secret.display()),
+    );
+    assert!(Config::load(&e).is_ok());
+}
+
+#[test]
+fn read_only_bind_through_a_symlink_to_a_secret_is_refused() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_bwrap(&t, &mut e);
+    let p = with_protected_files(&t, &mut e);
+    let link = t.path().join("innocent");
+    symlink(p.secret.parent().unwrap(), &link).unwrap();
+    set(&mut e, vars::SANDBOX_RO_BINDS, link.to_str().unwrap());
+    let errors = Config::load(&e).unwrap_err();
+    assert!(
+        vars_in(&errors)
+            .iter()
+            .all(|v| *v == vars::SANDBOX_RO_BINDS),
+        "{errors:?}"
+    );
+    assert!(!errors.is_empty());
+}
+
 #[test]
 fn writable_bind_through_a_symlink_is_refused() {
     let t = TempDir::new();
