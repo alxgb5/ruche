@@ -403,8 +403,9 @@ Network (`RUCHE_SANDBOX_NET`):
   no name resolves inside. **`RUCHE_SANDBOX_DNS_FORWARD=<address>` fixes that for every host**:
   `pasta` is given `--dns-forward <address>` (it answers there and asks the host's resolver, loopback
   or not), and Ruche writes, for each slot, a resolver file holding `nameserver <address>` and mounts
-  it read-only over the job's resolver file (at its real path when the host's is a link, as `bwrap`
-  cannot mount over a link whose target the sandbox does not have). Nothing else changes: the
+  it read-only over the job's resolver file (at the link's real path when the host's is a link that a
+  read-only bind brings into the sandbox, as `bwrap` cannot mount over a link whose target the
+  sandbox does not have; at its own path otherwise). Nothing else changes: the
   gateway is still not mapped to the host and no port is forwarded. Without the variable, show the
   real resolver list with `RUCHE_SANDBOX_RO_MOUNTS`, for example the file of the real upstream
   servers shown as the resolver file (see `docs/operations.md`). No effect with `host`.

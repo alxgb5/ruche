@@ -380,10 +380,11 @@ fn a_forwarded_resolver_is_given_to_pasta_and_named_in_the_resolver_file_of_the_
     assert_eq!(a[i + 1], "169.254.1.1");
     // bwrap: the generated file is mounted read-only over the resolver file, after the other binds
     // (so a bind of the whole etc directory does not hide it).
-    let inside = mount_point_of(Path::new(RESOLVER_FILE));
+    // No bind of the host's etc directory here: the file is mounted at its own path, whatever the
+    // host's resolver file is (a link or not).
     let mount = a
         .windows(3)
-        .position(|w| w[0] == "--ro-bind" && w[2] == inside.to_string_lossy())
+        .position(|w| w[0] == "--ro-bind" && w[2] == RESOLVER_FILE)
         .expect("the resolver file is mounted");
     assert_eq!(a[mount + 1], slot.resolv.to_string_lossy());
     assert!(mount > a.iter().position(|x| x == "/s/etc-ssl").unwrap());
@@ -430,13 +431,40 @@ fn a_slot_that_cannot_hold_the_resolver_file_is_reported() {
 }
 
 #[test]
-fn a_link_is_mounted_over_at_its_target_and_a_plain_file_at_itself() {
+fn a_link_is_mounted_over_at_its_target_only_when_a_bind_brings_it_in() {
     let t = TempDir::new();
     let real = t.file("run/stub-resolv.conf", "x");
-    let link = t.path().join("etc-resolv.conf");
+    t.dir("etc");
+    let link = t.path().join("etc/resolv.conf");
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    assert_eq!(mount_point_of(&link), fs::canonicalize(&real).unwrap());
-    assert_eq!(mount_point_of(&real), fs::canonicalize(&real).unwrap());
-    let missing = t.path().join("not-there");
-    assert_eq!(mount_point_of(&missing), missing);
+    let etc = t.path().join("etc");
+    let real_path = fs::canonicalize(&real).unwrap();
+    // The directory holding the link is bound: its job sees the link, the mount goes on the target.
+    assert_eq!(mount_point_of(&link, std::slice::from_ref(&etc)), real_path);
+    // Nothing brings it in: no link in the job, the file is mounted at its own path.
+    assert_eq!(mount_point_of(&link, &[]), link);
+    assert_eq!(mount_point_of(&link, &[t.path().join("usr")]), link);
+    // A plain file or a missing one is its own mount point either way.
+    assert_eq!(mount_point_of(&real, &[t.path().join("run")]), real_path);
+    let missing = t.path().join("etc/not-there");
+    assert_eq!(
+        mount_point_of(&missing, std::slice::from_ref(&etc)),
+        missing
+    );
+}
+
+#[test]
+fn the_resolver_is_mounted_on_the_link_target_when_the_whole_etc_is_bound() {
+    // End to end through the command line: a spec whose read-only binds hold the real resolver
+    // path. (The helper is tested above; here only the use of the binds is checked.)
+    let t = TempDir::new();
+    let slot = SlotDirs::under(&t.dir("slot"));
+    let mut cfg = pasta_config(Some("169.254.1.1"));
+    cfg.ro_binds = vec![PathBuf::from("/")]; // hardcode-ok: test
+    let entries = vec!["bin".to_string()];
+    let a = text(&build(&spec(&cfg, &slot, &entries, &[])).unwrap());
+    let inside = mount_point_of(Path::new(RESOLVER_FILE), &cfg.ro_binds);
+    assert!(a.windows(3).any(|w| w[0] == "--ro-bind"
+        && w[1] == slot.resolv.to_string_lossy()
+        && w[2] == inside.to_string_lossy()));
 }

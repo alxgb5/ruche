@@ -63,7 +63,8 @@ RUCHE_SANDBOX_DNS_FORWARD=169.254.1.1
 
 `pasta` then answers at that address and asks the host's resolver (loopback or not), and each job's
 resolver file names it (Ruche writes it per slot and mounts it over the job's resolver file; when the
-host's resolver file is a link, over the link's target). Nothing else changes: the isolation from
+host's resolver file is a link that a bind of `/etc` brings into the sandbox, over the link's target,
+otherwise at its own path). Nothing else changes: the isolation from
 the host's loopback is checked at start as before. Use an address nothing else uses (a link-local
 one such as the example); it has no effect with `RUCHE_SANDBOX_NET=host`.
 
