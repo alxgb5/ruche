@@ -64,6 +64,8 @@ RUCHE_SANDBOX_RO_MOUNTS=/run/systemd/resolve/resolv.conf:/etc/resolv.conf
 (the first path is the file of real upstream servers on such hosts, the second the resolver file
 inside the sandbox; do not list the second path in `RUCHE_SANDBOX_RO_BINDS` as well).
 
+Ruche refuses to start when a read-only bind (or the host side of a read-only mount) is, contains or sits inside the data directory, the env file or a secret file: binding a whole home directory to give jobs a toolchain would also give them the token. Bind the toolchain folder only, or keep the secrets elsewhere.
+
 If the whole `/etc` is in `RUCHE_SANDBOX_RO_BINDS`, the resolver file is a symbolic link there
 (on Ubuntu, to the stub file under `/run/systemd/resolve`), and the link target does not exist in
 the sandbox: `bwrap` answers "Can't create file at /etc/resolv.conf". Mount the real list on the
