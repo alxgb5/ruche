@@ -6,7 +6,8 @@
 #                           service (the generated SERVICE_URL variable); elsewhere set it yourself.
 #   RUCHE_SANDBOX_NET       pasta (default: jobs get a network of their own) or host (see docs/docker.md).
 #   RUCHE_UI_TRUSTED_PROXY  the address of the reverse proxy in front, so that the login throttle sees
-#                           the real client (empty: every client looks like the proxy).
+#                           the real client (empty: every client looks like the proxy, and Ruche says so
+#                           in its log at start).
 # What the sandbox, the paths and the address are is NOT meant to be changed from the web page or from
 # a variable of the platform: edit this file if you must, and read docs/docker.md first.
 services:
@@ -59,6 +60,9 @@ services:
       RUCHE_BWRAP_PATH: /usr/bin/bwrap
       RUCHE_SANDBOX_NET: ${RUCHE_SANDBOX_NET:-pasta}
       RUCHE_PASTA_PATH: /usr/bin/pasta
+      # Docker's resolver sits on a loopback address that pasta cannot copy into the network of a job:
+      # pasta answers at this address instead and asks the host's resolver (no effect with host).
+      RUCHE_SANDBOX_DNS_FORWARD: 169.254.1.1
       RUCHE_SANDBOX_RO_BINDS: /usr,/lib,/lib64,/bin,/etc
       RUCHE_SANDBOX_PATH: /usr/local/bin:/usr/bin:/bin
       # --- The web page and its API

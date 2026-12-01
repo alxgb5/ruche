@@ -64,8 +64,8 @@ PY
   [ -s "$tmp/merged" ] || { echo "compose check: no environment found in $1" >&2; exit 1; }
 
   local documented; documented=$(grep -E '^RUCHE_[A-Z0-9_]+=' .env.example | cut -d= -f1 | sort -u)
-  mkdir -p "$tmp/data" "$tmp/opt/runner/bin" "$tmp/bin"
-  : > "$tmp/opt/runner/bin/Runner.Listener"; chmod +x "$tmp/opt/runner/bin/Runner.Listener"
+  # The runner directory is EMPTY, as in a fresh container: Ruche installs the runner at its first start.
+  mkdir -p "$tmp/data" "$tmp/opt/runner" "$tmp/bin"
   : > "$tmp/bin/bwrap"; : > "$tmp/bin/pasta"; chmod +x "$tmp/bin/bwrap" "$tmp/bin/pasta"
   local envs=()
   while IFS=$'\t' read -r name value; do

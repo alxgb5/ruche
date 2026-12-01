@@ -74,13 +74,18 @@ it means:
 
 ### Network of the jobs
 
-With `pasta` each job gets a network of its own. `pasta` copies the resolver list of the container;
-inside a Docker user-defined network that list is Docker's embedded resolver on a loopback address,
-which a network of its own cannot reach. **If the start-up self-test says it cannot resolve
-`github.com`**, that is the cause: set `RUCHE_SANDBOX_NET=host`. Then jobs share the container's
-network and can reach every service on its loopback address, including Ruche's own web page (it asks
-for the password, and the first-setup code is never on the network); the container's network is
-already apart from the host's. This was not tried here.
+With `pasta` each job gets a network of its own. `pasta` copies the resolver list of the container,
+and inside a Docker user-defined network (Coolify's) that list is Docker's embedded resolver on a
+loopback address, which a network of its own cannot reach. The compose file therefore sets
+`RUCHE_SANDBOX_DNS_FORWARD`: `pasta` answers at that address (a link-local one nothing else uses),
+asks the container's resolver for the job, and each job's resolver file names the address. The
+isolation from the container's loopback is unchanged and still checked at start.
+
+**If the start-up self-test still says it cannot resolve `github.com`**, set `RUCHE_SANDBOX_NET=host`
+(it is one of the three variables of the platform). Then jobs share the container's network and can
+reach every service on its loopback address, including Ruche's own web page (it asks for the
+password, and the first-setup code is never on the network); the container's network is already
+apart from the host's. Neither way was run under Docker by the author.
 
 ## The web page
 
@@ -92,8 +97,10 @@ unchanged, set `RUCHE_PUBLIC_URL`, and **turn off response buffering for `/event
 
 Set `RUCHE_UI_TRUSTED_PROXY` to the address the proxy connects from (`docker network inspect` on
 the network it shares with Ruche shows it) so that a failed login is counted against the real
-client. Left empty, every client looks like the proxy: five wrong passwords from anybody lock
-the page for everybody for five minutes. That is safe, not comfortable.
+client. Left empty, every client looks like the proxy: the wrong passwords of anybody count against
+everybody and lock the page for all (the lockout is in the compose file). That is safe, not
+comfortable, and Ruche says so in its log at start (and in `check-config`) while the page is open to
+a network and the variable is empty.
 
 ## Coolify
 
@@ -110,7 +117,8 @@ What to look at at the first deployment, and to report if it differs:
 1. The build finishes (the Rust build needs a few GB of memory and several minutes).
 2. The container log shows the runner being installed, then `sandbox self-test passed`. If it says
    `bwrap` cannot create a namespace: see "`bubblewrap` inside a container". If it says it cannot
-   resolve `github.com`: see "Network of the jobs".
+   resolve `github.com`: see "Network of the jobs". A warning about `RUCHE_UI_TRUSTED_PROXY` is
+   expected until you set it.
 3. `RUCHE_PUBLIC_URL` in the container is the domain you see in the browser (the page "GitHub" shows
    the callback address it will give to GitHub).
 4. The health check turns healthy in under a minute.
