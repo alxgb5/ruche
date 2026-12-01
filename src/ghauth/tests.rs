@@ -95,7 +95,7 @@ fn github(counter: Arc<AtomicUsize>, expires_in: u64) -> Handler {
                 serde_json::json!({
                     "id": 1, "slug": "my-ruche", "client_id": "Iv1.fakeclientid",
                     "client_secret": "fake-client-secret", "webhook_secret": "fake-webhook-secret",
-                    "pem": "-----BEGIN RSA PRIVATE KEY-----fake-----END RSA PRIVATE KEY-----"
+                    "pem": "fake-private-key-material"
                 }),
             )
         } else if line.starts_with("POST /app-manifests/") {
@@ -263,7 +263,7 @@ async fn the_apps_identity_is_kept_and_its_private_key_and_webhook_secret_are_no
     let text = format!("{doc:?}", doc = stored(&s));
     assert!(
         !text.contains("webhook")
-            && !text.contains("PRIVATE KEY")
+            && !text.contains("private-key-material")
             && !text.contains("fake-client-secret")
     );
     for r in s.server.recorded() {
