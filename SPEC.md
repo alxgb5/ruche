@@ -273,6 +273,8 @@ Network (`RUCHE_SANDBOX_NET`):
   (address, route and resolver work), and must NOT connect to a listener that the check itself
   opens on the host loopback (the isolation holds). If not, Ruche refuses to start and says which
   one failed. The host's public address is not probed.
+  In `persistent` mode the host probed is the one of `gitHubUrl` in the runner's `.runner` file (there may
+  be no web UI and so no API address); Ruche refuses to start when that file cannot be read.
 - `host`: the network is shared. Every service listening on the host loopback is reachable from
   jobs, not only Ruche. Allowed, with a warning at start.
 - Availability on a given host is not assumed: `pasta` is not installed on the development server,

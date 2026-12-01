@@ -200,6 +200,57 @@ async fn with_pasta_a_sandbox_without_network_is_refused_with_the_reason_and_the
     );
 }
 
+fn persistent_pasta_settings(t: &TempDir, internet: bool, registration: &str) -> Settings {
+    let mut s = pasta_settings(t, internet, true);
+    s.persistent = true;
+    s.api_url = None; // no web UI: no API address
+    t.file("runner/.runner", registration);
+    s
+}
+
+#[tokio::test]
+async fn persistent_mode_without_ui_checks_the_host_of_the_registration() {
+    let t = TempDir::new();
+    // With a byte order mark, as the official configuration script writes it.
+    let reg = "\u{feff}{\"agentName\":\"x\",\"gitHubUrl\":\"https://github.example.test/o/r\"}";
+    run(&persistent_pasta_settings(&t, true, reg))
+        .await
+        .unwrap();
+    let t = TempDir::new();
+    let err = run(&persistent_pasta_settings(&t, false, reg))
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("no working network") && err.contains("github.example.test:443"),
+        "a broken resolver is caught without the web UI: {err}"
+    );
+}
+
+#[tokio::test]
+async fn persistent_mode_with_pasta_refuses_a_registration_it_cannot_read() {
+    for reg in [
+        "not json",
+        "{\"agentName\":\"x\"}",
+        "{\"gitHubUrl\":\"ftp://x\"}",
+    ] {
+        let t = TempDir::new();
+        let err = run(&persistent_pasta_settings(&t, true, reg))
+            .await
+            .unwrap_err();
+        assert!(err.contains("cannot tell which GitHub"), "{reg}: {err}");
+    }
+}
+
+#[test]
+fn registered_url_is_read_from_the_registration_file() {
+    assert_eq!(
+        registered_url("{\"gitHubUrl\":\"https://github.com/o/r\",\"x\":1}").as_deref(),
+        Some("https://github.com/o/r")
+    );
+    assert_eq!(registered_url("{}"), None);
+    assert_eq!(registered_url("nope"), None);
+}
+
 #[tokio::test]
 async fn with_pasta_a_reachable_host_loopback_is_refused() {
     let t = TempDir::new();
