@@ -112,8 +112,12 @@ async fn the_first_setup_needs_the_code_then_the_password_is_stored_hashed() {
             .contains("at least 8")
     );
     assert!(a.complete_setup(&code, "", "").await.is_err());
-    // The code is typed from a terminal: case and spaces do not matter.
-    let sloppy = format!(" {} ", code.to_lowercase());
+    // The code is typed from a terminal: case, spaces and the hyphen do not matter.
+    let sloppy = format!(
+        " {} {} ",
+        code[..4].to_lowercase(),
+        code[5..].to_lowercase()
+    );
     a.complete_setup(&sloppy, "long enough pw", "long enough pw")
         .await
         .unwrap();
@@ -179,4 +183,61 @@ async fn a_store_with_no_room_for_a_password_is_refused_at_start() {
     .err()
     .unwrap();
     assert!(e.0.contains("no store"));
+}
+
+#[tokio::test]
+async fn the_code_may_be_typed_with_spaces_without_the_hyphen_or_in_lower_case() {
+    for shape in ["plain", "nodash", "spaced", "lower"] {
+        let t = TempDir::new();
+        let a = stored_admin(&t, None);
+        let code = a.setup_code().unwrap();
+        let typed = match shape {
+            "plain" => code.clone(),
+            "nodash" => code.replace('-', ""),
+            "spaced" => format!("{} {}", &code[..4], &code[5..]),
+            _ => code.to_lowercase(),
+        };
+        a.complete_setup(&typed, "pw-long-enough", "pw-long-enough")
+            .await
+            .unwrap_or_else(|e| panic!("{shape}: {e}"));
+    }
+    // A code that is only close is still refused.
+    let t = TempDir::new();
+    let a = stored_admin(&t, None);
+    let code = a.setup_code().unwrap();
+    let wrong = format!("{}X", code.replace('-', ""));
+    assert!(
+        a.complete_setup(&wrong, "pw-long-enough", "pw-long-enough")
+            .await
+            .is_err()
+    );
+    assert!(
+        a.complete_setup("", "pw-long-enough", "pw-long-enough")
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn a_cheap_hash_gets_a_warning_and_a_recommended_one_does_not() {
+    let t = TempDir::new();
+    let cheap = stored_admin(&t, None);
+    assert!(cheap.cost_warning().unwrap().contains("1000"));
+    let t = TempDir::new();
+    let ok = Admin::new(Settings {
+        env: None,
+        store: Some(store(&t)),
+        iterations: NonZeroU32::new(RECOMMENDED_MIN_ITERATIONS),
+        min_chars: None,
+    })
+    .unwrap();
+    assert!(ok.cost_warning().is_none());
+    let env = Admin::new(Settings {
+        env: Some(Secret::new("x".to_string())),
+        store: None,
+        iterations: None,
+        min_chars: None,
+    })
+    .unwrap();
+    assert!(env.cost_warning().is_none(), "no hash, no warning");
 }
