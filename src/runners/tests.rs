@@ -99,7 +99,7 @@ fn handler(gh: Shared) -> impl Fn(&Recorded) -> MockResponse + Send + Sync + 'st
 const FAKE_WORKER: &str = "#!/bin/bash\nsleep 60\n";
 
 const FAKE_RUNNER: &str = r#"#!/bin/bash
-if [ "$1" = "--version" ]; then cat "$(dirname "$0")/../version" 2>/dev/null || echo 2.0.0; exit 0; fi
+if [ "$1" = "--version" ]; then echo "$(cat "$(dirname "$0")/../version" 2>/dev/null || echo 2.0.0) vars:$(env | grep -c '^CARGO_')"; exit 0; fi
 echo "args: $*"
 if [ -f .runner ]; then echo "registration-visible"; fi
 if [ -n "$FAKE_COUNT" ]; then echo run >> "$HOME/starts"; fi
@@ -1465,4 +1465,47 @@ async fn nothing_new_starts_while_the_runner_is_being_replaced() {
         slots_of(&f, Phase::Idle).len() == 1
     })
     .await;
+}
+
+#[tokio::test]
+async fn the_version_is_read_with_a_cleared_environment() {
+    let server = release_server("2.9.0").await;
+    let f = fixture_with("idle", 0, 4, |s, _| update_on(s, &server)).await;
+    let cfg = f.manager.current_settings();
+    let text = selftest::version_output(&cfg, &cfg.runner_dir, Duration::from_secs(10))
+        .await
+        .unwrap();
+    // The test process has CARGO_* variables; the runner program must not see any.
+    assert!(text.contains("vars:0"), "{text}");
+    assert_eq!(updater::version_in_output(&text), Some(vec![2, 0, 0]));
+}
+
+#[tokio::test]
+async fn an_old_runner_directory_is_kept_while_slots_started_before_the_exchange_run() {
+    let f = fixture("busy", 1, 4).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
+    let before = slots_of(&f, Phase::Busy).remove(0);
+    let old = f._t.dir("old-runner");
+    fs::write(old.join("marker"), "x").unwrap();
+    use updater::Hooks;
+    UpdateHooks(f.manager.clone()).installed(old.clone());
+    f.manager.sweep_retired();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        old.join("marker").exists(),
+        "a running slot may still mount it"
+    );
+    // The slot ends (forced): a slot that starts after the exchange does not need the old one.
+    f.manager.restart_slot(&before.id, true).unwrap();
+    wait_for("the old directory to go", || !old.exists()).await;
+}
+
+#[tokio::test]
+async fn the_old_directory_of_a_persistent_runner_goes_at_once() {
+    let f = persistent_fixture("idle", |_| {}).await;
+    let old = f._t.dir("old-runner");
+    use updater::Hooks;
+    UpdateHooks(f.manager.clone()).installed(old.clone());
+    assert!(!old.exists());
 }
