@@ -1,0 +1,641 @@
+use super::*;
+use crate::testutil::TempDir;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+type Env = HashMap<String, String>;
+
+fn set(env: &mut Env, k: &str, v: impl Into<String>) {
+    env.insert(k.to_string(), v.into());
+}
+
+/// Smallest valid configuration: persistent mode, no sandbox, no UI.
+fn base(t: &TempDir) -> Env {
+    let mut e = Env::new();
+    let data = t.dir("data");
+    let runner = t.dir("runner");
+    t.file("runner/run.sh", "");
+    set(&mut e, vars::DATA_DIR, data.to_str().unwrap());
+    set(&mut e, vars::MODE, "persistent");
+    set(&mut e, vars::LOG_LEVEL, "info");
+    set(&mut e, vars::SHUTDOWN_GRACE_SECS, "30");
+    set(&mut e, vars::RESTART_BACKOFF_MIN_SECS, "2");
+    set(&mut e, vars::RESTART_BACKOFF_MAX_SECS, "300");
+    set(&mut e, vars::RUNNER_DIR, runner.to_str().unwrap());
+    set(&mut e, vars::RUNNER_ENTRYPOINT, "run.sh");
+    set(&mut e, vars::SANDBOX, "none");
+    e
+}
+
+fn with_ui(t: &TempDir, e: &mut Env) {
+    set(e, vars::BIND_ADDR, "127.0.0.1:0");
+    set(e, vars::UI_PASSWORD, "pw-for-tests");
+    set(e, vars::UI_SESSION_TTL_SECS, "3600");
+    set(e, vars::UI_LOGIN_MAX_FAILURES, "5");
+    set(e, vars::UI_LOGIN_LOCK_SECS, "60");
+    set(e, vars::UI_SSE_KEEPALIVE_SECS, "15");
+    set(e, vars::LOG_BUFFER_LINES, "200");
+    set(e, vars::GITHUB_API_URL, "https://api.example.test");
+    set(e, vars::GITHUB_API_VERSION, "2022-11-28");
+    set(e, vars::GITHUB_TOKEN, "tok-for-tests");
+    set(e, vars::GITHUB_HTTP_TIMEOUT_SECS, "20");
+    let _ = t;
+}
+
+fn with_bwrap(t: &TempDir, e: &mut Env) {
+    let bwrap = t.file("bin/bwrap", "");
+    let ro = t.dir("ro");
+    set(e, vars::SANDBOX, "bwrap");
+    set(e, vars::BWRAP_PATH, bwrap.to_str().unwrap());
+    set(e, vars::SANDBOX_NET, "host");
+    set(e, vars::SANDBOX_RO_BINDS, ro.to_str().unwrap());
+    set(e, vars::SANDBOX_PATH, ro.to_str().unwrap());
+}
+
+fn vars_in(errors: &[ConfigError]) -> Vec<&str> {
+    errors.iter().map(|e| e.var.as_str()).collect()
+}
+
+#[test]
+fn minimal_valid_config_loads() {
+    let t = TempDir::new();
+    let loaded = Config::load(&base(&t)).unwrap();
+    assert_eq!(loaded.config.core.mode, Mode::Persistent);
+    assert!(loaded.config.ui.is_none());
+    assert_eq!(loaded.config.core.backoff_max, Duration::from_secs(300));
+}
+
+#[test]
+fn empty_environment_lists_every_always_required_variable() {
+    let errors = Config::load(&Env::new()).unwrap_err();
+    let v = vars_in(&errors);
+    for name in [
+        vars::DATA_DIR,
+        vars::MODE,
+        vars::LOG_LEVEL,
+        vars::SHUTDOWN_GRACE_SECS,
+        vars::RESTART_BACKOFF_MIN_SECS,
+        vars::RESTART_BACKOFF_MAX_SECS,
+        vars::RUNNER_DIR,
+        vars::RUNNER_ENTRYPOINT,
+        vars::SANDBOX,
+    ] {
+        assert!(v.contains(&name), "{name} should be reported");
+    }
+}
+
+#[test]
+fn error_message_names_the_variable() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    e.remove(vars::LOG_LEVEL);
+    let errors = Config::load(&e).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].to_string().starts_with(vars::LOG_LEVEL));
+}
+
+#[test]
+fn empty_value_counts_as_unset() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::LOG_LEVEL, "   ");
+    let errors = Config::load(&e).unwrap_err();
+    assert_eq!(vars_in(&errors), vec![vars::LOG_LEVEL]);
+}
+
+#[test]
+fn unknown_variable_is_refused_but_test_variables_are_ignored() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, "RUCHE_MODEE", "jit");
+    set(&mut e, "RUCHE_TEST_GITHUB_REPO", "owner/name");
+    let errors = Config::load(&e).unwrap_err();
+    assert_eq!(vars_in(&errors), vec!["RUCHE_MODEE"]);
+}
+
+#[test]
+fn invalid_values_are_reported_without_echoing_them() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::SHUTDOWN_GRACE_SECS, "soon-secret-looking");
+    set(&mut e, vars::MODE, "weird-value");
+    let errors = Config::load(&e).unwrap_err();
+    let text: String = errors.iter().map(|e| e.to_string()).collect();
+    assert!(!text.contains("soon-secret-looking"));
+    assert!(!text.contains("weird-value"));
+    assert!(vars_in(&errors).contains(&vars::SHUTDOWN_GRACE_SECS));
+    assert!(vars_in(&errors).contains(&vars::MODE));
+}
+
+#[test]
+fn backoff_min_must_not_exceed_max() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::RESTART_BACKOFF_MIN_SECS, "500");
+    let errors = Config::load(&e).unwrap_err();
+    assert_eq!(vars_in(&errors), vec![vars::RESTART_BACKOFF_MIN_SECS]);
+}
+
+#[test]
+fn entrypoint_cannot_escape_the_runner_dir() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::RUNNER_ENTRYPOINT, "../data/x");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::RUNNER_ENTRYPOINT]
+    );
+    set(&mut e, vars::RUNNER_ENTRYPOINT, "missing.sh");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::RUNNER_ENTRYPOINT]
+    );
+}
+
+#[test]
+fn jit_mode_requires_its_variables() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::MODE, "jit");
+    let v = vars_in(&Config::load(&e).unwrap_err())
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    for name in [
+        vars::RUNNER_NAME_PREFIX,
+        vars::RUNNER_LABELS,
+        vars::GITHUB_API_URL,
+        vars::GITHUB_API_VERSION,
+        vars::GITHUB_TOKEN,
+        vars::GITHUB_HTTP_TIMEOUT_SECS,
+        vars::GITHUB_RUNNER_GROUP_ID,
+        vars::POLL_INTERVAL_SECS,
+        vars::IDLE_RUNNERS,
+        vars::MAX_CONCURRENT_JOBS,
+    ] {
+        assert!(
+            v.iter().any(|x| x == name),
+            "{name} should be required in jit mode"
+        );
+    }
+}
+
+#[test]
+fn idle_runners_zero_is_allowed_in_jit_mode() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    set(&mut e, vars::MODE, "jit");
+    set(&mut e, vars::RUNNER_NAME_PREFIX, "test-");
+    set(&mut e, vars::RUNNER_LABELS, "a,b");
+    set(&mut e, vars::GITHUB_RUNNER_GROUP_ID, "1");
+    set(&mut e, vars::POLL_INTERVAL_SECS, "10");
+    set(&mut e, vars::IDLE_RUNNERS, "0");
+    set(&mut e, vars::MAX_CONCURRENT_JOBS, "2");
+    let c = Config::load(&e).unwrap().config;
+    assert_eq!(c.github.idle_runners, Some(0));
+    assert_eq!(c.runner.labels, vec!["a", "b"]);
+}
+
+#[test]
+fn bwrap_requires_its_variables() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::SANDBOX, "bwrap");
+    let v = vars_in(&Config::load(&e).unwrap_err())
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    for name in [
+        vars::BWRAP_PATH,
+        vars::SANDBOX_NET,
+        vars::SANDBOX_RO_BINDS,
+        vars::SANDBOX_PATH,
+    ] {
+        assert!(
+            v.iter().any(|x| x == name),
+            "{name} should be required with bwrap"
+        );
+    }
+}
+
+#[test]
+fn pasta_network_requires_the_pasta_path() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_bwrap(&t, &mut e);
+    set(&mut e, vars::SANDBOX_NET, "pasta");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::PASTA_PATH]
+    );
+    let pasta = t.file("bin/pasta", "");
+    set(&mut e, vars::PASTA_PATH, pasta.to_str().unwrap());
+    assert_eq!(
+        Config::load(&e).unwrap().config.sandbox.net,
+        Some(SandboxNet::Pasta)
+    );
+}
+
+#[test]
+fn ram_thresholds_come_in_pairs_and_are_ordered() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::RAM_LOW_MB, "1200");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::RAM_HIGH_MB]
+    );
+    set(&mut e, vars::RAM_HIGH_MB, "1000");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::RAM_HIGH_MB]
+    );
+    set(&mut e, vars::RAM_HIGH_MB, "2000");
+    // Watchdog on: worker name and interval become required.
+    let v = vars_in(&Config::load(&e).unwrap_err())
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    assert!(v.iter().any(|x| x == vars::RUNNER_WORKER_NAME));
+    assert!(v.iter().any(|x| x == vars::WATCHDOG_INTERVAL_SECS));
+    set(&mut e, vars::RUNNER_WORKER_NAME, "Worker");
+    set(&mut e, vars::WATCHDOG_INTERVAL_SECS, "5");
+    let c = Config::load(&e).unwrap().config;
+    assert_eq!(
+        c.limits.ram,
+        Some(RamThresholds {
+            low_mb: 1200,
+            high_mb: 2000
+        })
+    );
+}
+
+#[test]
+fn worker_name_is_limited_to_the_process_name_length() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(
+        &mut e,
+        vars::RUNNER_WORKER_NAME,
+        "a-name-longer-than-fifteen",
+    );
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::RUNNER_WORKER_NAME]
+    );
+}
+
+#[test]
+fn cpu_cores_nice_and_io_priority_parse() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::CPU_CORES, "3,0-1,1");
+    set(&mut e, vars::NICE, "19");
+    set(&mut e, vars::IO_PRIORITY, "best-effort:5");
+    let l = Config::load(&e).unwrap().config.limits;
+    assert_eq!(l.cpu_cores, Some(vec![0, 1, 3]));
+    assert_eq!(l.nice, Some(19));
+    assert_eq!(l.io_priority, Some(IoPriority::BestEffort(5)));
+    set(&mut e, vars::NICE, "40");
+    set(&mut e, vars::CPU_CORES, "a");
+    set(&mut e, vars::IO_PRIORITY, "fast");
+    let errors = Config::load(&e).unwrap_err();
+    assert_eq!(errors.len(), 3);
+}
+
+#[test]
+fn ui_requires_its_variables_and_a_loopback_address() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::BIND_ADDR, "127.0.0.1:0");
+    let v = vars_in(&Config::load(&e).unwrap_err())
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    for name in [
+        vars::UI_PASSWORD,
+        vars::UI_SESSION_TTL_SECS,
+        vars::UI_LOGIN_MAX_FAILURES,
+        vars::UI_LOGIN_LOCK_SECS,
+        vars::UI_SSE_KEEPALIVE_SECS,
+        vars::LOG_BUFFER_LINES,
+        vars::GITHUB_API_URL,
+        vars::GITHUB_TOKEN,
+    ] {
+        assert!(
+            v.iter().any(|x| x == name),
+            "{name} should be required with the UI"
+        );
+    }
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    assert!(Config::load(&e).unwrap().config.ui.is_some());
+    set(&mut e, vars::BIND_ADDR, "0.0.0.0:0");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::BIND_ADDR]
+    );
+    set(&mut e, vars::UI_ALLOW_NON_LOOPBACK, "true");
+    assert!(Config::load(&e).is_ok());
+}
+
+#[test]
+fn secret_file_is_read_and_must_be_private() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    e.remove(vars::UI_PASSWORD);
+    let f = t.file("pw", "from-file\n");
+    set(&mut e, vars::UI_PASSWORD_FILE, f.to_str().unwrap());
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::UI_PASSWORD_FILE]
+    );
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let c = Config::load(&e).unwrap().config;
+    assert_eq!(c.ui.unwrap().password.expose(), "from-file");
+}
+
+#[test]
+fn secret_given_twice_is_refused() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    let f = t.file("pw", "x\n");
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    set(&mut e, vars::UI_PASSWORD_FILE, f.to_str().unwrap());
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::UI_PASSWORD]
+    );
+}
+
+#[test]
+fn env_file_is_merged_and_process_environment_wins() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    e.remove(vars::LOG_LEVEL);
+    e.remove(vars::SHUTDOWN_GRACE_SECS);
+    let f = t.file(
+        "ruche.env",
+        "RUCHE_LOG_LEVEL=debug\nRUCHE_SHUTDOWN_GRACE_SECS=7\n",
+    );
+    set(&mut e, vars::ENV_FILE, f.to_str().unwrap());
+    set(&mut e, vars::SHUTDOWN_GRACE_SECS, "9");
+    let c = Config::load(&e).unwrap().config;
+    assert_eq!(c.core.log_level, Level::Debug);
+    assert_eq!(c.core.shutdown_grace, Duration::from_secs(9));
+}
+
+#[test]
+fn env_file_problems_are_reported_without_content() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    let f = t.file(
+        "bad.env",
+        "RUCHE_LOG_LEVEL=info\nnot a line with a secret\nOTHER=1\nRUCHE_NOPE=1\nRUCHE_ENV_FILE=x\n",
+    );
+    set(&mut e, vars::ENV_FILE, f.to_str().unwrap());
+    let errors = Config::load(&e).unwrap_err();
+    let text: String = errors.iter().map(|e| e.to_string()).collect();
+    assert!(!text.contains("with a secret"));
+    assert!(vars_in(&errors).contains(&vars::ENV_FILE));
+}
+
+#[test]
+fn env_file_with_a_secret_must_be_private() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    let f = t.file("ruche.env", "RUCHE_GITHUB_TOKEN=abc\n");
+    set(&mut e, vars::ENV_FILE, f.to_str().unwrap());
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::ENV_FILE]
+    );
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(Config::load(&e).is_ok());
+}
+
+#[test]
+fn writable_bind_cannot_cover_runner_data_env_file_or_secret_file() {
+    let t = TempDir::new();
+    let runner = t.path().join("runner");
+    let data = t.path().join("data");
+    let secret = t.file("secrets/token", "t\n");
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let env_file = t.file("conf/ruche.env", "");
+    let harmless = t.dir("scratch");
+
+    let cases: Vec<(PathBuf, &str)> = vec![
+        (runner.clone(), "runner dir itself"),
+        (runner.join("bin"), "inside the runner dir"),
+        (t.path().to_path_buf(), "parent of everything"),
+        (data.clone(), "data dir itself"),
+        (data.join("slots"), "inside the data dir"),
+        (
+            secret.parent().unwrap().to_path_buf(),
+            "parent of the secret file",
+        ),
+        (secret.clone(), "the secret file"),
+        (env_file.clone(), "the env file"),
+    ];
+    for (bind, label) in cases {
+        let mut e = base(&t);
+        with_bwrap(&t, &mut e);
+        set(&mut e, vars::ENV_FILE, env_file.to_str().unwrap());
+        set(&mut e, vars::GITHUB_API_URL, "https://api.example.test");
+        set(&mut e, vars::GITHUB_API_VERSION, "2022-11-28");
+        set(&mut e, vars::GITHUB_HTTP_TIMEOUT_SECS, "20");
+        e.remove(vars::GITHUB_TOKEN);
+        set(&mut e, vars::GITHUB_TOKEN_FILE, secret.to_str().unwrap());
+        set(&mut e, vars::SANDBOX_RW_BINDS, bind.to_str().unwrap());
+        let errors = Config::load(&e).unwrap_err();
+        assert!(
+            vars_in(&errors).contains(&vars::SANDBOX_RW_BINDS),
+            "{label} must be refused: {errors:?}"
+        );
+    }
+
+    let mut e = base(&t);
+    with_bwrap(&t, &mut e);
+    set(&mut e, vars::SANDBOX_RW_BINDS, harmless.to_str().unwrap());
+    assert!(Config::load(&e).is_ok());
+}
+
+#[test]
+fn writable_bind_through_a_symlink_is_refused() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_bwrap(&t, &mut e);
+    let link = t.path().join("innocent");
+    symlink(t.path().join("runner"), &link).unwrap();
+    set(&mut e, vars::SANDBOX_RW_BINDS, link.to_str().unwrap());
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::SANDBOX_RW_BINDS]
+    );
+}
+
+#[test]
+fn extra_env_refuses_project_variables() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(
+        &mut e,
+        vars::SANDBOX_EXTRA_ENV,
+        "LANG_X=1,RUCHE_GITHUB_TOKEN=abc",
+    );
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::SANDBOX_EXTRA_ENV]
+    );
+}
+
+#[test]
+fn repos_are_validated() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::GITHUB_REPOS, "owner/name,other/repo.v2");
+    assert_eq!(Config::load(&e).unwrap().config.github.repos.len(), 2);
+    set(&mut e, vars::GITHUB_REPOS, "no-slash");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::GITHUB_REPOS]
+    );
+}
+
+#[test]
+fn auto_update_requires_its_variables() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::RUNNER_AUTO_UPDATE, "true");
+    assert_eq!(Config::load(&e).unwrap_err().len(), 3);
+    set(
+        &mut e,
+        vars::RUNNER_RELEASES_API_URL,
+        "https://api.example.test/latest",
+    );
+    set(&mut e, vars::RUNNER_ASSET_PATTERN, "runner-{version}.tgz");
+    set(&mut e, vars::RUNNER_UPDATE_INTERVAL_SECS, "86400");
+    assert!(
+        Config::load(&e)
+            .unwrap()
+            .config
+            .runner
+            .auto_update
+            .is_some()
+    );
+    set(&mut e, vars::RUNNER_ASSET_PATTERN, "no-placeholder.tgz");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::RUNNER_ASSET_PATTERN]
+    );
+}
+
+#[test]
+fn describe_hides_secrets_and_extra_env_values() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    set(&mut e, vars::SANDBOX_EXTRA_ENV, "SOME_KEY=hidden-value");
+    let loaded = Config::load(&e).unwrap();
+    let text = describe(&loaded.values);
+    assert!(text.contains("RUCHE_UI_PASSWORD=set"));
+    assert!(text.contains("RUCHE_GITHUB_TOKEN=set"));
+    assert!(text.contains("RUCHE_BWRAP_PATH=unset"));
+    assert!(text.contains("SOME_KEY"));
+    for forbidden in ["pw-for-tests", "tok-for-tests", "hidden-value"] {
+        assert!(!text.contains(forbidden), "{forbidden} leaked");
+    }
+    assert_eq!(text.lines().count(), vars::ALL.len());
+}
+
+#[test]
+fn config_debug_output_never_contains_secrets() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    let loaded = Config::load(&e).unwrap();
+    let dump = format!("{:?}", loaded.config);
+    assert!(!dump.contains("pw-for-tests"));
+    assert!(!dump.contains("tok-for-tests"));
+}
+
+#[test]
+fn redactor_covers_config_secrets() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    let r = Config::load(&e).unwrap().config.redactor();
+    let out = r.redact("login with pw-for-tests and tok-for-tests");
+    assert!(!out.contains("pw-for-tests") && !out.contains("tok-for-tests"));
+}
+
+#[test]
+fn every_documented_variable_is_known_and_unique() {
+    let mut seen = std::collections::HashSet::new();
+    for name in vars::ALL {
+        assert!(name.starts_with(vars::PREFIX));
+        assert!(seen.insert(*name), "{name} listed twice");
+    }
+}
+
+#[test]
+fn empty_env_file_entry_for_the_env_file_itself_is_ignored() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    let f = t.file("ruche.env", "RUCHE_ENV_FILE=\nRUCHE_LOG_LEVEL=debug\n");
+    set(&mut e, vars::ENV_FILE, f.to_str().unwrap());
+    e.remove(vars::LOG_LEVEL);
+    assert_eq!(
+        Config::load(&e).unwrap().config.core.log_level,
+        Level::Debug
+    );
+}
+
+#[test]
+fn binds_with_a_parent_component_are_refused() {
+    let t = TempDir::new();
+    // elsewhere/l -> data/slots: elsewhere/l/.. is the data dir.
+    let data = t.dir("data");
+    let slots = t.dir("data/slots");
+    t.dir("elsewhere");
+    let link = t.path().join("elsewhere").join("l");
+    symlink(&slots, &link).unwrap();
+    let sneaky = link.join("..");
+    assert_eq!(sneaky.canonicalize().unwrap(), data);
+
+    for name in [vars::SANDBOX_RW_BINDS, vars::SANDBOX_RO_BINDS] {
+        let mut e = base(&t);
+        with_bwrap(&t, &mut e);
+        set(&mut e, name, sneaky.to_str().unwrap());
+        let errors = Config::load(&e).unwrap_err();
+        assert!(vars_in(&errors).contains(&name), "{name}: {errors:?}");
+    }
+}
+
+#[test]
+fn trusted_proxies_are_parsed_and_validated() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    assert!(
+        Config::load(&e)
+            .unwrap()
+            .config
+            .ui
+            .unwrap()
+            .trusted_proxies
+            .is_empty()
+    );
+    set(&mut e, vars::UI_TRUSTED_PROXY, "127.0.0.1, ::1");
+    let proxies = Config::load(&e).unwrap().config.ui.unwrap().trusted_proxies;
+    assert_eq!(proxies.len(), 2);
+    set(&mut e, vars::UI_TRUSTED_PROXY, "not-an-ip");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::UI_TRUSTED_PROXY]
+    );
+}
