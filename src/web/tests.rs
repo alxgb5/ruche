@@ -1326,6 +1326,226 @@ mod reload_routes {
         assert!(html.contains("RUCHE_LOG_LEVEL") && !html.contains("typo-that-is-not-a-level"));
     }
 
+    async fn settings_html(app: &Router, cookie: &str) -> String {
+        text(send(app, Req::get("/settings").cookie(cookie)).await).await
+    }
+
+    fn settings_file(t: &TempDir) -> std::path::PathBuf {
+        t.path().join("data").join(crate::prefs::FILE)
+    }
+
+    #[tokio::test]
+    async fn the_settings_page_lists_the_runner_settings_and_locks_what_the_environment_sets() {
+        let t = TempDir::new();
+        let file = t.path().join("ruche.env");
+        write(&file, "RUCHE_LOG_LEVEL=info\n");
+        let app = app(&t, &file);
+        let cookie = login(&app).await;
+        let html = settings_html(&app, &cookie).await;
+        // Editable: an input that is posted. Locked: shown, disabled, not posted, with its variable.
+        assert!(html.contains("Longest job (seconds)"));
+        assert!(html.contains("name=\"RUCHE_JOB_MAX_SECS\""), "{html}");
+        assert!(
+            !html.contains("name=\"RUCHE_LOG_LEVEL\"")
+                && html.contains("Set by the environment (<code>RUCHE_LOG_LEVEL</code>)"),
+            "{html}"
+        );
+        assert!(html.contains("action=\"/settings/runtime\""));
+        assert!(html.contains("<select id=\"rt-RUCHE_RUNNER_AUTO_UPDATE\""));
+        // Nothing in the closed list is a path, an address, a secret or the sandbox.
+        for var in [
+            vars::BIND_ADDR,
+            vars::SANDBOX_RW_BINDS,
+            vars::RUNNER_DIR,
+            vars::GITHUB_API_URL,
+            vars::GITHUB_TOKEN,
+        ] {
+            assert!(!html.contains(&format!("name=\"{var}\"")), "{var}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_runner_settings_are_saved_checked_and_shown_again() {
+        let t = TempDir::new();
+        let file = t.path().join("ruche.env");
+        write(&file, "RUCHE_LOG_LEVEL=info\n");
+        let app = app(&t, &file);
+        assert_eq!(
+            send(
+                &app,
+                Req::post("/settings/runtime", "csrf=x&RUCHE_JOB_MAX_SECS=900")
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER,
+            "no session: the sign-in page"
+        );
+        let cookie = login(&app).await;
+        let csrf = csrf_in(&settings_html(&app, &cookie).await);
+        let wrong = send(
+            &app,
+            Req::post("/settings/runtime", "csrf=wrong&RUCHE_JOB_MAX_SECS=900").cookie(&cookie),
+        )
+        .await;
+        assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+        assert!(!settings_file(&t).exists());
+
+        let ok = send(
+            &app,
+            Req::post(
+                "/settings/runtime",
+                &format!("csrf={csrf}&RUCHE_JOB_MAX_SECS=900"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        // (No runner manager in this test: the value is saved and waits for a start. The live case is
+        // tested with a manager in `reload::tests`.)
+        assert!(text(ok).await.contains("Saved."));
+        let saved = crate::prefs::read(&t.path().join("data")).unwrap();
+        assert_eq!(
+            saved.get(vars::JOB_MAX_SECS).map(String::as_str),
+            Some("900")
+        );
+        let html = settings_html(&app, &cookie).await;
+        assert!(
+            html.contains("name=\"RUCHE_JOB_MAX_SECS\"") && html.contains("value=\"900\""),
+            "{html}"
+        );
+        assert!(html.contains("saved here"));
+        // An empty field forgets the saved value.
+        let forget = send(
+            &app,
+            Req::post(
+                "/settings/runtime",
+                &format!("csrf={csrf}&RUCHE_JOB_MAX_SECS="),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(forget.status(), StatusCode::OK);
+        assert!(
+            crate::prefs::read(&t.path().join("data"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_value_is_refused_naming_the_variable_and_nothing_is_written() {
+        let t = TempDir::new();
+        let file = t.path().join("ruche.env");
+        write(&file, "RUCHE_LOG_LEVEL=info\n");
+        let app = app(&t, &file);
+        let cookie = login(&app).await;
+        let csrf = csrf_in(&settings_html(&app, &cookie).await);
+        let bad = send(
+            &app,
+            Req::post(
+                "/settings/runtime",
+                &format!("csrf={csrf}&RUCHE_JOB_MAX_SECS=soon-secret-looking"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = text(bad).await;
+        assert!(html.contains("Not saved") && html.contains("RUCHE_JOB_MAX_SECS"));
+        assert!(!html.contains("soon-secret-looking"));
+        assert!(!settings_file(&t).exists());
+    }
+
+    #[tokio::test]
+    async fn a_forged_post_cannot_change_the_environment_or_anything_outside_the_list() {
+        let t = TempDir::new();
+        let file = t.path().join("ruche.env");
+        write(&file, "RUCHE_LOG_LEVEL=info\n");
+        let app = app(&t, &file);
+        let cookie = login(&app).await;
+        let csrf = csrf_in(&settings_html(&app, &cookie).await);
+        // A variable the environment sets: refused, said, nothing written.
+        let env_set = send(
+            &app,
+            Req::post(
+                "/settings/runtime",
+                &format!("csrf={csrf}&RUCHE_LOG_LEVEL=debug"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(env_set.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(text(env_set).await.contains("set by the environment"));
+        assert!(!settings_file(&t).exists());
+        // Variables outside the list are not read at all: nothing is saved, nothing changes.
+        let outside = send(
+            &app,
+            Req::post(
+                "/settings/runtime",
+                &format!(
+                    "csrf={csrf}&RUCHE_BIND_ADDR=0.0.0.0%3A80&RUCHE_SANDBOX_RW_BINDS=%2F&RUCHE_SANDBOX=none&RUCHE_RUNNER_DIR=%2Ftmp"
+                ),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(outside.status(), StatusCode::OK);
+        assert!(
+            crate::prefs::read(&t.path().join("data"))
+                .unwrap()
+                .is_empty()
+        );
+        let shown = text(send(&app, Req::get("/config").cookie(&cookie)).await).await;
+        assert!(shown.contains("RUCHE_BIND_ADDR=unset"), "{shown}");
+        assert!(shown.contains("RUCHE_SANDBOX_RW_BINDS=unset"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_setting_that_needs_a_restart_is_saved_and_the_page_says_what_is_in_force() {
+        let t = TempDir::new();
+        let file = t.path().join("ruche.env");
+        write(&file, "RUCHE_LOG_LEVEL=info\n");
+        let app = app(&t, &file);
+        let cookie = login(&app).await;
+        let csrf = csrf_in(&settings_html(&app, &cookie).await);
+        let resp = send(
+            &app,
+            Req::post(
+                "/settings/runtime",
+                &format!("csrf={csrf}&RUCHE_UI_SESSION_TTL_SECS=7200"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            text(resp)
+                .await
+                .contains("These apply when Ruche restarts: RUCHE_UI_SESSION_TTL_SECS")
+        );
+        let html = settings_html(&app, &cookie).await;
+        assert!(
+            html.contains("Saved: <b>7200</b>. In force until the next start: not set"),
+            "{html}"
+        );
+        assert!(html.contains("next start"));
+    }
+
+    #[tokio::test]
+    async fn without_a_reloader_there_is_no_runner_settings_section() {
+        let app = app_with(settings());
+        let cookie = login(&app).await;
+        let html = text(send(&app, Req::get("/settings").cookie(&cookie)).await).await;
+        assert!(!html.contains("Save the settings") && !html.contains("/settings/runtime"));
+        let csrf = csrf_in(&html);
+        let resp = send(
+            &app,
+            Req::post("/settings/runtime", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
     #[tokio::test]
     async fn without_a_reloader_the_route_says_so() {
         let app = app_with(settings());

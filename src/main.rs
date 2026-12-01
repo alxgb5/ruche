@@ -125,6 +125,7 @@ fn run() -> ExitCode {
         Err(code) => return code,
     };
     let running_values = loaded.values.clone();
+    let from_settings = loaded.from_settings.clone();
     let config = loaded.config;
     let process_env: std::collections::HashMap<String, String> = std::env::vars().collect();
     if let Err(e) = log::init(
@@ -355,7 +356,10 @@ fn run() -> ExitCode {
             None => None,
         };
         // SIGHUP and the "Reload" button read the configuration again.
-        let reloader = Arc::new(Reloader::new(process_env, manager.clone(), running_values));
+        let reloader = Arc::new(
+            Reloader::new(process_env, manager.clone(), running_values)
+                .with_settings_source(from_settings),
+        );
         if let Ok(mut hangup) = signal(SignalKind::hangup()) {
             let reloader = reloader.clone();
             tokio::spawn(async move {

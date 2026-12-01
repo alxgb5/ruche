@@ -27,6 +27,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -236,6 +237,7 @@ pub fn router(state: Shared) -> Router {
         .route("/setup", get(setup_page).post(setup_submit))
         .route("/login", get(login_page).post(login_submit))
         .route("/settings", get(settings_page))
+        .route("/settings/runtime", post(settings_runtime))
         .route("/settings/password", post(settings_password))
         .route("/settings/github-token", post(settings_token_set))
         .route("/settings/github-token/clear", post(settings_token_clear))
@@ -778,6 +780,11 @@ fn settings_view(state: &Shared) -> pages::SettingsView {
         token,
         app: state.auth.as_ref().map(|a| a.view()),
         insecure: insecure_transport(state),
+        runtime: state
+            .reloader
+            .as_ref()
+            .map(|r| r.fields())
+            .unwrap_or_default(),
     }
 }
 
@@ -798,6 +805,54 @@ fn settings_result(state: &Shared, csrf: &str, result: Result<&str, String>) -> 
             pages::settings(csrf, &settings_view(state), Some((&e, false))),
         )
             .into_response(),
+    }
+}
+
+/// The settings of the runners and limits, kept in `settings.json`. Only the variables of the
+/// closed list in `prefs` are read from the form; an empty value forgets the saved one.
+async fn settings_runtime(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let csrf = form.get("csrf").cloned().unwrap_or_default();
+    if let Err(resp) = authorize(&state, &headers, &csrf) {
+        return *resp;
+    }
+    let Some(reloader) = &state.reloader else {
+        return settings_result(
+            &state,
+            &csrf,
+            Err("Nothing can be changed here.".to_string()),
+        );
+    };
+    let changes: BTreeMap<String, Option<String>> = crate::prefs::FIELDS
+        .iter()
+        .filter_map(|f| {
+            form.get(f.var).map(|v| {
+                let v = v.trim();
+                (f.var.to_string(), (!v.is_empty()).then(|| v.to_string()))
+            })
+        })
+        .collect();
+    match reloader.save_settings(&changes) {
+        Ok(Outcome::Applied { restart_needed }) if restart_needed.is_empty() => settings_result(
+            &state,
+            &csrf,
+            Ok("Saved. The new values apply to the runners started from now on."),
+        ),
+        Ok(Outcome::Applied { restart_needed }) => {
+            let text = format!(
+                "Saved. These apply when Ruche restarts: {}.",
+                restart_needed.join(", ")
+            );
+            settings_result(&state, &csrf, Ok(&text))
+        }
+        Ok(Outcome::Rejected(lines)) | Err(lines) => settings_result(
+            &state,
+            &csrf,
+            Err(format!("Not saved: {}", lines.join("; "))),
+        ),
     }
 }
 

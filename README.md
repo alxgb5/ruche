@@ -46,7 +46,10 @@ the person with one machine (a home server, a small VPS) who wants disposable, s
 - **Resource care**: niceness, I/O priority, CPU cores, a memory guard that pauses jobs when RAM is
   low, a job time limit, restart with backoff, clean shutdown.
 - **Web UI**: your repositories, connect or disconnect runners, live states, runner output, restart,
-  settings, light and dark. Server-rendered, no external resource, strict CSP.
+  light and dark. Server-rendered, no external resource, strict CSP. A **settings screen** edits the
+  load and limits (labels, idle runners, limits, delays...) and keeps them in the data directory; the
+  environment always wins and is shown read only, and nothing that decides what runs, is mounted or
+  opened can be edited there (`docs/first-setup.md`).
 - **GitHub connection without a token in a file**: create your own GitHub App from the UI and sign in
   (`docs/github-connection.md`), or give a fine-grained token.
 - **Runner updates** (opt-in): newer official releases are checked against the SHA-256 in the release

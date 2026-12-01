@@ -3,6 +3,8 @@
 use crate::config::Mode;
 use crate::ghauth;
 use crate::github::Repo;
+use crate::prefs::Kind;
+use crate::reload::{FieldView, Source};
 use crate::repos::View;
 use crate::runners::{
     PERSISTENT_ID, PersistentView, Phase, RepoView, SlotView, UpdateView, WatchView,
@@ -227,6 +229,9 @@ pub struct SettingsView {
     pub app: Option<ghauth::View>,
     /// The page is reached over plain HTTP on a non-loopback address.
     pub insecure: bool,
+    /// The settings of the runners and limits that can be changed here (empty when nothing can be
+    /// reloaded, as in the tests of the pages).
+    pub runtime: Vec<FieldView>,
 }
 
 fn insecure_notice() -> Markup {
@@ -274,7 +279,7 @@ pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> M
         html! {
             (topbar(csrf))
             main {
-                p class="muted" { "Credentials and identity only. Values are kept in the encrypted store, are never shown again, and a value set by an environment variable always wins." }
+                p class="muted" { "Credentials and identity are kept in the encrypted store and never shown again. The settings of the runners are kept in a file of the data directory (they hold no secret). A value set by an environment variable always wins, and is shown here as read only." }
                 @if v.insecure { (insecure_notice()) }
                 @if let Some((text, ok)) = result {
                     p class={@if ok { "good" } @else { "notice" }} role=[(!ok).then_some("alert")] { (text) }
@@ -328,6 +333,7 @@ pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> M
                     },
                     TokenState::NotUsed => {},
                 }
+                @if !v.runtime.is_empty() { (runtime_settings(csrf, &v.runtime)) }
                 @if let Some(app) = &v.app {
                     section {
                         h2 { "GitHub App" }
@@ -353,6 +359,81 @@ pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> M
             }
         },
     )
+}
+
+/// The settings of the runners and limits: one form, one box per group. A value set by the
+/// environment is shown and cannot be edited; an empty field forgets the saved value.
+fn runtime_settings(csrf: &str, fields: &[FieldView]) -> Markup {
+    let mut groups: Vec<&str> = Vec::new();
+    for f in fields {
+        if !groups.contains(&f.field.group) {
+            groups.push(f.field.group);
+        }
+    }
+    html! {
+        form method="post" action="/settings/runtime" autocomplete="off" {
+            input type="hidden" name="csrf" value=(csrf);
+            @for group in groups {
+                section {
+                    h2 { (group) }
+                    @for f in fields.iter().filter(|f| f.field.group == group) {
+                        (runtime_row(f))
+                    }
+                }
+            }
+            section {
+                h2 { "Apply" }
+                p class="muted" { "Every value is checked as the environment's are: nothing is saved that Ruche would refuse to start with. A change marked \"next start\" is saved now and applied when Ruche restarts; the others apply to the runners started from now on (a job that runs is never interrupted)." }
+                button type="submit" class="primary" { "Save the settings" }
+            }
+        }
+    }
+}
+
+fn runtime_row(f: &FieldView) -> Markup {
+    let id = format!("rt-{}", f.field.var);
+    // What was saved last, which may not be in force yet.
+    let shown = f.pending.as_deref().unwrap_or(&f.value);
+    html! {
+        label for=(id) { (f.field.label) }
+        @if f.source == Source::Environment {
+            input id=(id) type="text" value=(f.value) disabled;
+            p class="muted" { "Set by the environment (" code { (f.field.var) } "): change it there. " (f.field.help) }
+        } @else {
+            @match f.field.kind {
+                Kind::Text => { input id=(id) name=(f.field.var) type="text" value=(shown) autocomplete="off"; },
+                Kind::Bool => {
+                    select id=(id) name=(f.field.var) {
+                        option value="" selected[shown.is_empty()] { "not set" }
+                        option value="true" selected[shown == "true"] { "on" }
+                        option value="false" selected[shown == "false"] { "off" }
+                    }
+                },
+                Kind::Choice(options) => {
+                    select id=(id) name=(f.field.var) {
+                        option value="" selected[shown.is_empty()] { "not set" }
+                        @for o in options {
+                            option value=(o) selected[shown == *o] { (o) }
+                        }
+                    }
+                },
+            }
+            p class="muted" {
+                (f.field.help)
+                @if !f.live { " " span class="badge" { "next start" } }
+                @if f.source == Source::Settings { " " span class="badge" { "saved here" } }
+            }
+            @if let Some(pending) = &f.pending {
+                p class="notice" {
+                    "Saved: "
+                    @if pending.is_empty() { "not set" } @else { b { (pending) } }
+                    ". In force until the next start: "
+                    @if f.value.is_empty() { "not set" } @else { b { (f.value) } }
+                    "."
+                }
+            }
+        }
+    }
 }
 
 /// The page that posts the manifest to GitHub (a button the administrator presses).

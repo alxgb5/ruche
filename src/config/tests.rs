@@ -1293,3 +1293,113 @@ fn the_sandbox_warnings_are_kept() {
     assert_eq!(w.len(), 1, "{w:?}");
     assert!(w[0].contains(vars::SANDBOX_NET), "{w:?}");
 }
+
+// ---------------------------------------------------------------- settings saved by the web page
+
+fn save_settings(t: &TempDir, pairs: &[(&str, &str)]) {
+    let values: BTreeMap<String, String> = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    crate::prefs::write(&t.path().join("data"), &values).unwrap();
+}
+
+#[test]
+fn a_saved_setting_fills_in_what_the_environment_leaves_unset() {
+    let t = TempDir::new();
+    let e = base(&t);
+    save_settings(&t, &[(vars::JOB_MAX_SECS, "600")]);
+    let loaded = Config::load(&e).unwrap();
+    assert_eq!(
+        loaded.values.get(vars::JOB_MAX_SECS).map(String::as_str),
+        Some("600")
+    );
+    assert!(loaded.from_settings.contains(vars::JOB_MAX_SECS));
+    assert_eq!(loaded.from_settings.len(), 1);
+    // An empty variable is as good as none.
+    let mut e = base(&t);
+    set(&mut e, vars::JOB_MAX_SECS, " ");
+    assert!(
+        Config::load(&e)
+            .unwrap()
+            .from_settings
+            .contains(vars::JOB_MAX_SECS)
+    );
+}
+
+#[test]
+fn the_environment_always_wins_over_a_saved_setting() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    set(&mut e, vars::LOG_LEVEL, "warn");
+    save_settings(&t, &[(vars::LOG_LEVEL, "debug")]);
+    let loaded = Config::load(&e).unwrap();
+    assert_eq!(
+        loaded.values.get(vars::LOG_LEVEL).map(String::as_str),
+        Some("warn")
+    );
+    assert!(loaded.from_settings.is_empty());
+    // The env file counts as the environment too.
+    let mut e = base(&t);
+    e.remove(vars::LOG_LEVEL);
+    let file = t.file("ruche.env", "RUCHE_LOG_LEVEL=error\n");
+    set(&mut e, vars::ENV_FILE, file.to_str().unwrap());
+    let loaded = Config::load(&e).unwrap();
+    assert_eq!(
+        loaded.values.get(vars::LOG_LEVEL).map(String::as_str),
+        Some("error")
+    );
+    assert!(loaded.from_settings.is_empty());
+}
+
+#[test]
+fn a_saved_value_is_checked_like_an_environment_value() {
+    let t = TempDir::new();
+    let e = base(&t);
+    save_settings(&t, &[(vars::JOB_MAX_SECS, "soon")]);
+    let errors = Config::load(&e).unwrap_err();
+    assert_eq!(vars_in(&errors), vec![vars::JOB_MAX_SECS]);
+}
+
+#[test]
+fn a_settings_file_naming_something_else_is_refused() {
+    let t = TempDir::new();
+    let e = base(&t);
+    t.file(
+        "data/settings.json",
+        &format!(r#"{{"values":{{"{}":"/tmp"}}}}"#, vars::SANDBOX_RW_BINDS),
+    );
+    let errors = Config::load(&e).unwrap_err();
+    assert_eq!(vars_in(&errors), vec![crate::prefs::FILE]);
+    assert!(errors[0].message.contains(vars::SANDBOX_RW_BINDS));
+}
+
+#[test]
+fn a_candidate_replaces_the_file_when_the_page_checks_before_saving() {
+    let t = TempDir::new();
+    let e = base(&t);
+    save_settings(&t, &[(vars::JOB_MAX_SECS, "600")]);
+    let candidate: BTreeMap<String, String> = [(vars::JOB_MAX_SECS.to_string(), "900".to_string())]
+        .into_iter()
+        .collect();
+    let loaded = Config::load_with_settings(&e, &candidate).unwrap();
+    assert_eq!(
+        loaded.values.get(vars::JOB_MAX_SECS).map(String::as_str),
+        Some("900")
+    );
+    let empty = BTreeMap::new();
+    assert!(
+        Config::load_with_settings(&e, &empty)
+            .unwrap()
+            .from_settings
+            .is_empty(),
+        "the file is not read"
+    );
+    let bad: BTreeMap<String, String> = [(vars::BIND_ADDR.to_string(), "0.0.0.0:1".to_string())]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        vars_in(&Config::load_with_settings(&e, &bad).unwrap_err()),
+        vec![crate::prefs::FILE]
+    );
+}
