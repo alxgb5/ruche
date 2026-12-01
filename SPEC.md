@@ -279,7 +279,10 @@ by installing the App on selected repositories.
 GitHub is a cross-site navigation, so the cookie is not sent. A callback is trusted only through its
 `state`: random (256 bits), created by the signed-in administrator, single use, valid for
 `RUCHE_UI_SESSION_TTL_SECS`; without a valid state nothing is asked of GitHub. The page that posts the
-manifest is the only page whose policy allows a form to GitHub's web address (`form-action`).
+manifest and the dashboard are the only pages whose policy allows a form to GitHub's web address
+(`form-action`): the first posts the manifest there, the second holds "Connect GitHub", whose answer
+is a redirect to GitHub that browsers check against the policy of the page with the form. Every other
+page keeps `form-action 'self'`.
 
 **Tokens.** In memory as `Secret`, added to the redaction of every log line and error. User tokens
 expire (8 hours by default) and come with a single-use refresh token: Ruche renews at half of the

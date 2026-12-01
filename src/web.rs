@@ -508,7 +508,26 @@ async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
         return Redirect::to("/login").into_response();
     };
     let part = live_part(&state, &csrf).await;
-    pages::dashboard(&csrf, state.settings.mode, state.settings.refresh, part).into_response()
+    let mut resp =
+        pages::dashboard(&csrf, state.settings.mode, state.settings.refresh, part).into_response();
+    // "Connect GitHub" posts to Ruche, which answers with a redirect to GitHub: browsers check that
+    // redirect against the policy of the page that holds the form.
+    if let Some(auth) = &state.auth {
+        allow_forms_to_github(&mut resp, auth);
+    }
+    resp
+}
+
+/// Lets the forms of this one page lead to GitHub's web address (a post there, or a redirect to it
+/// after a post to Ruche), and nowhere else; the rest of the policy is kept.
+fn allow_forms_to_github(resp: &mut Response, auth: &Auth) {
+    let policy = CSP.replace(
+        "form-action 'self'",
+        &format!("form-action 'self' {}", auth.web_origin()),
+    );
+    if let Ok(v) = HeaderValue::from_str(&policy) {
+        resp.headers_mut().insert(CONTENT_SECURITY_POLICY, v);
+    }
 }
 
 /// A fragment is never answered with the login page (the browser script would put it in the
@@ -948,14 +967,7 @@ async fn github_app_new(
     match auth.manifest_form(&form.name, Some(&form.org)) {
         Ok(f) => {
             let mut resp = pages::github_app_form(&f).into_response();
-            // This one page may post a form to GitHub's web address, and nowhere else.
-            let policy = CSP.replace(
-                "form-action 'self'",
-                &format!("form-action 'self' {}", auth.web_origin()),
-            );
-            if let Ok(v) = HeaderValue::from_str(&policy) {
-                resp.headers_mut().insert(CONTENT_SECURITY_POLICY, v);
-            }
+            allow_forms_to_github(&mut resp, auth);
             resp
         }
         Err(e) => (
