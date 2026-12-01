@@ -1,0 +1,505 @@
+use super::*;
+use axum::body::{Body, to_bytes};
+use tower::ServiceExt;
+
+const PASSWORD: &str = "correct horse";
+const HOST_VALUE: &str = "ruche.test";
+
+fn settings() -> Settings {
+    Settings {
+        password: Secret::new(PASSWORD.to_string()),
+        cookie_secure: false,
+        trusted_proxies: Vec::new(),
+        session_ttl: Duration::from_secs(3600),
+        login_max_failures: 3,
+        login_lock: Duration::from_secs(60),
+        mode: Mode::Jit,
+    }
+}
+
+fn app_with(settings: Settings) -> Router {
+    router(AppState::new(settings))
+}
+
+fn addr(last: u8) -> SocketAddr {
+    SocketAddr::from(([10, 0, 0, last], 4000))
+}
+
+struct Req {
+    method: Method,
+    uri: &'static str,
+    origin: Option<String>,
+    cookie: Option<String>,
+    body: String,
+    peer: SocketAddr,
+    forwarded_for: Vec<String>,
+}
+
+impl Req {
+    fn get(uri: &'static str) -> Req {
+        Req {
+            method: Method::GET,
+            uri,
+            origin: None,
+            cookie: None,
+            body: String::new(),
+            peer: addr(1),
+            forwarded_for: Vec::new(),
+        }
+    }
+    fn post(uri: &'static str, body: &str) -> Req {
+        Req {
+            method: Method::POST,
+            uri,
+            origin: Some(format!("http://{HOST_VALUE}")),
+            cookie: None,
+            body: body.to_string(),
+            peer: addr(1),
+            forwarded_for: Vec::new(),
+        }
+    }
+    fn cookie(mut self, c: &str) -> Req {
+        self.cookie = Some(c.to_string());
+        self
+    }
+    fn origin(mut self, o: Option<&str>) -> Req {
+        self.origin = o.map(String::from);
+        self
+    }
+    fn forwarded(mut self, value: &str) -> Req {
+        self.forwarded_for.push(value.to_string());
+        self
+    }
+    fn from(mut self, last: u8) -> Req {
+        self.peer = addr(last);
+        self
+    }
+    fn build(self) -> Request<Body> {
+        let mut b = Request::builder()
+            .method(self.method)
+            .uri(self.uri)
+            .header(HOST, HOST_VALUE)
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(o) = self.origin {
+            b = b.header(ORIGIN, o);
+        }
+        if let Some(c) = self.cookie {
+            b = b.header(COOKIE, c);
+        }
+        for f in self.forwarded_for {
+            b = b.header("x-forwarded-for", f);
+        }
+        let mut req = b.body(Body::from(self.body)).unwrap();
+        req.extensions_mut().insert(ConnectInfo(self.peer));
+        req
+    }
+}
+
+async fn send(app: &Router, req: Req) -> Response {
+    app.clone().oneshot(req.build()).await.unwrap()
+}
+
+async fn text(resp: Response) -> String {
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn header<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
+    resp.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+/// Logs in and returns the cookie pair to send back.
+async fn login(app: &Router) -> String {
+    let resp = send(
+        app,
+        Req::post("/login", &format!("password={}", "correct+horse")),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let set = header(&resp, "set-cookie").unwrap().to_string();
+    set.split(';').next().unwrap().to_string()
+}
+
+fn csrf_in(html: &str) -> String {
+    let marker = "name=\"csrf\" value=\"";
+    let start = html.find(marker).expect("csrf field") + marker.len();
+    html[start..].split('"').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn health_is_public_and_carries_security_headers() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::get("/health")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(header(&resp, "content-security-policy"), Some(CSP));
+    assert_eq!(header(&resp, "x-content-type-options"), Some("nosniff"));
+    assert_eq!(header(&resp, "referrer-policy"), Some("no-referrer"));
+    assert_eq!(header(&resp, "cache-control"), Some("no-store"));
+    assert_eq!(text(resp).await, "ok");
+}
+
+#[tokio::test]
+async fn csp_forbids_everything_from_outside() {
+    assert!(CSP.contains("default-src 'self'"));
+    assert!(CSP.contains("frame-ancestors 'none'"));
+    assert!(!CSP.contains("unsafe-inline"));
+    assert!(!CSP.contains("http"));
+}
+
+#[tokio::test]
+async fn unknown_route_has_security_headers_too() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::get("/nope")).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(header(&resp, "content-security-policy").is_some());
+}
+
+#[tokio::test]
+async fn stylesheet_is_served_from_the_binary() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::get("/static/app.css")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        header(&resp, "content-type")
+            .unwrap()
+            .starts_with("text/css")
+    );
+}
+
+#[tokio::test]
+async fn dashboard_requires_a_session() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::get("/")).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(header(&resp, "location"), Some("/login"));
+    let resp = send(&app, Req::get("/").cookie("ruche_session=forged")).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn login_page_renders_a_form_without_inline_script() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::get("/login")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = text(resp).await;
+    assert!(html.contains("type=\"password\""));
+    assert!(!html.contains("<script"));
+}
+
+#[tokio::test]
+async fn wrong_password_is_refused_without_a_cookie() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::post("/login", "password=nope")).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(header(&resp, "set-cookie").is_none());
+    let html = text(resp).await;
+    assert!(!html.contains("nope"), "the attempt must not be echoed");
+}
+
+#[tokio::test]
+async fn right_password_starts_a_hardened_session() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::post("/login", "password=correct+horse")).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(header(&resp, "location"), Some("/"));
+    let cookie = header(&resp, "set-cookie").unwrap();
+    assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("SameSite=Strict"));
+    assert!(cookie.contains("Path=/"));
+    assert!(!cookie.contains("Secure"));
+    assert!(!cookie.contains(PASSWORD));
+}
+
+#[tokio::test]
+async fn secure_flag_follows_the_configuration() {
+    let mut s = settings();
+    s.cookie_secure = true;
+    let app = app_with(s);
+    let resp = send(&app, Req::post("/login", "password=correct+horse")).await;
+    assert!(header(&resp, "set-cookie").unwrap().contains("; Secure"));
+}
+
+#[tokio::test]
+async fn dashboard_shows_after_login_with_a_csrf_token() {
+    let app = app_with(settings());
+    let cookie = login(&app).await;
+    let resp = send(&app, Req::get("/").cookie(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = text(resp).await;
+    assert!(html.contains("Sign out"));
+    assert_eq!(csrf_in(&html).len(), 64);
+    assert!(!html.contains(PASSWORD));
+}
+
+#[tokio::test]
+async fn login_page_redirects_when_already_signed_in() {
+    let app = app_with(settings());
+    let cookie = login(&app).await;
+    let resp = send(&app, Req::get("/login").cookie(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn state_changing_requests_need_a_matching_origin() {
+    let app = app_with(settings());
+    for origin in [
+        None,
+        Some("http://evil.test"),
+        Some("http://ruche.test.evil.test"),
+        Some("garbage"),
+    ] {
+        let resp = send(
+            &app,
+            Req::post("/login", "password=correct+horse").origin(origin),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "origin {origin:?}");
+        assert!(header(&resp, "set-cookie").is_none());
+        assert!(header(&resp, "content-security-policy").is_some());
+    }
+}
+
+#[tokio::test]
+async fn logout_needs_the_csrf_token() {
+    let app = app_with(settings());
+    let cookie = login(&app).await;
+    let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+    let csrf = csrf_in(&html);
+
+    let resp = send(&app, Req::post("/logout", "csrf=wrong").cookie(&cookie)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let still = send(&app, Req::get("/").cookie(&cookie)).await;
+    assert_eq!(
+        still.status(),
+        StatusCode::OK,
+        "session must survive a bad token"
+    );
+
+    let resp = send(
+        &app,
+        Req::post("/logout", &format!("csrf={csrf}")).cookie(&cookie),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(header(&resp, "set-cookie").unwrap().contains("Max-Age=0"));
+    let after = send(&app, Req::get("/").cookie(&cookie)).await;
+    assert_eq!(
+        after.status(),
+        StatusCode::SEE_OTHER,
+        "session must be gone"
+    );
+}
+
+#[tokio::test]
+async fn session_of_one_user_does_not_give_the_csrf_of_another() {
+    let app = app_with(settings());
+    let c1 = login(&app).await;
+    let c2 = login(&app).await;
+    assert_ne!(c1, c2);
+    let t1 = csrf_in(&text(send(&app, Req::get("/").cookie(&c1)).await).await);
+    let resp = send(
+        &app,
+        Req::post("/logout", &format!("csrf={t1}")).cookie(&c2),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn repeated_failures_slow_the_source_down_but_not_others() {
+    let app = app_with(settings());
+    for _ in 0..3 {
+        let resp = send(&app, Req::post("/login", "password=bad").from(7)).await;
+        assert!(matches!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS
+        ));
+    }
+    let blocked = send(&app, Req::post("/login", "password=correct+horse").from(7)).await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        header(&blocked, "retry-after")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            >= 1
+    );
+    assert!(header(&blocked, "set-cookie").is_none());
+
+    let other = send(&app, Req::post("/login", "password=correct+horse").from(8)).await;
+    assert_eq!(other.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn get_requests_never_change_state() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::get("/logout")).await;
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn real_server_answers_and_stops_gracefully() {
+    use std::io::{Read, Write};
+    let state = AppState::new(settings());
+    let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let local = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, state, async {
+        let _ = rx.await;
+    }));
+    let client = tokio::task::spawn_blocking(move || {
+        let mut s = std::net::TcpStream::connect(local).unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    });
+    let reply = client.await.unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"));
+    assert!(reply.to_lowercase().contains("content-security-policy"));
+    tx.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+fn bad_login(from: u8, forwarded: Option<&str>) -> Req {
+    let r = Req::post("/login", "password=bad").from(from);
+    match forwarded {
+        Some(f) => r.forwarded(f),
+        None => r,
+    }
+}
+
+#[tokio::test]
+async fn forwarded_for_is_ignored_when_the_peer_is_not_a_trusted_proxy() {
+    let app = app_with(settings());
+    for i in 0..3 {
+        let fake = format!("192.0.2.{i}");
+        send(&app, bad_login(5, Some(&fake))).await;
+    }
+    // Same peer, a new forged address: still blocked, the header is not believed.
+    let resp = send(&app, bad_login(5, Some("192.0.2.99"))).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn behind_a_trusted_proxy_each_client_has_its_own_counter() {
+    let mut s = settings();
+    s.trusted_proxies = vec![addr(1).ip()];
+    let app = app_with(s);
+    // Three failures from client A through the proxy (peer 1). A forged first entry is ignored,
+    // only the last address, appended by the proxy, counts.
+    for _ in 0..3 {
+        send(&app, bad_login(1, Some("198.51.100.200, 192.0.2.10"))).await;
+    }
+    let a = send(
+        &app,
+        Req::post("/login", "password=correct+horse")
+            .from(1)
+            .forwarded("198.51.100.201, 192.0.2.10"),
+    )
+    .await;
+    assert_eq!(
+        a.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "client A is blocked"
+    );
+    let b = send(
+        &app,
+        Req::post("/login", "password=correct+horse")
+            .from(1)
+            .forwarded("192.0.2.11"),
+    )
+    .await;
+    assert_eq!(b.status(), StatusCode::SEE_OTHER, "client B is not");
+    let plain = send(&app, Req::post("/login", "password=correct+horse").from(1)).await;
+    assert_eq!(
+        plain.status(),
+        StatusCode::SEE_OTHER,
+        "no header: the proxy itself, not blocked"
+    );
+}
+
+#[tokio::test]
+async fn garbage_forwarded_for_falls_back_to_the_peer() {
+    let mut s = settings();
+    s.trusted_proxies = vec![addr(1).ip()];
+    let app = app_with(s);
+    for _ in 0..3 {
+        send(&app, bad_login(1, Some("not an address"))).await;
+    }
+    let resp = send(&app, bad_login(1, None)).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn throttling_survives_a_poisoned_lock() {
+    let state = AppState::new(settings());
+    let poisoner = state.clone();
+    let result = std::thread::spawn(move || {
+        let _guard = poisoner.throttle.lock().unwrap();
+        panic!("poison the throttle on purpose");
+    })
+    .join();
+    assert!(result.is_err());
+    assert!(state.throttle.is_poisoned());
+    let app = router(state);
+    for _ in 0..3 {
+        send(&app, bad_login(7, None)).await;
+    }
+    let resp = send(&app, bad_login(7, None)).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "limit still applies"
+    );
+    let ok = send(&app, Req::post("/login", "password=correct+horse").from(8)).await;
+    assert_eq!(
+        ok.status(),
+        StatusCode::SEE_OTHER,
+        "other sources still work"
+    );
+}
+
+#[tokio::test]
+async fn only_the_last_forwarded_for_line_counts() {
+    let mut s = settings();
+    s.trusted_proxies = vec![addr(1).ip()];
+    let app = app_with(s);
+    // The client sent the first line, the proxy added the second one.
+    let line = |ip: &str| {
+        Req::post("/login", "password=bad")
+            .from(1)
+            .forwarded("192.0.2.200")
+            .forwarded(ip)
+    };
+    for _ in 0..3 {
+        send(&app, line("192.0.2.10")).await;
+    }
+    let blocked = send(
+        &app,
+        Req::post("/login", "password=correct+horse")
+            .from(1)
+            .forwarded("192.0.2.201")
+            .forwarded("192.0.2.10"),
+    )
+    .await;
+    assert_eq!(
+        blocked.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "same proxy-added address, blocked"
+    );
+    let other = send(
+        &app,
+        Req::post("/login", "password=correct+horse")
+            .from(1)
+            .forwarded("192.0.2.10")
+            .forwarded("192.0.2.11"),
+    )
+    .await;
+    assert_eq!(
+        other.status(),
+        StatusCode::SEE_OTHER,
+        "a client line naming a blocked address does not count"
+    );
+}
