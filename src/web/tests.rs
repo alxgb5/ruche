@@ -8,8 +8,9 @@ const HOST_VALUE: &str = "ruche.test";
 
 fn settings() -> Settings {
     Settings {
-        password: Secret::new(PASSWORD.to_string()),
+        password: Some(Secret::new(PASSWORD.to_string())),
         cookie_secure: false,
+        bind_loopback: true,
         trusted_proxies: Vec::new(),
         session_ttl: Duration::from_secs(3600),
         login_max_failures: 3,
@@ -1705,6 +1706,520 @@ mod github_routes {
         assert!(
             !html.contains("Create my GitHub App"),
             "no panel in token mode"
+        );
+    }
+}
+
+mod settings_routes {
+    use super::*;
+    use crate::admin::{self, Admin};
+    use crate::ghauth::{self, Auth};
+    use crate::github::{Client, Settings as GithubSettings};
+    use crate::secret::Secret;
+    use crate::testutil::{MockServer, TempDir};
+    use crate::vault::{Key, Shared as Store, Vault};
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    struct Env {
+        _t: TempDir,
+        store: Arc<Store>,
+        admin: Arc<Admin>,
+        client: Arc<Client>,
+        app: Router,
+    }
+
+    fn client() -> Arc<Client> {
+        Arc::new(
+            Client::new(GithubSettings {
+                api_url: "http://127.0.0.1:9".to_string(),
+                api_version: "2022-11-28".to_string(),
+                token: Secret::new(String::new()),
+                timeout: Duration::from_secs(1),
+                user_agent: "ruche-test/0".to_string(),
+            })
+            .unwrap(),
+        )
+    }
+
+    /// No password anywhere: the first setup is needed. `tweak` changes the web settings.
+    async fn env_with(
+        tweak: impl FnOnce(&mut Settings),
+        with_auth: bool,
+    ) -> (Env, Option<MockServer>) {
+        let t = TempDir::new();
+        let (key, _) = Key::load_or_create(&t.path().join("key")).unwrap();
+        let store = Arc::new(Store::new(Vault::new(t.path().join("vault.bin"), key)));
+        let admin = Admin::new(admin::Settings {
+            env: None,
+            store: Some(store.clone()),
+            iterations: NonZeroU32::new(1_000),
+            min_chars: Some(8),
+        })
+        .unwrap();
+        let mut s = settings();
+        s.password = None;
+        tweak(&mut s);
+        let client = client();
+        let (auth, server) = if with_auth {
+            let server =
+                MockServer::start(|_| crate::testutil::MockResponse::json(404, "{}")).await;
+            let a = Auth::open(
+                ghauth::Settings {
+                    web_url: server.url(),
+                    api_url: server.url(),
+                    public_url: "https://ruche.example.test".to_string(),
+                    flow_ttl: Duration::from_secs(600),
+                    timeout: Duration::from_secs(5),
+                    user_agent: "ruche-test/0".to_string(),
+                    env_app: None,
+                },
+                store.clone(),
+                Some(client.clone()),
+            )
+            .unwrap();
+            (Some(a), Some(server))
+        } else {
+            (None, None)
+        };
+        let state = AppState::with_parts(
+            s,
+            None,
+            None,
+            None,
+            auth,
+            Parts {
+                admin: admin.clone(),
+                store: Some(store.clone()),
+                client: Some(client.clone()),
+                token_from_env: false,
+            },
+        );
+        (
+            Env {
+                _t: t,
+                store,
+                admin,
+                client,
+                app: router(state),
+            },
+            server,
+        )
+    }
+
+    async fn env() -> Env {
+        env_with(|_| {}, false).await.0
+    }
+
+    const PW: &str = "a long enough password";
+
+    fn form(pairs: &[(&str, &str)]) -> String {
+        pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.replace(' ', "+")))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    async fn do_setup(e: &Env) -> String {
+        let code = e.admin.setup_code().unwrap();
+        let resp = send(
+            &e.app,
+            Req::post(
+                "/setup",
+                &form(&[("code", &code), ("password", PW), ("again", PW)]),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        header(&resp, "set-cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn csrf_of(e: &Env, cookie: &str) -> String {
+        csrf_in(&text(send(&e.app, Req::get("/settings").cookie(cookie)).await).await)
+    }
+
+    #[tokio::test]
+    async fn until_the_first_setup_nothing_but_the_setup_page_is_served() {
+        let e = env().await;
+        for uri in [
+            "/",
+            "/login",
+            "/settings",
+            "/config",
+            "/live",
+            "/events",
+            "/api/v1/status",
+        ] {
+            let resp = send(&e.app, Req::get(uri)).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{uri}");
+            assert_eq!(header(&resp, "location"), Some("/setup"), "{uri}");
+        }
+        let resp = send(&e.app, Req::post("/login", "password=x")).await;
+        assert_eq!(header(&resp, "location"), Some("/setup"));
+        assert_eq!(
+            send(&e.app, Req::get("/health")).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&e.app, Req::get("/static/app.css")).await.status(),
+            StatusCode::OK
+        );
+        let page = text(send(&e.app, Req::get("/setup")).await).await;
+        assert!(page.contains("name=\"code\"") && page.contains("at least 8 characters"));
+        let code = e.admin.setup_code().unwrap();
+        assert!(!page.contains(&code), "the code is never in a page");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_code_changes_nothing_and_the_source_is_slowed_down() {
+        let e = env().await;
+        let wrong = |from: u8| {
+            Req::post(
+                "/setup",
+                &form(&[("code", "WRONG-CODE"), ("password", PW), ("again", PW)]),
+            )
+            .from(from)
+        };
+        let first = send(&e.app, wrong(1)).await;
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+        assert!(header(&first, "set-cookie").is_none());
+        // The same source must wait now, even with the right code.
+        assert_eq!(
+            send(&e.app, wrong(1)).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let code = e.admin.setup_code().unwrap();
+        let right = Req::post(
+            "/setup",
+            &form(&[("code", &code), ("password", PW), ("again", PW)]),
+        )
+        .from(1);
+        assert_eq!(
+            send(&e.app, right).await.status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(e.admin.setup_needed());
+        // Another source is not affected.
+        let other = Req::post(
+            "/setup",
+            &form(&[("code", &code), ("password", PW), ("again", PW)]),
+        )
+        .from(2);
+        assert_eq!(send(&e.app, other).await.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn the_setup_needs_matching_passwords_of_the_minimum_length() {
+        let e = env().await;
+        let code = e.admin.setup_code().unwrap();
+        for (p, a, why) in [
+            (PW, "another one entirely", "not the same"),
+            ("short", "short", "at least 8"),
+        ] {
+            let resp = send(
+                &e.app,
+                Req::post(
+                    "/setup",
+                    &form(&[("code", &code), ("password", p), ("again", a)]),
+                ),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(text(resp).await.contains(why));
+        }
+        assert!(
+            e.admin.setup_needed(),
+            "a valid code with a bad password does not finish it"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_setup_signs_in_and_the_password_then_works_at_the_login() {
+        let e = env().await;
+        let cookie = do_setup(&e).await;
+        let html = text(send(&e.app, Req::get("/").cookie(&cookie)).await).await;
+        assert!(html.contains("Sign out"), "signed in after the setup");
+        let resp = send(&e.app, Req::get("/setup")).await;
+        assert_eq!(
+            header(&resp, "location"),
+            Some("/login"),
+            "the setup is over"
+        );
+        let ok = send(&e.app, Req::post("/login", &form(&[("password", PW)]))).await;
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        let bad = send(
+            &e.app,
+            Req::post("/login", &form(&[("password", "wrong password")])),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+        // The store holds a hash, not the password.
+        let raw = std::fs::read(e._t.path().join("vault.bin")).unwrap();
+        assert!(!raw.windows(6).any(|w| w == b"enough"));
+    }
+
+    #[tokio::test]
+    async fn changing_the_password_needs_the_current_one_and_ends_the_other_sessions() {
+        let e = env().await;
+        let a = do_setup(&e).await;
+        let b = {
+            let r = send(&e.app, Req::post("/login", &form(&[("password", PW)]))).await;
+            header(&r, "set-cookie")
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let csrf = csrf_of(&e, &a).await;
+        let wrong = send(
+            &e.app,
+            Req::post(
+                "/settings/password",
+                &format!(
+                    "csrf={csrf}&{}",
+                    form(&[
+                        ("current", "nope nope nope"),
+                        ("new", "brand new password"),
+                        ("again", "brand new password")
+                    ])
+                ),
+            )
+            .cookie(&a),
+        )
+        .await;
+        assert_eq!(wrong.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(text(wrong).await.contains("current password is wrong"));
+        let ok = send(
+            &e.app,
+            Req::post(
+                "/settings/password",
+                &format!(
+                    "csrf={csrf}&{}",
+                    form(&[
+                        ("current", PW),
+                        ("new", "brand new password"),
+                        ("again", "brand new password")
+                    ])
+                ),
+            )
+            .cookie(&a),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(text(ok).await.contains("The password was changed."));
+        // The session that changed it stays, the other one ended.
+        assert_eq!(
+            send(&e.app, Req::get("/settings").cookie(&a))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert!(
+            send(&e.app, Req::get("/settings").cookie(&b))
+                .await
+                .status()
+                .is_redirection()
+        );
+        let old = send(&e.app, Req::post("/login", &form(&[("password", PW)]))).await;
+        assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+        let new = send(
+            &e.app,
+            Req::post("/login", &form(&[("password", "brand new password")])).from(9),
+        )
+        .await;
+        assert_eq!(new.status(), StatusCode::SEE_OTHER);
+    }
+
+    #[tokio::test]
+    async fn a_password_from_the_environment_is_shown_as_such_and_cannot_be_changed() {
+        let app = app_with(settings());
+        let cookie = login(&app).await;
+        let html = text(send(&app, Req::get("/settings").cookie(&cookie)).await).await;
+        assert!(
+            html.contains("Set by the environment (read only)."),
+            "{html}"
+        );
+        assert!(!html.contains("name=\"current\""), "no change form");
+        let csrf = csrf_in(&text(send(&app, Req::get("/").cookie(&cookie)).await).await);
+        let resp = send(
+            &app,
+            Req::post(
+                "/settings/password",
+                &format!("csrf={csrf}&current=x&new=y&again=y"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(text(resp).await.contains("environment"));
+    }
+
+    #[tokio::test]
+    async fn a_token_typed_in_the_settings_is_stored_used_and_never_shown() {
+        let e = env().await;
+        let cookie = do_setup(&e).await;
+        let csrf = csrf_of(&e, &cookie).await;
+        assert!(!e.client.is_connected());
+        let page = text(send(&e.app, Req::get("/settings").cookie(&cookie)).await).await;
+        assert!(page.contains("Save the token"));
+        let resp = send(
+            &e.app,
+            Req::post(
+                "/settings/github-token",
+                &format!("csrf={csrf}&token=ghp_typed-secret-token"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = text(resp).await;
+        assert!(html.contains("The GitHub token was saved.") && html.contains("Remove the token"));
+        assert!(
+            !html.contains("ghp_typed-secret-token"),
+            "never shown again"
+        );
+        assert!(e.client.is_connected());
+        let doc = e.store.read().unwrap();
+        assert_eq!(doc.github_token.unwrap().expose(), "ghp_typed-secret-token");
+        let raw = std::fs::read(e._t.path().join("vault.bin")).unwrap();
+        assert!(!raw.windows(10).any(|w| w == b"ghp_typed-"));
+        for uri in ["/", "/settings", "/config"] {
+            let page = text(send(&e.app, Req::get(uri).cookie(&cookie)).await).await;
+            assert!(!page.contains("ghp_typed-secret-token"), "{uri}");
+        }
+        // Bad values are refused, removal works.
+        let bad = send(
+            &e.app,
+            Req::post(
+                "/settings/github-token",
+                &format!("csrf={csrf}&token=has+space"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let gone = send(
+            &e.app,
+            Req::post("/settings/github-token/clear", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(gone.status(), StatusCode::OK);
+        assert!(!e.client.is_connected() && e.store.read().unwrap().github_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn every_change_needs_a_session_the_token_and_the_origin() {
+        let e = env().await;
+        let cookie = do_setup(&e).await;
+        let csrf = csrf_of(&e, &cookie).await;
+        for (uri, body) in [
+            ("/settings/password", "current=a&new=b&again=b"),
+            ("/settings/github-token", "token=abc"),
+            ("/settings/github-token/clear", ""),
+            ("/settings/app", "client_id=a&slug=b&client_secret=c"),
+        ] {
+            let no_session = send(&e.app, Req::post(uri, &format!("csrf={csrf}&{body}"))).await;
+            assert!(no_session.status().is_redirection(), "{uri}");
+            let bad_csrf = send(
+                &e.app,
+                Req::post(uri, &format!("csrf=wrong&{body}")).cookie(&cookie),
+            )
+            .await;
+            assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN, "{uri}");
+            let foreign = send(
+                &e.app,
+                Req::post(uri, &format!("csrf={csrf}&{body}"))
+                    .origin(Some("http://evil.test"))
+                    .cookie(&cookie),
+            )
+            .await;
+            assert_eq!(foreign.status(), StatusCode::FORBIDDEN, "{uri}");
+        }
+        assert!(e.store.read().unwrap().github_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_app_made_by_hand_can_be_typed_in_when_there_is_none() {
+        let (e, _server) = env_with(|_| {}, true).await;
+        let cookie = do_setup(&e).await;
+        let csrf = csrf_of(&e, &cookie).await;
+        let page = text(send(&e.app, Req::get("/settings").cookie(&cookie)).await).await;
+        assert!(page.contains("Save the App"));
+        let bad = send(
+            &e.app,
+            Req::post(
+                "/settings/app",
+                &format!("csrf={csrf}&client_id=a%2Fb&slug=x&client_secret=s"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let ok = send(
+            &e.app,
+            Req::post(
+                "/settings/app",
+                &format!(
+                    "csrf={csrf}&client_id=Iv1.fake&slug=my-app&client_secret=typed-client-secret"
+                ),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let html = text(ok).await;
+        assert!(html.contains("my-app") && !html.contains("typed-client-secret"));
+        let doc = e.store.read().unwrap();
+        assert_eq!(
+            doc.app.unwrap().client_secret.expose(),
+            "typed-client-secret"
+        );
+        // A second one is refused until the first is forgotten.
+        let again = send(
+            &e.app,
+            Req::post(
+                "/settings/app",
+                &format!("csrf={csrf}&client_id=Iv1.other&slug=other&client_secret=x"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn plain_http_on_a_non_loopback_address_is_warned_about() {
+        let (e, _) = env_with(|s| s.bind_loopback = false, false).await;
+        let setup = text(send(&e.app, Req::get("/setup")).await).await;
+        assert!(setup.contains("not served over HTTPS"));
+        let cookie = do_setup(&e).await;
+        let page = text(send(&e.app, Req::get("/settings").cookie(&cookie)).await).await;
+        assert!(page.contains("not served over HTTPS"));
+        let (e, _) = env_with(
+            |s| {
+                s.bind_loopback = false;
+                s.cookie_secure = true;
+            },
+            false,
+        )
+        .await;
+        assert!(
+            !text(send(&e.app, Req::get("/setup")).await)
+                .await
+                .contains("not served over HTTPS")
+        );
+        let (e, _) = env_with(|_| {}, false).await; // loopback
+        assert!(
+            !text(send(&e.app, Req::get("/setup")).await)
+                .await
+                .contains("not served over HTTPS")
         );
     }
 }

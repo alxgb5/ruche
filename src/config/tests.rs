@@ -352,7 +352,7 @@ fn ui_requires_its_variables_and_a_loopback_address() {
         .map(String::from)
         .collect::<Vec<_>>();
     for name in [
-        vars::UI_PASSWORD,
+        vars::PASSWORD_HASH_ITERATIONS,
         vars::UI_SESSION_TTL_SECS,
         vars::UI_LOGIN_MAX_FAILURES,
         vars::UI_LOGIN_LOCK_SECS,
@@ -394,7 +394,7 @@ fn secret_file_is_read_and_must_be_private() {
     );
     std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
     let c = Config::load(&e).unwrap().config;
-    assert_eq!(c.ui.unwrap().password.expose(), "from-file");
+    assert_eq!(c.ui.unwrap().password.unwrap().expose(), "from-file");
 }
 
 #[test]
@@ -964,7 +964,7 @@ fn app_mode_needs_no_token_but_its_own_addresses() {
     assert_eq!(c.github.auth, Some(GithubAuth::App));
     let app = c.github.app.unwrap();
     assert_eq!(app.public_url, "https://ruche.example.test");
-    assert!(app.key_file.is_none() && app.env_app.is_none());
+    assert!(c.github.key_file.is_none() && app.env_app.is_none());
     assert!(c.github.token.is_none());
     for name in [vars::PUBLIC_URL, vars::GITHUB_WEB_URL] {
         let mut e = app_env(&t);
@@ -993,15 +993,14 @@ fn app_mode_refuses_a_token_and_a_missing_ui() {
 }
 
 #[test]
-fn token_mode_needs_its_token_and_a_choice_is_required() {
+fn token_mode_may_leave_the_token_to_the_settings_screen_and_a_choice_is_required() {
     let t = TempDir::new();
     let mut e = base(&t);
     with_ui(&t, &mut e);
     e.remove(vars::GITHUB_TOKEN);
-    assert_eq!(
-        vars_in(&Config::load(&e).unwrap_err()),
-        vec![vars::GITHUB_TOKEN]
-    );
+    // With the UI the token can be typed in the settings screen.
+    let c = Config::load(&e).unwrap().config;
+    assert!(c.github.token.is_none());
     let mut e = base(&t);
     with_ui(&t, &mut e);
     e.remove(vars::GITHUB_AUTH);
@@ -1100,5 +1099,55 @@ fn the_store_key_file_is_a_protected_path_for_binds() {
     assert!(
         hit.to_string().contains(vars::TOKEN_STORE_KEY_FILE),
         "{hit}"
+    );
+}
+
+// ---------------------------------------------------------------- password set in the UI
+
+#[test]
+fn without_a_password_variable_the_password_is_set_in_the_ui_and_the_hash_cost_is_required() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    e.remove(vars::UI_PASSWORD);
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::PASSWORD_HASH_ITERATIONS]
+    );
+    set(&mut e, vars::PASSWORD_HASH_ITERATIONS, "1000");
+    let ui = Config::load(&e).unwrap().config.ui.unwrap();
+    assert!(ui.password.is_none());
+    assert_eq!(ui.password_hash_iterations, Some(1000));
+    set(&mut e, vars::PASSWORD_HASH_ITERATIONS, "0");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::PASSWORD_HASH_ITERATIONS]
+    );
+    // With a password variable the cost is not needed.
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    let ui = Config::load(&e).unwrap().config.ui.unwrap();
+    assert!(ui.password.is_some() && ui.password_hash_iterations.is_none());
+}
+
+#[test]
+fn the_shortest_password_is_an_optional_setting() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    set(&mut e, vars::UI_PASSWORD_MIN_CHARS, "12");
+    assert_eq!(
+        Config::load(&e)
+            .unwrap()
+            .config
+            .ui
+            .unwrap()
+            .password_min_chars,
+        Some(12)
+    );
+    set(&mut e, vars::UI_PASSWORD_MIN_CHARS, "zero");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::UI_PASSWORD_MIN_CHARS]
     );
 }

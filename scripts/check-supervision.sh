@@ -166,5 +166,46 @@ code=0
 env "${app_env[@]}" timeout 10 "$bin" run >"$work/out5b" 2>&1 || code=$?
 [ "$code" -ne 0 ] && grep -q 'must not be readable by others' "$work/out5b" && echo "5. a key file readable by others stops Ruche with the reason" || bad "5. loose key mode: exit $code, $(head -c 200 "$work/out5b")"
 
+# 6. First setup: no password anywhere, a one-time code on the console, then the password is stored hashed.
+port6=$((20000 + RANDOM % 40000))
+mkdir -p "$work/data6"
+setup_env=(
+  RUCHE_MODE=persistent RUCHE_SANDBOX=none RUCHE_DATA_DIR="$work/data6" RUCHE_LOG_LEVEL=info RUCHE_LOG_FILE="$work/ruche6.log"
+  RUCHE_SHUTDOWN_GRACE_SECS=5 RUCHE_RESTART_BACKOFF_MIN_SECS=1 RUCHE_RESTART_BACKOFF_MAX_SECS=5
+  RUCHE_RUNNER_DIR="$work/runner" RUCHE_RUNNER_ENTRYPOINT=bin/runner
+  RUCHE_GITHUB_AUTH=token RUCHE_GITHUB_API_URL=https://api.example.test RUCHE_GITHUB_API_VERSION=2022-11-28
+  RUCHE_GITHUB_HTTP_TIMEOUT_SECS=5 RUCHE_GITHUB_REPO_LIST_TTL_SECS=300
+  RUCHE_BIND_ADDR="127.0.0.1:$port6" RUCHE_PASSWORD_HASH_ITERATIONS=1000 RUCHE_UI_PASSWORD_MIN_CHARS=8
+  RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=5
+  RUCHE_UI_SSE_KEEPALIVE_SECS=1 RUCHE_UI_SSE_MAX_STREAMS=8 RUCHE_LOG_BUFFER_LINES=50
+)
+base6="http://127.0.0.1:$port6"
+env "${setup_env[@]}" "$bin" run >"$work/out6" 2>&1 &
+pid=$!
+for _ in $(seq 1 100); do curl -fsS -o /dev/null "$base6/health" 2>/dev/null && break; sleep 0.1; done
+code6=$(grep -o 'setup code: [A-Z0-9-]*' "$work/out6" | head -1 | awk '{print $3}')
+[ -n "$code6" ] && echo "6. with no password, the setup code is on the console" || bad "6. no setup code: $(head -c 300 "$work/out6")"
+grep -q "$code6" "$work/ruche6.log" && bad "6. the setup code is in the log file"
+loc=$(curl -sS -o /dev/null -w '%{redirect_url}' "$base6/")
+case "$loc" in */setup) echo "6. every page redirects to /setup until the password exists";; *) bad "6. redirect: '$loc'";; esac
+c=$(curl -sS -o /dev/null -w '%{http_code}' -H "Origin: $base6" --data-urlencode 'code=WRONG-CODE' --data-urlencode 'password=a long enough pw' --data-urlencode 'again=a long enough pw' "$base6/setup")
+[ "$c" = 401 ] && echo "6. a wrong code is refused (401)" || bad "6. wrong code answered $c"
+sleep 1.3  # the source waits a little after a failure
+cookie6=$(curl -sS -o /dev/null -D - -H "Origin: $base6" --data-urlencode "code=$code6" --data-urlencode 'password=a long enough pw' --data-urlencode 'again=a long enough pw' "$base6/setup" \
+  | tr -d '\r' | awk -F': ' 'tolower($1)=="set-cookie"{split($2,a,";"); print a[1]}')
+sleep 0.2
+[ -n "$cookie6" ] && echo "6. the right code sets the password and signs in" || bad "6. setup refused"
+curl -fsS -H "Cookie: $cookie6" "$base6/" | grep -q 'Sign out' && echo "6. the dashboard is served after the setup" || bad "6. dashboard not served"
+[ "$(stat -c '%a' "$work/data6/vault.bin" 2>/dev/null)" = 600 ] && echo "6. the store holds the password, mode 600" || bad "6. no store file"
+grep -rqF 'a long enough pw' "$work/data6" "$work/ruche6.log" "$work/out6" && bad "6. the password is in clear somewhere"
+kill -TERM "$pid"; wait "$pid" || true; pid=""
+env "${setup_env[@]}" "$bin" run >"$work/out6b" 2>&1 &
+pid=$!
+for _ in $(seq 1 100); do curl -fsS -o /dev/null "$base6/health" 2>/dev/null && break; sleep 0.1; done
+grep -q 'FIRST SETUP' "$work/out6b" && bad "6. a setup code after the password exists" || echo "6. after a restart there is no setup code"
+c1=$(curl -sS -o /dev/null -w '%{http_code}' -H "Origin: $base6" --data-urlencode 'password=a long enough pw' "$base6/login")
+[ "$c1" = 303 ] && echo "6. the stored password works at the login after a restart" || bad "6. login answered $c1"
+kill -TERM "$pid"; wait "$pid" || true; pid=""
+
 [ $fail -eq 0 ] && echo "supervision check: ok"
 exit $fail
