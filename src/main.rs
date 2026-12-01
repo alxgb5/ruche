@@ -278,6 +278,9 @@ fn run() -> ExitCode {
         }
         None => None,
     };
+    if let Some(w) = admin.as_ref().and_then(|a| a.cost_warning()) {
+        log_warn!("{w}");
+    }
     if let Some(code) = admin.as_ref().and_then(|a| a.setup_code()) {
         // On the console only (never in the log file, never redacted away): it is how the
         // person who started Ruche proves it.
