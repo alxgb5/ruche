@@ -1,24 +1,88 @@
-# Ruche with Docker Compose (also what Coolify deploys). NOT TESTED by its author: read
-# docs/docker.md first.
+# Ruche with Docker Compose, also what Coolify deploys. NOT TESTED by its author: read docs/docker.md.
 #
-# Put your RUCHE_* settings in a file named `ruche.env` next to this one (see .env.example) and set
-# the three values below in the environment of `docker compose` (or Coolify's variables).
+# Nothing to fill in: every value a container needs is written below, in plain sight (Ruche has no
+# built-in default). What stays for you, each with a default you can leave alone:
+#   RUCHE_PUBLIC_URL        the address your browser uses. On Coolify it comes from the domain of the
+#                           service (the generated SERVICE_URL variable); elsewhere set it yourself.
+#   RUCHE_SANDBOX_NET       pasta (default: jobs get a network of their own) or host (see docs/docker.md).
+#   RUCHE_UI_TRUSTED_PROXY  the address of the reverse proxy in front, so that the login throttle sees
+#                           the real client (empty: every client looks like the proxy, and Ruche says so
+#                           in its log at start).
+# What the sandbox, the paths and the address are is NOT meant to be changed from the web page or from
+# a variable of the platform: edit this file if you must, and read docs/docker.md first.
 services:
   ruche:
     build:
       context: .
-      args:
-        RUNNER_VERSION: ${RUNNER_VERSION:?set the official runner version}
-        RUNNER_SHA256: ${RUNNER_SHA256:?set the SHA-256 of its archive}
     image: ruche:local
-    env_file: ruche.env
-    # The UI listens on all interfaces of the container; publish it on the loopback address of the
-    # host, or let a reverse proxy with TLS (Coolify's) reach it. Never publish it plainly.
-    ports:
-      - "127.0.0.1:${RUCHE_HOST_PORT:?set the host port}:${RUCHE_CONTAINER_PORT:?set the port RUCHE_BIND_ADDR uses}"
+    # The UI listens on the container's own interface on 8080; Coolify's proxy reaches it there (the
+    # SERVICE_URL variable below also tells Coolify which port to route to). Nothing is published on
+    # the host: for a plain `docker compose`, add docker-compose.local.yml (loopback publication).
+    expose:
+      - "8080"
+    environment:
+      # --- Where things are (inside the container)
+      RUCHE_DATA_DIR: /data
+      RUCHE_MODE: jit
+      RUCHE_LOG_LEVEL: info
+      RUCHE_SHUTDOWN_GRACE_SECS: "30"
+      RUCHE_RESTART_BACKOFF_MIN_SECS: "2"
+      RUCHE_RESTART_BACKOFF_MAX_SECS: "300"
+      # --- The official runner (in the ruche-runner volume; the updater keeps it current)
+      RUCHE_RUNNER_DIR: /opt/ruche/runner
+      RUCHE_RUNNER_ENTRYPOINT: bin/Runner.Listener
+      RUCHE_RUNNER_ARGS: run
+      RUCHE_RUNNER_CHECK_ARGS: --version
+      RUCHE_RUNNER_NAME_PREFIX: ruche-
+      RUCHE_RUNNER_LABELS: self-hosted,Linux,X64
+      RUCHE_RUNNER_WORKER_NAME: Runner.Worker
+      RUCHE_RUNNER_AUTO_UPDATE: "true"
+      RUCHE_RUNNER_RELEASES_API_URL: https://api.github.com/repos/actions/runner/releases/latest
+      RUCHE_RUNNER_ASSET_PATTERN: actions-runner-linux-x64-{version}.tar.gz
+      RUCHE_RUNNER_UPDATE_INTERVAL_SECS: "86400"
+      RUCHE_RUNNER_UPDATE_MAX_DOWNLOAD_MB: "500"
+      RUCHE_RUNNER_UPDATE_MAX_UNPACKED_MB: "2000"
+      RUCHE_RUNNER_UPDATE_TIMEOUT_SECS: "600"
+      # --- GitHub: an App of your own, created and connected from the web page
+      RUCHE_GITHUB_AUTH: app
+      RUCHE_PUBLIC_URL: ${RUCHE_PUBLIC_URL:-${SERVICE_URL_RUCHE_8080:-http://127.0.0.1:8080}}
+      RUCHE_GITHUB_WEB_URL: https://github.com
+      RUCHE_GITHUB_API_URL: https://api.github.com
+      RUCHE_GITHUB_API_VERSION: "2022-11-28"
+      RUCHE_GITHUB_HTTP_TIMEOUT_SECS: "20"
+      RUCHE_GITHUB_REPO_LIST_TTL_SECS: "300"
+      RUCHE_GITHUB_RUNNER_GROUP_ID: "1"
+      RUCHE_POLL_INTERVAL_SECS: "20"
+      RUCHE_IDLE_RUNNERS: "1"
+      RUCHE_MAX_CONCURRENT_JOBS: "2"
+      # --- Sandbox (bubblewrap) and the network of the jobs
+      RUCHE_SANDBOX: bwrap
+      RUCHE_BWRAP_PATH: /usr/bin/bwrap
+      RUCHE_SANDBOX_NET: ${RUCHE_SANDBOX_NET:-pasta}
+      RUCHE_PASTA_PATH: /usr/bin/pasta
+      # Docker's resolver sits on a loopback address that pasta cannot copy into the network of a job:
+      # pasta answers at this address instead and asks the host's resolver (no effect with host).
+      RUCHE_SANDBOX_DNS_FORWARD: 169.254.1.1
+      RUCHE_SANDBOX_RO_BINDS: /usr,/lib,/lib64,/bin,/etc
+      RUCHE_SANDBOX_PATH: /usr/local/bin:/usr/bin:/bin
+      # --- The web page and its API
+      RUCHE_BIND_ADDR: 0.0.0.0:8080
+      RUCHE_UI_ALLOW_NON_LOOPBACK: "true"
+      RUCHE_UI_COOKIE_SECURE: "true"
+      RUCHE_UI_TRUSTED_PROXY: ${RUCHE_UI_TRUSTED_PROXY:-}
+      RUCHE_PASSWORD_HASH_ITERATIONS: "600000"
+      RUCHE_UI_SESSION_TTL_SECS: "28800"
+      RUCHE_UI_LOGIN_MAX_FAILURES: "5"
+      RUCHE_UI_LOGIN_LOCK_SECS: "300"
+      RUCHE_UI_SSE_KEEPALIVE_SECS: "15"
+      RUCHE_UI_SSE_MAX_STREAMS: "8"
+      RUCHE_LOG_BUFFER_LINES: "200"
     volumes:
+      # State, encrypted store and its key (created next to it at the first start: see docs/docker.md).
       - ruche-data:/data
-    # pasta needs the tun device to give jobs a private network (drop it if you use the host network).
+      # The runner and the directories the updater exchanges next to it: Ruche's user must own the parent.
+      - ruche-runner:/opt/ruche
+    # pasta needs the tun device to give jobs a private network (drop it with RUCHE_SANDBOX_NET=host).
     devices:
       - /dev/net/tun
     # bubblewrap needs user namespaces, which Docker's default seccomp and AppArmor profiles refuse.
@@ -28,9 +92,11 @@ services:
       - apparmor=unconfined
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${RUCHE_CONTAINER_PORT}/health || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 60s
 volumes:
   ruche-data:
+  ruche-runner:

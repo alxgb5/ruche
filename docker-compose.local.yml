@@ -1,0 +1,12 @@
+# For a plain `docker compose` (no reverse proxy): add this file to publish the web page on the
+# loopback address of the host only, over plain HTTP, and reach it through an SSH tunnel.
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d
+# Never publish the page plainly on a network: put a reverse proxy with TLS in front instead.
+services:
+  ruche:
+    ports:
+      - "127.0.0.1:${RUCHE_HOST_PORT:-8080}:8080"
+    environment:
+      # No TLS here: a Secure cookie would not be kept by every browser on plain HTTP.
+      RUCHE_UI_COOKIE_SECURE: "false"
+      RUCHE_PUBLIC_URL: ${RUCHE_PUBLIC_URL:-http://127.0.0.1:${RUCHE_HOST_PORT:-8080}}

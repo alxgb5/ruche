@@ -22,4 +22,6 @@ step "commit identities (self-test)"; scripts/check-commits.sh --self-test
 step "commit identities";             scripts/check-commits.sh
 step "memory, speed, clean stop";     scripts/check-rss.sh
 step "lock, reload, self-test";       scripts/check-supervision.sh
+step "compose file (self-test)";      scripts/check-compose.sh --self-test
+step "compose file";                  scripts/check-compose.sh
 printf '\nALL CHECKS PASSED\n'
