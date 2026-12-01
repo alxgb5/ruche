@@ -285,6 +285,11 @@ manifest is the only page whose policy allows a form to GitHub's web address (`f
 expire (8 hours by default) and come with a single-use refresh token: Ruche renews at half of the
 life, writes the new pair to the store *before* using it, and retries a temporary failure; a refresh
 token GitHub refuses ends the connection with a message asking to connect again (the App stays).
+Every change of the store (a renewal, a sign-in, a disconnection, a forgotten App) is one step under
+a single lock, and a renewal checks under that lock that its connection is still the current one: a
+renewal that finishes after a disconnection or a new sign-in writes and uses nothing. *Disconnect* and
+*Forget this App* also ask GitHub to revoke the access token (`DELETE {api}/applications/{client_id}/token`,
+the App authenticating with its client secret), best effort.
 After a restart the stored connection is used again without anyone present.
 
 **The encrypted store** (`vault.bin` in the data directory): ChaCha20-Poly1305, a random nonce for
