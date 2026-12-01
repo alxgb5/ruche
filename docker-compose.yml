@@ -1,0 +1,36 @@
+# Ruche with Docker Compose (also what Coolify deploys). NOT TESTED by its author: read
+# docs/docker.md first.
+#
+# Put your RUCHE_* settings in a file named `ruche.env` next to this one (see .env.example) and set
+# the three values below in the environment of `docker compose` (or Coolify's variables).
+services:
+  ruche:
+    build:
+      context: .
+      args:
+        RUNNER_VERSION: ${RUNNER_VERSION:?set the official runner version}
+        RUNNER_SHA256: ${RUNNER_SHA256:?set the SHA-256 of its archive}
+    image: ruche:local
+    env_file: ruche.env
+    # The UI listens on all interfaces of the container; publish it on the loopback address of the
+    # host, or let a reverse proxy with TLS (Coolify's) reach it. Never publish it plainly.
+    ports:
+      - "127.0.0.1:${RUCHE_HOST_PORT:?set the host port}:${RUCHE_CONTAINER_PORT:?set the port RUCHE_BIND_ADDR uses}"
+    volumes:
+      - ruche-data:/data
+    # pasta needs the tun device to give jobs a private network (drop it if you use the host network).
+    devices:
+      - /dev/net/tun
+    # bubblewrap needs user namespaces, which Docker's default seccomp and AppArmor profiles refuse.
+    # This weakens the container; see docs/docker.md for what it means and what to do instead.
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:${RUCHE_CONTAINER_PORT}/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  ruche-data:
