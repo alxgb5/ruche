@@ -89,6 +89,36 @@ Either way, if the check fails, Ruche refuses to start and says whether the netw
   too long; the guard then stays quiet until the memory has recovered once.
 - `RUCHE_JOB_MAX_SECS` stops a job that runs too long (checked every `RUCHE_POLL_INTERVAL_SECS`).
 
+## Supervising a runner prepared by hand (`RUCHE_MODE=persistent`)
+
+Use this to move an existing runner under Ruche without registering it again.
+
+1. Take a runner directory configured with the official `config.sh` (it holds `.runner` and the
+   credential files). Point `RUCHE_RUNNER_DIR` at it. Ruche refuses to start without `.runner`.
+2. Stop whatever supervises it today (the old scripts, a cron line). Two supervisors on one runner
+   would fight over its session.
+3. Set the sandbox, limits and memory guard variables as in `jit` mode; the pool variables
+   (`RUCHE_RUNNER_NAME_PREFIX`, `RUCHE_IDLE_RUNNERS`, ...) are not used, and without the web UI no
+   GitHub token is needed. With the UI, the GitHub settings are still required (the repository list
+   is shown, read only). The UI shows the runner state (starting, idle, busy) and its last error.
+4. Ruche starts the runner in the sandbox and starts it again when it ends, waiting longer after
+   each quick failure. Jobs work in `data/persistent/work`, kept between restarts; the `_work`
+   directory inside the old runner directory is not used, so caches start empty.
+   If the runner is killed hard (`SIGKILL`, a crash), GitHub keeps its old session for a while: the
+   new process prints "A session for this runner already exists" and retries every 30 seconds until
+   GitHub drops it (163 s in the real run). Nothing to do but wait.
+   The registration files are read-only for the runner. When it exits with code 6 (it refreshed its
+   configuration and cannot save it), Ruche says so; run the runner once by hand, outside Ruche, then
+   start Ruche again.
+5. The runner is never updated by Ruche. When it says it wants to update itself (exit code 3 or 4),
+   Ruche reports it; stop Ruche, put a newer official runner in the directory (keeping `.runner`
+   and the credential files), start Ruche again.
+
+**Trust.** In this mode the files written by `config.sh` (`.runner`, `.credentials`,
+`.credentials_rsaparams`) are in the runner directory seen by the job. A job can read them,
+`.credentials_rsaparams` (the runner's private key) included, and could act as this runner. Use this
+mode only for repositories whose workflows you trust. The `jit` mode has no such file.
+
 ## Checking the sandbox
 
 At start Ruche runs `RUCHE_RUNNER_CHECK_ARGS` in the sandbox and refuses to start if that fails, with

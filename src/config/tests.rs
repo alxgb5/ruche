@@ -14,6 +14,7 @@ fn base(t: &TempDir) -> Env {
     let data = t.dir("data");
     let runner = t.dir("runner");
     t.file("runner/run.sh", "");
+    t.file("runner/.runner", "{}");
     set(&mut e, vars::DATA_DIR, data.to_str().unwrap());
     set(&mut e, vars::MODE, "persistent");
     set(&mut e, vars::LOG_LEVEL, "info");
@@ -55,6 +56,36 @@ fn with_bwrap(t: &TempDir, e: &mut Env) {
 
 fn vars_in(errors: &[ConfigError]) -> Vec<&str> {
     errors.iter().map(|e| e.var.as_str()).collect()
+}
+
+#[test]
+fn persistent_mode_needs_a_runner_configured_by_hand() {
+    let t = TempDir::new();
+    let e = base(&t);
+    std::fs::remove_file(t.path().join("runner/.runner")).unwrap();
+    let errors = Config::load(&e).unwrap_err();
+    assert_eq!(vars_in(&errors), vec![vars::RUNNER_DIR]);
+    assert!(
+        errors[0].to_string().contains("already configured"),
+        "{}",
+        errors[0]
+    );
+}
+
+#[test]
+fn jit_mode_does_not_need_a_registration_file() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    std::fs::remove_file(t.path().join("runner/.runner")).unwrap();
+    set(&mut e, vars::MODE, "jit");
+    set(&mut e, vars::RUNNER_NAME_PREFIX, "test-");
+    set(&mut e, vars::RUNNER_LABELS, "a");
+    set(&mut e, vars::GITHUB_RUNNER_GROUP_ID, "1");
+    set(&mut e, vars::POLL_INTERVAL_SECS, "10");
+    set(&mut e, vars::IDLE_RUNNERS, "0");
+    set(&mut e, vars::MAX_CONCURRENT_JOBS, "2");
+    assert!(Config::load(&e).is_ok());
 }
 
 #[test]

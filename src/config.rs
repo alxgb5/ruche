@@ -359,6 +359,14 @@ fn build(r: &mut Reader) -> Option<Config> {
             Need::When(bwrap, "when the sandbox is bwrap (start-up self-test)"),
         )
         .unwrap_or_default();
+    if let (Some(dir), Some(Mode::Persistent)) = (&runner_dir, mode)
+        && !dir.join(crate::sandbox::RUNNER_REGISTRATION).is_file()
+    {
+        r.error(
+            vars::RUNNER_DIR,
+            "persistent mode needs a runner that is already configured (no registration file here): run its configuration script first, or use jit mode",
+        );
+    }
     let name_prefix = r.text(vars::RUNNER_NAME_PREFIX, Need::When(jit, "in jit mode"));
     let labels = r
         .list(vars::RUNNER_LABELS, Need::When(jit, "in jit mode"))

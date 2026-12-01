@@ -156,14 +156,6 @@ fn run() -> ExitCode {
         log_warn!("{w}");
     }
     let runner_settings = runners::Settings::from_config(&config, std::env::vars().collect());
-    if runner_settings.is_none() && config.ui.is_none() {
-        eprintln!(
-            "ruche: nothing to do: {} is not set and the mode is not jit. Supervising a runner \
-             prepared by hand arrives in a later milestone.",
-            config::vars::BIND_ADDR
-        );
-        return ExitCode::from(2);
-    }
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -215,15 +207,15 @@ fn run() -> ExitCode {
                 .map_err(|e| std::io::Error::other(format!("the sandbox self-test failed: {e}")))?;
             log_info!("sandbox self-test passed");
         }
-        let manager = match (runner_settings, &client, &repos) {
-            (Some(settings), Some(client), Some(repos)) => {
+        let manager = match runner_settings {
+            Some(settings) => {
                 let m = Manager::start(settings, client.clone(), repos.clone())
                     .await
                     .map_err(std::io::Error::other)?;
                 m.seed(&seeds);
                 Some(m)
             }
-            _ => None,
+            None => None,
         };
         // SIGHUP and the "Reload" button read the configuration again.
         let reloader = Arc::new(Reloader::new(process_env, manager.clone(), running_values));
