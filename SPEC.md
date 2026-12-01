@@ -243,8 +243,9 @@ the log and the dashboard, the next try comes at the next interval).
    Ruche is killed between the two renames, the old directory is the hidden sibling named
    `.<name>.ruche-old-<pid>`: rename it back.
 
-**The first runner.** In `jit` mode with `RUCHE_RUNNER_AUTO_UPDATE=true`, an **empty** (or missing)
-`RUCHE_RUNNER_DIR` is valid: a fresh container has no runner yet. At start, before the sandbox
+**The first runner.** In `jit` mode with `RUCHE_RUNNER_AUTO_UPDATE=true`, an **empty**
+`RUCHE_RUNNER_DIR` is valid: a fresh container has no runner yet (the directory must exist, as for any
+other runner directory). At start, before the sandbox
 self-test (which runs the runner), Ruche installs the latest official release there with every check
 above (hash from the release notes, safe unpacking, the program must run and report the version);
 there is nothing to hold, retire or restart. If it fails (no route to GitHub, a release without a
