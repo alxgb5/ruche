@@ -26,6 +26,13 @@ pub const RUNNER_UPDATE_TIMEOUT_SECS: &str = "RUCHE_RUNNER_UPDATE_TIMEOUT_SECS";
 
 pub const GITHUB_API_URL: &str = "RUCHE_GITHUB_API_URL";
 pub const GITHUB_WEB_URL: &str = "RUCHE_GITHUB_WEB_URL";
+pub const GITHUB_AUTH: &str = "RUCHE_GITHUB_AUTH";
+pub const PUBLIC_URL: &str = "RUCHE_PUBLIC_URL";
+pub const TOKEN_STORE_KEY_FILE: &str = "RUCHE_TOKEN_STORE_KEY_FILE";
+pub const GITHUB_APP_CLIENT_ID: &str = "RUCHE_GITHUB_APP_CLIENT_ID";
+pub const GITHUB_APP_SLUG: &str = "RUCHE_GITHUB_APP_SLUG";
+pub const GITHUB_APP_CLIENT_SECRET: &str = "RUCHE_GITHUB_APP_CLIENT_SECRET";
+pub const GITHUB_APP_CLIENT_SECRET_FILE: &str = "RUCHE_GITHUB_APP_CLIENT_SECRET_FILE";
 pub const GITHUB_API_VERSION: &str = "RUCHE_GITHUB_API_VERSION";
 pub const GITHUB_TOKEN: &str = "RUCHE_GITHUB_TOKEN";
 pub const GITHUB_TOKEN_FILE: &str = "RUCHE_GITHUB_TOKEN_FILE";
@@ -100,6 +107,13 @@ pub const ALL: &[&str] = &[
     RUNNER_UPDATE_TIMEOUT_SECS,
     GITHUB_API_URL,
     GITHUB_WEB_URL,
+    GITHUB_AUTH,
+    PUBLIC_URL,
+    TOKEN_STORE_KEY_FILE,
+    GITHUB_APP_CLIENT_ID,
+    GITHUB_APP_SLUG,
+    GITHUB_APP_CLIENT_SECRET,
+    GITHUB_APP_CLIENT_SECRET_FILE,
     GITHUB_API_VERSION,
     GITHUB_TOKEN,
     GITHUB_TOKEN_FILE,
@@ -147,7 +161,7 @@ pub const ALL: &[&str] = &[
 ];
 
 /// Variables whose value is a secret: shown as `set` or `unset`, never printed.
-pub const SECRETS: &[&str] = &[GITHUB_TOKEN, UI_PASSWORD];
+pub const SECRETS: &[&str] = &[GITHUB_TOKEN, UI_PASSWORD, GITHUB_APP_CLIENT_SECRET];
 
 /// Variables whose value is a list of `KEY=VALUE`: only the keys are printed.
 pub const KEY_VALUE_LISTS: &[&str] = &[SANDBOX_EXTRA_ENV];
