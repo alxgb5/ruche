@@ -97,5 +97,17 @@ grep -q 'sandbox self-test failed' "$work/err3" && grep -q 'No permissions to cr
   && echo "3. ... and says why" || bad "3. the reason is missing: $(head -c 300 "$work/err3")"
 [ -z "$(ls -A "$work/data2/selftest" 2>/dev/null)" ] && echo "3. ... without leaving its throwaway directory" || bad "3. throwaway directory left"
 
+# 4. A read-only bind must not expose the token file or the data directory (a parent folder would).
+code=0
+env "${common[@]}" RUCHE_MODE=jit RUCHE_SANDBOX=bwrap RUCHE_BWRAP_PATH="$work/fake-bwrap" RUCHE_SANDBOX_NET=host \
+  RUCHE_SANDBOX_RO_BINDS="$work" RUCHE_SANDBOX_PATH=/nowhere RUCHE_RUNNER_CHECK_ARGS=--version \
+  RUCHE_RUNNER_NAME_PREFIX=check- RUCHE_RUNNER_LABELS=self-hosted RUCHE_GITHUB_RUNNER_GROUP_ID=1 \
+  RUCHE_POLL_INTERVAL_SECS=5 RUCHE_IDLE_RUNNERS=0 RUCHE_MAX_CONCURRENT_JOBS=1 RUCHE_LOG_LEVEL=info \
+  RUCHE_DATA_DIR="$work/data2" "$bin" check-config >"$work/out4" 2>"$work/err4" || code=$?
+[ "$code" -eq 2 ] && echo "4. a read-only bind of a parent folder of the secrets is refused (exit code 2)" || bad "4. exit code $code instead of 2"
+grep -q 'RUCHE_SANDBOX_RO_BINDS: an entry overlaps RUCHE_GITHUB_TOKEN_FILE' "$work/err4" && grep -q 'overlaps RUCHE_DATA_DIR' "$work/err4" \
+  && echo "4. ... and names the protected variables" || bad "4. the message does not name them: $(head -c 400 "$work/err4")"
+grep -q 'not-a-real-token' "$work/err4" "$work/out4" && bad "4. the token value was printed"
+
 [ $fail -eq 0 ] && echo "supervision check: ok"
 exit $fail
