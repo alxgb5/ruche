@@ -237,3 +237,195 @@ fn every_live_variable_is_a_known_variable() {
         assert!(vars::ALL.contains(name), "{name}");
     }
 }
+
+// ---------------------------------------------------------------- settings saved from the web page
+
+fn changes(pairs: &[(&str, Option<&str>)]) -> BTreeMap<String, Option<String>> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+        .collect()
+}
+
+fn settings_file(t: &TempDir) -> std::path::PathBuf {
+    t.path().join("data").join(crate::prefs::FILE)
+}
+
+#[tokio::test]
+async fn a_live_setting_saved_from_the_page_is_written_checked_and_applied() {
+    let t = TempDir::new();
+    let file = t.path().join("ruche.env");
+    write_env_file(&file, FILE_V1);
+    let (r, manager) = reloader(&t, &file, true).await;
+    let manager = manager.unwrap();
+    assert_eq!(manager.current_settings().job_max, None);
+    let out = r
+        .save_settings(&changes(&[(vars::JOB_MAX_SECS, Some("900"))]))
+        .unwrap();
+    assert!(matches!(out, Outcome::Applied { ref restart_needed } if restart_needed.is_empty()));
+    assert_eq!(
+        manager.current_settings().job_max,
+        Some(Duration::from_secs(900)),
+        "really applied, not only saved"
+    );
+    let saved = crate::prefs::read(&t.path().join("data")).unwrap();
+    assert_eq!(
+        saved.get(vars::JOB_MAX_SECS).map(String::as_str),
+        Some("900")
+    );
+    let mode = fs::metadata(settings_file(&t)).unwrap().permissions();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+        0o600
+    );
+    let view = r
+        .fields()
+        .into_iter()
+        .find(|f| f.field.var == vars::JOB_MAX_SECS)
+        .unwrap();
+    assert_eq!(
+        (view.value.as_str(), view.source, view.pending, view.live),
+        ("900", Source::Settings, None, true)
+    );
+    // The configuration page shows it too.
+    assert!(r.config_text().contains("RUCHE_JOB_MAX_SECS=900"));
+    // Forgetting it puts things back.
+    r.save_settings(&changes(&[(vars::JOB_MAX_SECS, None)]))
+        .unwrap();
+    assert_eq!(manager.current_settings().job_max, None);
+    assert!(
+        crate::prefs::read(&t.path().join("data"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_setting_that_needs_a_restart_is_saved_and_said_so_without_being_applied() {
+    let t = TempDir::new();
+    let file = t.path().join("ruche.env");
+    write_env_file(&file, FILE_V1);
+    let (r, _) = reloader(&t, &file, false).await;
+    let out = r
+        .save_settings(&changes(&[(vars::UI_SESSION_TTL_SECS, Some("7200"))]))
+        .unwrap();
+    match out {
+        Outcome::Applied { restart_needed } => {
+            assert_eq!(restart_needed, vec![vars::UI_SESSION_TTL_SECS]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let view = r
+        .fields()
+        .into_iter()
+        .find(|f| f.field.var == vars::UI_SESSION_TTL_SECS)
+        .unwrap();
+    assert_eq!(view.value, "", "the value in force is still the old one");
+    assert_eq!(view.pending.as_deref(), Some("7200"));
+    assert_eq!(view.source, Source::Settings);
+    assert!(!view.live);
+}
+
+#[tokio::test]
+async fn the_environment_wins_and_the_page_cannot_change_what_it_sets() {
+    let t = TempDir::new();
+    let file = t.path().join("ruche.env");
+    write_env_file(&file, FILE_V1);
+    let (r, manager) = reloader(&t, &file, true).await;
+    let manager = manager.unwrap();
+    // Set by the env file, by the process environment: both refused, nothing written.
+    for var in [vars::IDLE_RUNNERS, vars::RUNNER_LABELS] {
+        let e = r.save_settings(&changes(&[(var, Some("5"))])).unwrap_err();
+        assert_eq!(e.len(), 1);
+        assert!(
+            e[0].contains(var) && e[0].contains("set by the environment"),
+            "{e:?}"
+        );
+    }
+    assert!(!settings_file(&t).exists());
+    assert_eq!(manager.current_settings().idle, 1);
+    let sources: Vec<(&str, Source)> = r
+        .fields()
+        .iter()
+        .filter(|f| {
+            [vars::IDLE_RUNNERS, vars::RUNNER_LABELS, vars::JOB_MAX_SECS].contains(&f.field.var)
+        })
+        .map(|f| (f.field.var, f.source))
+        .collect();
+    assert_eq!(
+        sources,
+        vec![
+            (vars::RUNNER_LABELS, Source::Environment),
+            (vars::IDLE_RUNNERS, Source::Environment),
+            (vars::JOB_MAX_SECS, Source::Unset),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_saved_that_the_configuration_would_refuse_and_the_value_is_not_echoed() {
+    let t = TempDir::new();
+    let file = t.path().join("ruche.env");
+    write_env_file(&file, FILE_V1);
+    let (r, manager) = reloader(&t, &file, true).await;
+    let e = r
+        .save_settings(&changes(&[(
+            vars::JOB_MAX_SECS,
+            Some("soon-secret-looking"),
+        )]))
+        .unwrap_err();
+    let text = e.join(" ");
+    assert!(text.contains(vars::JOB_MAX_SECS), "{text}");
+    assert!(!text.contains("soon-secret-looking"), "{text}");
+    assert!(!settings_file(&t).exists(), "nothing was written");
+    assert_eq!(manager.unwrap().current_settings().job_max, None);
+    // A pair that is only valid together is checked together.
+    let e = r
+        .save_settings(&changes(&[(vars::RAM_LOW_MB, Some("100"))]))
+        .unwrap_err();
+    assert!(!e.is_empty());
+    assert!(!settings_file(&t).exists());
+}
+
+#[tokio::test]
+async fn a_variable_outside_the_list_cannot_be_saved_from_the_page() {
+    let t = TempDir::new();
+    let file = t.path().join("ruche.env");
+    write_env_file(&file, FILE_V1);
+    let (r, _) = reloader(&t, &file, false).await;
+    for var in [
+        vars::BIND_ADDR,
+        vars::SANDBOX_RW_BINDS,
+        vars::RUNNER_DIR,
+        vars::GITHUB_API_URL,
+        "RUCHE_NOT_A_VARIABLE",
+    ] {
+        let e = r.save_settings(&changes(&[(var, Some("x"))])).unwrap_err();
+        assert!(e[0].contains("cannot be changed here"), "{var}: {e:?}");
+    }
+    assert!(!settings_file(&t).exists());
+}
+
+#[tokio::test]
+async fn a_saved_value_survives_a_reload_and_a_restart_reads_it() {
+    let t = TempDir::new();
+    let file = t.path().join("ruche.env");
+    write_env_file(&file, FILE_V1);
+    let (r, manager) = reloader(&t, &file, true).await;
+    r.save_settings(&changes(&[(vars::JOB_MAX_SECS, Some("600"))]))
+        .unwrap();
+    // The env file changes something else, and SIGHUP reads everything again: the saved value stays.
+    write_env_file(&file, &FILE_V1.replace("IDLE_RUNNERS=1", "IDLE_RUNNERS=2"));
+    r.reload();
+    assert_eq!(
+        manager.unwrap().current_settings().job_max,
+        Some(Duration::from_secs(600))
+    );
+    // A new process (a start) reads the same value from the file.
+    let loaded = Config::load(&env_for(&t, &file)).unwrap();
+    assert_eq!(
+        loaded.values.get(vars::JOB_MAX_SECS).map(String::as_str),
+        Some("600")
+    );
+    assert!(loaded.from_settings.contains(vars::JOB_MAX_SECS));
+}

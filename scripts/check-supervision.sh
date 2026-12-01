@@ -286,5 +286,51 @@ for _ in $(seq 1 100); do curl -fsS -o /dev/null "http://127.0.0.1:$port7/health
 kill -TERM "$pid"; wait "$pid" || true; pid=""
 kill "$srv" 2>/dev/null || true; wait "$srv" 2>/dev/null || true
 
+# 8. Runner settings saved from the web page: written with mode 600, refused when invalid or when the
+#    environment sets them, and read again by the next start.
+port8=$((20000 + RANDOM % 40000)); base8="http://127.0.0.1:$port8"
+mkdir -p "$work/data8"
+env8=(
+  "${common[@]}" RUCHE_MODE=persistent RUCHE_SANDBOX=none RUCHE_DATA_DIR="$work/data8" RUCHE_LOG_LEVEL=info
+  RUCHE_BIND_ADDR="127.0.0.1:$port8" RUCHE_UI_PASSWORD_FILE="$work/ui-password"
+  RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60
+  RUCHE_UI_SSE_KEEPALIVE_SECS=1 RUCHE_UI_SSE_MAX_STREAMS=8 RUCHE_LOG_BUFFER_LINES=50 RUCHE_LOG_FILE="$work/ruche8.log"
+)
+start8() {
+  env "${env8[@]}" "$bin" run >>"$work/out8" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 100); do curl -fsS -o /dev/null "$base8/health" 2>/dev/null && break; sleep 0.1; done
+  cookie8=$(curl -fsS -o /dev/null -D - -H "Origin: $base8" --data-urlencode 'password=password-for-the-check' "$base8/login" \
+    | tr -d '\r' | awk -F': ' 'tolower($1)=="set-cookie"{split($2,a,";"); print a[1]}')
+  csrf8=$(curl -fsS -H "Cookie: $cookie8" "$base8/settings" | grep -o 'name="csrf" value="[0-9a-f]*"' | head -1 | sed 's/.*value="//; s/"//')
+}
+post8() { curl -sS -o "$work/post8" -w '%{http_code}' -H "Origin: $base8" -H "Cookie: $cookie8" --data-urlencode "csrf=$csrf8" "$@" "$base8/settings/runtime"; }
+start8
+page8=$(curl -fsS -H "Cookie: $cookie8" "$base8/settings")
+echo "$page8" | grep -q 'name="RUCHE_JOB_MAX_SECS"' && echo "8. the settings page lists the runner settings" || bad "8. no runner settings on the page"
+echo "$page8" | grep -qE 'name="RUCHE_(BIND_ADDR|SANDBOX_RW_BINDS|RUNNER_DIR|GITHUB_API_URL|GITHUB_TOKEN)"' && bad "8. the page offers something outside the closed list" \
+  || echo "8. ... and nothing outside the closed list (no path, address, secret or sandbox setting)"
+c=$(post8 --data-urlencode 'RUCHE_JOB_MAX_SECS=900')
+[ "$c" = 200 ] && grep -q 'Saved' "$work/post8" && echo "8. a valid value is saved" || bad "8. save answered $c: $(head -c 200 "$work/post8")"
+[ "$(stat -c '%a' "$work/data8/settings.json" 2>/dev/null)" = 600 ] && echo "8. settings.json is written with mode 600" || bad "8. settings.json missing or not 600"
+grep -q 'RUCHE_JOB_MAX_SECS=900' <(curl -fsS -H "Cookie: $cookie8" "$base8/config") && echo "8. /config shows the new value" || bad "8. /config does not show it"
+c=$(post8 --data-urlencode 'RUCHE_JOB_MAX_SECS=soon')
+{ [ "$c" = 422 ] && grep -q 'RUCHE_JOB_MAX_SECS' "$work/post8" && ! grep -q 'soon' "$work/post8"; } \
+  && echo "8. an invalid value is refused (422), the variable named, the value not echoed" || bad "8. invalid value answered $c"
+grep -q '"900"' "$work/data8/settings.json" && echo "8. ... and the saved value is untouched" || bad "8. the refused value changed the file"
+c=$(post8 --data-urlencode 'RUCHE_LOG_LEVEL=debug')
+{ [ "$c" = 422 ] && grep -q 'set by the environment' "$work/post8"; } && echo "8. a variable the environment sets cannot be changed from the page" || bad "8. env-set variable answered $c"
+c=$(post8 --data-urlencode 'RUCHE_BIND_ADDR=0.0.0.0:80' --data-urlencode 'RUCHE_SANDBOX_RW_BINDS=/' --data-urlencode 'RUCHE_JOB_MAX_SECS=900')
+! grep -q 'BIND_ADDR\|RW_BINDS' "$work/data8/settings.json" && echo "8. a forged post for a variable outside the list saves nothing of it" || bad "8. something outside the list was saved"
+kill -TERM "$pid"; wait "$pid" || true; pid=""
+start8
+grep -q 'RUCHE_JOB_MAX_SECS=900' <(curl -fsS -H "Cookie: $cookie8" "$base8/config") && echo "8. a restart reads the saved value" || bad "8. the saved value was not read at start"
+kill -TERM "$pid"; wait "$pid" || true; pid=""
+# A hand-edited file naming something outside the list stops Ruche with the reason.
+printf '{"values":{"RUCHE_SANDBOX_RW_BINDS":"/"}}' > "$work/data8/settings.json"
+code=0
+env "${env8[@]}" timeout 10 "$bin" run >"$work/out8b" 2>&1 || code=$?
+{ [ "$code" -ne 0 ] && grep -q 'settings.json' "$work/out8b"; } && echo "8. a settings file naming a variable outside the list stops Ruche with the reason" || bad "8. bad file: exit $code, $(head -c 200 "$work/out8b")"
+
 [ $fail -eq 0 ] && echo "supervision check: ok"
 exit $fail

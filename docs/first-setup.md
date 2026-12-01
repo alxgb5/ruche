@@ -30,9 +30,30 @@ the password with `RUCHE_UI_PASSWORD_FILE` instead, or keep the UI on a loopback
 | Administrator password | when it was not given by `RUCHE_UI_PASSWORD(_FILE)`; asks for the current one, ends the other sessions |
 | GitHub token | `RUCHE_GITHUB_AUTH=token` and `RUCHE_GITHUB_TOKEN(_FILE)` unset |
 | GitHub App id, slug and client secret | `RUCHE_GITHUB_AUTH=app`, no App set up yet and none given by variables (the other way is the *Create my GitHub App* button, see `github-connection.md`) |
+| The runner settings (below) | every one that no environment variable sets |
 
-Nothing else is editable there, on purpose: a form that could change a path, a bind or a limit would
-turn a stolen session into code execution on your host.
+### The runner settings
+
+Under the credentials the page lists the settings that bound the load and the behaviour of Ruche, by
+box: **Runners** (labels, idle runners, jobs at the same time, poll interval, runner group),
+**Limits** (longest job, CPU cores, niceness, disk priority, the two memory thresholds, longest
+pause), **Stopping and restarting**, **Runner updates** (on or off, interval) and **Web page and log**
+(refresh, sign-in lifetime, repository list lifetime, log level). A value set by an environment
+variable (or by the env file) is shown **read only, with its variable name**: the environment always
+wins, change it there. The others are saved in `settings.json` in the data directory (no secret, mode
+600) when you press *Save the settings*, **after the whole configuration was checked with them**: a
+value Ruche would refuse is not saved and the message names the variable. An empty field forgets the
+saved value.
+
+Most apply to the runners started from then on (a running job is never interrupted); the ones marked
+*next start* (the updater, the page and the log) are saved now and applied when Ruche restarts, and the
+page shows what is saved next to what is in force. The memory thresholds also need `RUCHE_PROC_DIR` and
+`RUCHE_WATCHDOG_INTERVAL_SECS` in the environment, and the updater switch needs the updater's variables.
+
+Nothing else is editable there, on purpose: whatever decides what Ruche **runs, mounts or opens**, or
+**where a token is sent** (the mode, the paths, the program, the whole sandbox, the listen address, the
+public address, the GitHub addresses, the key of the store, ...) stays in the environment. A form that
+could change those would turn a stolen session into code execution on your host.
 
 ## The key of the store
 

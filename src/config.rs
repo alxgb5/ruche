@@ -9,11 +9,12 @@ pub mod vars;
 pub use reader::{ConfigError, Need, Reader, read_secret_file};
 
 use crate::log::Level;
+use crate::prefs;
 use crate::secret::{Redactor, Secret};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +204,9 @@ pub struct Config {
 pub struct Loaded {
     pub config: Config,
     pub values: BTreeMap<String, String>,
+    /// The variables whose value comes from the settings saved by the web page (`settings.json`),
+    /// because the environment does not set them. Every other value comes from the environment.
+    pub from_settings: std::collections::BTreeSet<String>,
 }
 
 impl Config {
@@ -256,8 +260,25 @@ impl Config {
         Config::load(&env)
     }
 
-    /// `process_env` wins over the env file. All problems are reported together.
+    /// `process_env` wins over the env file, and both win over the settings saved by the web page
+    /// (`settings.json` in the data directory: see `prefs`). All problems are reported together.
     pub fn load(process_env: &HashMap<String, String>) -> Result<Loaded, Vec<ConfigError>> {
+        Config::load_inner(process_env, None)
+    }
+
+    /// The same, as it would be with `settings` saved instead of the file: what the web page checks
+    /// before it writes anything.
+    pub fn load_with_settings(
+        process_env: &HashMap<String, String>,
+        settings: &BTreeMap<String, String>,
+    ) -> Result<Loaded, Vec<ConfigError>> {
+        Config::load_inner(process_env, Some(settings))
+    }
+
+    fn load_inner(
+        process_env: &HashMap<String, String>,
+        settings: Option<&BTreeMap<String, String>>,
+    ) -> Result<Loaded, Vec<ConfigError>> {
         let mut errors: Vec<ConfigError> = Vec::new();
 
         // Unknown RUCHE_* variables are refused: a typo must not silently disable a setting.
@@ -284,11 +305,43 @@ impl Config {
             }
         }
 
+        // The saved settings fill in what the environment leaves unset, never more.
+        let mut from_settings = std::collections::BTreeSet::new();
+        let saved = match settings {
+            Some(map) => prefs::check_names(map).map(|()| map.clone()),
+            None => match values
+                .get(vars::DATA_DIR)
+                .map(|d| d.trim())
+                .filter(|d| !d.is_empty())
+            {
+                Some(dir) => prefs::read(Path::new(dir)),
+                None => Ok(BTreeMap::new()),
+            },
+        };
+        match saved {
+            Ok(saved) => {
+                for (name, value) in saved {
+                    if values.get(&name).is_none_or(|v| v.trim().is_empty()) {
+                        values.insert(name.clone(), value);
+                        from_settings.insert(name);
+                    }
+                }
+            }
+            Err(message) => errors.push(ConfigError {
+                var: prefs::FILE.to_string(),
+                message,
+            }),
+        }
+
         let mut r = Reader::new(&values);
         let config = build(&mut r);
         errors.extend(r.errors);
         match config {
-            Some(config) if errors.is_empty() => Ok(Loaded { config, values }),
+            Some(config) if errors.is_empty() => Ok(Loaded {
+                config,
+                values,
+                from_settings,
+            }),
             _ => {
                 if errors.is_empty() {
                     errors.push(ConfigError {

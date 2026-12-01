@@ -350,6 +350,35 @@ Each shows "set by the environment (read only)", "set here" with replace/remove,
 page reached over plain HTTP on a non-loopback address (no secure cookie) shows a warning: what is
 typed there can be read on the way.
 
+**The runner settings** (`POST /settings/runtime`, same checks) are the same screen's second part:
+the settings that bound the load, the limits and the behaviour of Ruche, kept in `settings.json` in the
+data directory (no secret in it, mode 600, written atomically, read at start and at every reload).
+The list is **closed** (`prefs::FIELDS`, one test lists what must never be on it) and holds: the labels,
+the idle runners, the jobs at the same time, the poll interval and the runner group; the job limit, the
+CPU cores, niceness, disk priority, the two memory thresholds and the longest pause; the stop and
+restart delays; the runner updater switch and its interval; the page refresh, the sign-in lifetime,
+the repository list lifetime and the log level. What is **not** on it stays in the environment, on
+purpose: whatever decides what Ruche runs, mounts or opens, or where a credential is sent (the mode,
+the data and runner directories, the program and its arguments, every sandbox variable, the address
+the page listens on and the proxies it trusts, the public address, the GitHub addresses and the
+authentication mode, the key of the store, the updater's addresses and size limits, the password
+hash cost, the login lockout, the log file). A stolen session can then change how much Ruche works, never
+what it runs. Rules:
+1. **The environment always wins.** A variable set by the process environment or by the env file is
+   shown with its name as read only and refused if a forged post tries to change it; a saved value only
+   fills in a variable that is unset there (`Loaded::from_settings` says which).
+2. **Checked like the environment, before anything is written.** The whole configuration is built with
+   the new values by the same code as at start (`Config::load_with_settings`); a refusal names the
+   variable, never the value, and nothing is written. A name outside the list in the file, or in a
+   post, is refused or not read at all.
+3. **Applied by the reload.** After the write the configuration is read again: what the reload applies
+   (the labels, the idle runners, the jobs at the same time, the poll interval, the runner group, the
+   restart and stop delays, the job and memory limits, niceness, priorities and cores) reaches the
+   runners started from then on, a running job is never interrupted; the others are saved, announced
+   as "next start", and the page shows what is in force next to what is saved.
+4. An empty field forgets the saved value (the variable is then unset, which Ruche refuses where it is
+   required).
+
 ## 5. Sandbox model
 
 Goal: a workflow job (possibly from an outside contributor) must not read or alter the host user's
@@ -611,7 +640,7 @@ Auth and CSRF:
 | `POST /reload` | Same as `SIGHUP`. Invalid: 422 with every problem (variable names, never values), nothing changes. Valid: what can change live is applied, every other changed variable is listed as needing a restart (and is not applied). |
 | `GET /config` | The configuration in force (not the file's), secrets shown as `set`/`unset`. |
 | `GET /setup`, `POST /setup` | M5e2. First setup (section 4.6): the console code and the new password. Served only while no password exists, and then it is the only page. |
-| `GET /settings`, `POST /settings/password`, `POST /settings/github-token`, `POST /settings/github-token/clear`, `POST /settings/app` | M5e2. Credentials and identity only (section 4.6). Session, CSRF token and Origin needed. |
+| `GET /settings`, `POST /settings/password`, `POST /settings/github-token`, `POST /settings/github-token/clear`, `POST /settings/app`, `POST /settings/runtime` | M5e2 and the runner settings. Credentials and identity, then the closed list of runner settings (section 4.6). Session, CSRF token and Origin needed. |
 
 Errors are a plain page or fragment with the right status (400, 401, 403, 404, 409, 429, 503), never
 a stack trace or a secret. A read-only JSON `GET /api/v1/status` may be added in M5 for monitoring.
