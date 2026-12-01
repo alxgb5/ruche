@@ -9,7 +9,12 @@ cargo build --release -j 2 --quiet
 bin="$PWD/target/release/ruche"
 work=$(mktemp -d "${TMPDIR:-.}/supervision-check.XXXXXX")
 pid=""
-cleanup() { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null; rm -rf "$work"; }
+srv=""
+cleanup() {
+  { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null; } || true
+  { [ -n "$srv" ] && kill "$srv" 2>/dev/null; } || true
+  rm -rf "$work"
+}
 trap cleanup EXIT
 fail=0
 bad() { echo "supervision check: $*" >&2; fail=1; }
@@ -206,6 +211,80 @@ grep -q 'FIRST SETUP' "$work/out6b" && bad "6. a setup code after the password e
 c1=$(curl -sS -o /dev/null -w '%{http_code}' -H "Origin: $base6" --data-urlencode 'password=a long enough pw' "$base6/login")
 [ "$c1" = 303 ] && echo "6. the stored password works at the login after a restart" || bad "6. login answered $c1"
 kill -TERM "$pid"; wait "$pid" || true; pid=""
+
+# 7. First runner: an empty runner directory, the updater on, a release server of its own. Ruche
+#    installs the runner (hash from the release notes) before anything else and then runs; a wrong
+#    hash stops it with the reason and leaves the directory empty.
+port7=$((20000 + RANDOM % 40000)); rel_port=$((port7 + 1))
+rel="$work/release"; mkdir -p "$rel/pkg/bin" "$work/fresh-runner" "$work/data7"
+printf '#!/bin/sh\necho "2.9.9"\n' > "$rel/pkg/bin/runner"; chmod 755 "$rel/pkg/bin/runner"
+tar -czf "$rel/runner-linux-x64-2.9.9.tar.gz" -C "$rel/pkg" bin
+good_hash=$(sha256sum "$rel/runner-linux-x64-2.9.9.tar.gz" | cut -d' ' -f1)
+cat > "$work/release-server.py" <<PY
+import http.server, json, os, sys
+root, port, hash_file = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        asset = "runner-linux-x64-2.9.9.tar.gz"
+        if self.path == "/release":
+            body = json.dumps({"tag_name": "v2.9.9", "draft": False, "prerelease": False,
+              "body": "- %s <!-- BEGIN SHA x -->%s<!-- END SHA x -->" % (asset, open(hash_file).read().strip()),
+              "assets": [{"name": asset, "browser_download_url": "http://127.0.0.1:%d/download/%s" % (port, asset),
+                          "size": os.path.getsize(os.path.join(root, asset))}]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+        elif self.path == "/download/" + asset:
+            body = open(os.path.join(root, asset), "rb").read()
+            self.send_response(200); self.send_header("Content-Type", "application/gzip")
+        else:
+            body = b"{}"; self.send_response(404)
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+printf '%s\n' "$good_hash" > "$work/hash"
+python3 -I "$work/release-server.py" "$rel" "$rel_port" "$work/hash" &
+srv=$!
+for _ in $(seq 1 50); do curl -fsS -o /dev/null "http://127.0.0.1:$rel_port/release" 2>/dev/null && break; sleep 0.1; done
+first_env=(
+  RUCHE_MODE=jit RUCHE_SANDBOX=none RUCHE_DATA_DIR="$work/data7" RUCHE_LOG_LEVEL=info RUCHE_LOG_FILE="$work/ruche7.log"
+  RUCHE_SHUTDOWN_GRACE_SECS=5 RUCHE_RESTART_BACKOFF_MIN_SECS=1 RUCHE_RESTART_BACKOFF_MAX_SECS=5
+  RUCHE_RUNNER_DIR="$work/fresh-runner" RUCHE_RUNNER_ENTRYPOINT=bin/runner RUCHE_RUNNER_CHECK_ARGS=--version
+  RUCHE_RUNNER_NAME_PREFIX=check- RUCHE_RUNNER_LABELS=self-hosted RUCHE_RUNNER_AUTO_UPDATE=true
+  RUCHE_RUNNER_RELEASES_API_URL="http://127.0.0.1:$rel_port/release" RUCHE_RUNNER_ASSET_PATTERN='runner-linux-x64-{version}.tar.gz'
+  RUCHE_RUNNER_UPDATE_INTERVAL_SECS=3600 RUCHE_RUNNER_UPDATE_MAX_DOWNLOAD_MB=10 RUCHE_RUNNER_UPDATE_MAX_UNPACKED_MB=10 RUCHE_RUNNER_UPDATE_TIMEOUT_SECS=20
+  RUCHE_GITHUB_AUTH=token RUCHE_GITHUB_TOKEN_FILE="$work/token" RUCHE_GITHUB_API_URL=https://api.example.test RUCHE_GITHUB_API_VERSION=2022-11-28
+  RUCHE_GITHUB_HTTP_TIMEOUT_SECS=5 RUCHE_GITHUB_REPO_LIST_TTL_SECS=300 RUCHE_GITHUB_RUNNER_GROUP_ID=1
+  RUCHE_POLL_INTERVAL_SECS=5 RUCHE_IDLE_RUNNERS=0 RUCHE_MAX_CONCURRENT_JOBS=1
+  RUCHE_BIND_ADDR="127.0.0.1:$port7" RUCHE_UI_PASSWORD_FILE="$work/ui-password"
+  RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60
+  RUCHE_UI_SSE_KEEPALIVE_SECS=1 RUCHE_UI_SSE_MAX_STREAMS=8 RUCHE_LOG_BUFFER_LINES=50
+)
+# 7a. A wrong hash: Ruche refuses to start, says why, installs nothing.
+printf '%s\n' "0000000000000000000000000000000000000000000000000000000000000000" > "$work/hash"
+code=0
+env "${first_env[@]}" timeout 20 "$bin" run >"$work/out7a" 2>&1 || code=$?
+{ [ "$code" -ne 0 ] && grep -q 'the first install failed' "$work/out7a" && grep -q 'SHA-256' "$work/out7a"; } \
+  && echo "7. a wrong hash stops Ruche with the reason" || bad "7. wrong hash: exit $code, $(head -c 300 "$work/out7a")"
+[ -z "$(ls -A "$work/fresh-runner")" ] && echo "7. ... and the runner directory is still empty" || bad "7. the runner directory is not empty after a refused install"
+# 7b. The right hash: the runner is installed, then Ruche runs.
+printf '%s\n' "$good_hash" > "$work/hash"
+env "${first_env[@]}" "$bin" run >"$work/out7b" 2>&1 &
+pid=$!
+for _ in $(seq 1 100); do curl -fsS -o /dev/null "http://127.0.0.1:$port7/health" 2>/dev/null && break; sleep 0.1; done
+curl -fsS -o /dev/null "http://127.0.0.1:$port7/health" && echo "7. with the right hash Ruche installs the runner and starts" || { bad "7. did not start: $(head -c 400 "$work/out7b")"; }
+[ "$("$work/fresh-runner/bin/runner" --version 2>/dev/null)" = "2.9.9" ] && echo "7. the installed runner runs and reports 2.9.9" || bad "7. no working runner installed"
+grep -q 'runner 2.9.9 installed' "$work/ruche7.log" && echo "7. the log says which version was installed" || bad "7. nothing in the log about the install"
+if ls -A "$work" | grep -q '^\.fresh-runner'; then bad "7. staging left behind"; else echo "7. no staging directory is left"; fi
+kill -TERM "$pid"; wait "$pid" || true; pid=""
+# 7c. A second start finds the runner there and installs nothing.
+installs_before=$(grep -c 'installing the official runner' "$work/ruche7.log")
+env "${first_env[@]}" "$bin" run >"$work/out7c" 2>&1 &
+pid=$!
+for _ in $(seq 1 100); do curl -fsS -o /dev/null "http://127.0.0.1:$port7/health" 2>/dev/null && break; sleep 0.1; done
+[ "$(grep -c 'installing the official runner' "$work/ruche7.log")" -eq "$installs_before" ] \
+  && echo "7. a second start installs nothing" || bad "7. the runner was installed again"
+kill -TERM "$pid"; wait "$pid" || true; pid=""
+kill "$srv" 2>/dev/null || true; wait "$srv" 2>/dev/null || true
 
 [ $fail -eq 0 ] && echo "supervision check: ok"
 exit $fail

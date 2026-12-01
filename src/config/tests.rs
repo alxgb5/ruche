@@ -1151,3 +1151,74 @@ fn the_shortest_password_is_an_optional_setting() {
         vec![vars::UI_PASSWORD_MIN_CHARS]
     );
 }
+
+/// Just-in-time mode with the runner updater on (what a container uses).
+fn jit_with_updates(t: &TempDir, e: &mut Env) {
+    with_ui(t, e);
+    set(e, vars::MODE, "jit");
+    set(e, vars::RUNNER_NAME_PREFIX, "test-");
+    set(e, vars::RUNNER_LABELS, "self-hosted");
+    set(e, vars::GITHUB_RUNNER_GROUP_ID, "1");
+    set(e, vars::POLL_INTERVAL_SECS, "20");
+    set(e, vars::IDLE_RUNNERS, "1");
+    set(e, vars::MAX_CONCURRENT_JOBS, "1");
+    set(e, vars::RUNNER_AUTO_UPDATE, "true");
+    set(
+        e,
+        vars::RUNNER_RELEASES_API_URL,
+        "https://api.example.test/latest",
+    );
+    set(e, vars::RUNNER_ASSET_PATTERN, "runner-{version}.tgz");
+    set(e, vars::RUNNER_UPDATE_INTERVAL_SECS, "86400");
+    set(e, vars::RUNNER_UPDATE_MAX_DOWNLOAD_MB, "400");
+    set(e, vars::RUNNER_UPDATE_MAX_UNPACKED_MB, "1500");
+    set(e, vars::RUNNER_UPDATE_TIMEOUT_SECS, "600");
+    set(e, vars::RUNNER_CHECK_ARGS, "--version");
+}
+
+#[test]
+fn an_empty_runner_directory_is_accepted_when_ruche_installs_the_runner() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    jit_with_updates(&t, &mut e);
+    let empty = t.dir("fresh-runner");
+    set(&mut e, vars::RUNNER_DIR, empty.to_str().unwrap());
+    set(&mut e, vars::RUNNER_ENTRYPOINT, "bin/Runner.Listener");
+    assert!(Config::load(&e).is_ok(), "{:?}", Config::load(&e).err());
+}
+
+#[test]
+fn an_empty_runner_directory_is_still_refused_without_the_installer() {
+    let t = TempDir::new();
+    let empty = t.dir("fresh-runner");
+    // Updater off.
+    let mut e = base(&t);
+    jit_with_updates(&t, &mut e);
+    e.remove(vars::RUNNER_AUTO_UPDATE);
+    set(&mut e, vars::RUNNER_DIR, empty.to_str().unwrap());
+    set(&mut e, vars::RUNNER_ENTRYPOINT, "bin/Runner.Listener");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::RUNNER_ENTRYPOINT]
+    );
+    // Persistent mode: a runner configured by hand is needed anyway.
+    let mut e = base(&t);
+    set(&mut e, vars::RUNNER_DIR, empty.to_str().unwrap());
+    set(&mut e, vars::RUNNER_AUTO_UPDATE, "true");
+    assert!(Config::load(&e).is_err());
+}
+
+#[test]
+fn a_runner_directory_with_something_else_in_it_keeps_the_entrypoint_check() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    jit_with_updates(&t, &mut e);
+    let dir = t.dir("odd-runner");
+    t.file("odd-runner/readme", "x");
+    set(&mut e, vars::RUNNER_DIR, dir.to_str().unwrap());
+    set(&mut e, vars::RUNNER_ENTRYPOINT, "bin/Runner.Listener");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::RUNNER_ENTRYPOINT]
+    );
+}

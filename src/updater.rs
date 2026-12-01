@@ -15,6 +15,10 @@
 //!
 //! Any doubt fails closed: the old runner stays, the reason is logged and shown, and the next try
 //! comes at the next interval. Only the runner Ruche supervises is touched.
+//!
+//! The same checks install the **first** runner, when the runner directory is missing or empty
+//! (a fresh container): [`Updater::install_first`], run once at start, before the sandbox
+//! self-test. It never replaces anything: a directory that holds something else is refused.
 
 use crate::log_info;
 use crate::sandbox;
@@ -449,6 +453,44 @@ pub fn remove_all(path: &Path) -> std::io::Result<()> {
     crate::runners::remove_tree(path)
 }
 
+/// `Ok` when `dir` is missing or an empty directory: the only place a first runner may go.
+fn check_empty_dir(dir: &Path) -> Result<(), Error> {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return err(format!(
+                    "{} is not empty and holds no runner: empty it, or fix the runner program name",
+                    dir.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => err(format!("cannot read {}: {e}", dir.display())),
+    }
+}
+
+/// Puts the staged runner at `dir` (missing or empty): the empty directory is removed, then the
+/// staging directory, which sits next to it on the same file system, is renamed to its name.
+fn place_first(dir: &Path, staged: &Path) -> Result<(), Error> {
+    check_empty_dir(dir)?;
+    if dir.is_dir()
+        && let Err(e) = fs::remove_dir(dir)
+    {
+        return err(format!(
+            "cannot replace the empty directory {} ({e}): it must not be a mount point, mount the \
+             volume on its parent instead",
+            dir.display()
+        ));
+    }
+    fs::rename(staged, dir).map_err(|e| {
+        Error(format!(
+            "cannot put the new runner in place at {}: {e}",
+            dir.display()
+        ))
+    })
+}
+
 // ------------------------------------------------------------------ one attempt
 
 /// What one attempt found or did.
@@ -521,30 +563,10 @@ impl Updater {
         if s.persistent && hooks.job_running() {
             return Ok(Outcome::Postponed(version));
         }
-        let asset_name = s.asset_pattern.replace("{version}", &version);
-        let Some(asset) = release.assets.iter().find(|a| a.name == asset_name) else {
-            return err(format!("the release has no archive named {asset_name}"));
-        };
-        let want = expected_sha(release.body.as_deref().unwrap_or(""), &asset_name)?;
-        if !same_scheme(&s.releases_api_url, &asset.browser_download_url) {
-            return err("the archive is not offered over the same protocol as the release");
-        }
-
-        let downloads = s.data_dir.join(UPDATES_DIR);
-        fs::create_dir_all(&downloads)
-            .map_err(|e| Error(format!("cannot create the download directory: {e}")))?;
-        let archive = downloads.join(format!("{asset_name}.part"));
-        let _ = fs::remove_file(&archive);
+        let (asset_name, asset, want) = self.select(&release, &version)?;
         let staged = sibling(&s.runner_dir, "new");
-        let _ = remove_all(&staged);
-        let result = self
-            .prepare(hooks, &archive, &staged, asset, &want, &latest)
-            .await;
-        let _ = fs::remove_file(&archive);
-        if let Err(e) = result {
-            let _ = remove_all(&staged);
-            return Err(e);
-        }
+        self.fetch_and_stage(hooks, &asset_name, asset, &want, &latest, &staged)
+            .await?;
 
         // From here the old runner is replaced.
         if let Err(e) = hooks.hold().await {
@@ -570,6 +592,80 @@ impl Updater {
                 Err(e)
             }
         }
+    }
+
+    /// The archive to take in a release, and the SHA-256 its notes give for it.
+    fn select<'a>(
+        &self,
+        release: &'a Release,
+        version: &str,
+    ) -> Result<(String, &'a Asset, String), Error> {
+        let s = &self.settings;
+        let asset_name = s.asset_pattern.replace("{version}", version);
+        let Some(asset) = release.assets.iter().find(|a| a.name == asset_name) else {
+            return err(format!("the release has no archive named {asset_name}"));
+        };
+        let want = expected_sha(release.body.as_deref().unwrap_or(""), &asset_name)?;
+        if !same_scheme(&s.releases_api_url, &asset.browser_download_url) {
+            return err("the archive is not offered over the same protocol as the release");
+        }
+        Ok((asset_name, asset, want))
+    }
+
+    /// Downloads the archive, checks it and unpacks it into `staged`. On any failure nothing is
+    /// left behind (no download, no staging directory).
+    async fn fetch_and_stage(
+        &self,
+        hooks: &impl Hooks,
+        asset_name: &str,
+        asset: &Asset,
+        want: &str,
+        latest: &[u64],
+        staged: &Path,
+    ) -> Result<(), Error> {
+        let s = &self.settings;
+        let downloads = s.data_dir.join(UPDATES_DIR);
+        fs::create_dir_all(&downloads)
+            .map_err(|e| Error(format!("cannot create the download directory: {e}")))?;
+        let archive = downloads.join(format!("{asset_name}.part"));
+        let _ = fs::remove_file(&archive);
+        let _ = remove_all(staged);
+        let result = self
+            .prepare(hooks, &archive, staged, asset, want, latest)
+            .await;
+        let _ = fs::remove_file(&archive);
+        if result.is_err() {
+            let _ = remove_all(staged);
+        }
+        result
+    }
+
+    /// The first runner: for a runner directory that is missing or empty, installs the latest
+    /// official release there, with every check of an update (hash from the release notes, safe
+    /// unpacking, the program must run and report the version). Returns the version installed.
+    /// A directory that holds anything is refused, and nothing is ever replaced.
+    pub async fn install_first(&self, hooks: &impl Hooks) -> Result<String, Error> {
+        let s = &self.settings;
+        check_empty_dir(&s.runner_dir)?;
+        let release = self.latest().await?;
+        if release.draft || release.prerelease {
+            return err("the latest release is a draft or a pre-release");
+        }
+        let Some(latest) = parse_version(&release.tag_name) else {
+            return err("the release has no usable version in its name");
+        };
+        let version = show_version(&latest);
+        let (asset_name, asset, want) = self.select(&release, &version)?;
+        log_info!("installing the official runner {version}");
+        let staged = sibling(&s.runner_dir, "new");
+        self.fetch_and_stage(hooks, &asset_name, asset, &want, &latest, &staged)
+            .await?;
+        if let Err(e) = place_first(&s.runner_dir, &staged) {
+            let _ = remove_all(&staged);
+            return Err(e);
+        }
+        log_info!("runner {version} installed");
+        Ok(version)
     }
 
     async fn latest(&self) -> Result<Release, Error> {
