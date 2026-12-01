@@ -728,6 +728,7 @@ mod runner_routes {
                 extra_env: vec![],
             },
             host_env: HashMap::new(),
+            auto_update: None,
         };
         let manager = Manager::start(settings_for_runners, Some(client), Some(repos.clone()))
             .await

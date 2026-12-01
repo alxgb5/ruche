@@ -13,6 +13,7 @@ pub mod sandbox;
 pub mod secret;
 pub mod selftest;
 pub mod store;
+pub mod updater;
 pub mod watchdog;
 pub mod web;
 
