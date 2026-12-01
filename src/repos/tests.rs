@@ -107,3 +107,30 @@ async fn failure_without_a_previous_list_has_no_snapshot() {
     assert!(v.snapshot.is_none());
     assert!(v.error.unwrap().contains("token"));
 }
+
+#[tokio::test]
+async fn the_list_is_dropped_when_github_is_disconnected() {
+    let server = MockServer::start(|_| MockResponse::json(200, ONE_REPO)).await;
+    let c = cache(&server.url(), Duration::from_secs(3600));
+    assert_eq!(c.get().await.snapshot.unwrap().repos.len(), 1);
+    assert_eq!(c.known().len(), 1);
+    // "Disconnect GitHub": the client loses its credential.
+    c.client.set_token(None);
+    let v = c.get().await;
+    assert!(
+        v.snapshot.is_none() && v.error.is_none(),
+        "no stale list, no error"
+    );
+    assert!(c.known().is_empty(), "the runners see no repository either");
+    assert!(c.refresh().await.snapshot.is_none());
+    assert_eq!(
+        server.count(),
+        1,
+        "nothing is asked of GitHub without a credential"
+    );
+    // Connected again: the list comes back.
+    c.client
+        .set_token(Some(Secret::new("tok-again".to_string())));
+    assert_eq!(c.get().await.snapshot.unwrap().repos.len(), 1);
+    assert_eq!(server.count(), 2);
+}

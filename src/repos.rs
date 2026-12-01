@@ -54,8 +54,22 @@ impl RepoCache {
             .is_some_and(|s| s.fetched.elapsed() < self.ttl)
     }
 
+    /// The list belongs to the credential that fetched it: once GitHub is disconnected it is
+    /// dropped, and so is the last error (there is nothing to be wrong about). True when dropped.
+    fn forget_if_disconnected(&self) -> bool {
+        if self.client.is_connected() {
+            return false;
+        }
+        *lock(&self.snapshot) = None;
+        *lock(&self.last_error) = None;
+        true
+    }
+
     /// The list, from memory while it is fresh, otherwise after a refresh.
     pub async fn get(&self) -> View {
+        if self.forget_if_disconnected() {
+            return self.view();
+        }
         if self.fresh() {
             return self.view();
         }
@@ -64,6 +78,7 @@ impl RepoCache {
 
     /// Every repository of the last good list.
     pub fn known(&self) -> Vec<Repo> {
+        self.forget_if_disconnected();
         lock(&self.snapshot)
             .as_ref()
             .map(|s| s.repos.clone())
@@ -72,6 +87,9 @@ impl RepoCache {
 
     /// Asks GitHub again now (conditional requests make an unchanged list cheap).
     pub async fn refresh(&self) -> View {
+        if self.forget_if_disconnected() {
+            return self.view();
+        }
         self.fetch(true).await
     }
 
