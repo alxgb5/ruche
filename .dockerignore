@@ -1,0 +1,9 @@
+target
+.git
+.tmp
+data
+*.log
+.env
+.env.*
+!.env.example
+ruche.env
