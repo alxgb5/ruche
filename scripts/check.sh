@@ -19,4 +19,5 @@ step "env doc check";                 scripts/check-env-doc.sh
 step "privacy check (self-test)";     scripts/check-privacy.sh --self-test
 step "privacy check";                 scripts/check-privacy.sh
 step "memory, speed, clean stop";     scripts/check-rss.sh
+step "lock, reload, self-test";       scripts/check-supervision.sh
 printf '\nALL CHECKS PASSED\n'

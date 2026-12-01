@@ -26,16 +26,18 @@ variables in your service manager. Variables are documented in `.env.example`.
 Secrets (GitHub tokens, UI password) are **never** committed, logged or written to disk by Ruche.
 Provide them through your secret store or the environment of the process.
 
-## Usage (milestone M3)
+## Usage (milestone M4a)
 
 ```
 ruche check-config   # validate the RUCHE_* variables, print them with secrets hidden
 ruche run            # start the web UI; in jit mode also the runners of the connected repositories
+ruche sandbox-exec   # run a command in the configured sandbox, to check what a job can do
 ```
 
 The UI listens on `RUCHE_BIND_ADDR` and asks for the password set in `RUCHE_UI_PASSWORD` or
 `RUCHE_UI_PASSWORD_FILE`. Run `scripts/check.sh` before opening a pull request. See `SPEC.md` for the
-design and `docs/measurements.md` for the figures.
+design, `docs/operations.md` to run it (cron lines, reload, limits) and `docs/measurements.md`
+for the figures.
 
 ## Security notes
 
