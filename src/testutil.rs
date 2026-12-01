@@ -66,6 +66,8 @@ pub struct Recorded {
     pub request_line: String,
     /// Header names in lower case.
     pub headers: std::collections::HashMap<String, String>,
+    /// Body of the request (empty for a request without one).
+    pub body: String,
 }
 
 /// An answer the mock server sends.
@@ -132,14 +134,17 @@ impl MockServer {
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 1024];
-                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i;
+                        }
                         match stream.read(&mut chunk).await {
                             Ok(0) | Err(_) => return,
                             Ok(n) => buf.extend_from_slice(&chunk[..n]),
                         }
-                    }
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    let mut lines = text.split("\r\n");
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let mut lines = head.split("\r\n");
                     let request_line = lines.next().unwrap_or("").to_string();
                     let mut headers = std::collections::HashMap::new();
                     for line in lines {
@@ -147,9 +152,23 @@ impl MockServer {
                             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
                         }
                     }
+                    let length: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let body_start = head_end + 4;
+                    while buf.len() < body_start + length {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let body_end = (body_start + length).min(buf.len());
+                    let body = String::from_utf8_lossy(&buf[body_start..body_end]).to_string();
                     let recorded = Recorded {
                         request_line,
                         headers,
+                        body,
                     };
                     seen.lock().unwrap().push(recorded.clone());
                     let resp = handler(&recorded);

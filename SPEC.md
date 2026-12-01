@@ -1,6 +1,6 @@
 # Ruche specification
 
-Status: M0 and M1 approved and merged. M2 (GitHub client and repository list) is implemented; everything after it described here is not yet.
+Status: M0, M1 and M2 approved and merged. M3 (connect and disconnect runners) is implemented, except the real run of the `bwrap` sandbox (see section 12); everything after it described here is not yet.
 
 Ruche is one small Rust binary that supervises **self-hosted GitHub Actions runners**. It keeps the
 official runner binary, registers runners through the GitHub API, runs each runner in a
@@ -167,16 +167,27 @@ Rules:
   repositories (and *Actions: read* to see queued jobs). This scope is wide (repository settings
   and access): it is needed by the runner API, so limit the token to the managed repositories only
   and prefer `RUCHE_GITHUB_TOKEN_FILE` in production. Organisation runners are out of scope.
-- **The JIT config is assumed readable by the job.** The job runs under the same UID and in the
-  same PID namespace as the listener, so it can read `/proc/<listener>/environ` (and `cmdline`
-  if it were passed as an argument). Mitigations, in order: pass it on an inherited pipe or file
-  descriptor if the runner supports it (to verify); otherwise accept the risk, which is bounded
-  because the JIT runner is single use and is deleted on GitHub as soon as its job ends. A test
-  must prove what is actually readable from inside the sandbox (M3), and the result goes in the docs.
+- **What a job can read of the runner configuration (measured in M3, real run).** The official
+  runner takes the JIT configuration from the variable `ACTIONS_RUNNER_INPUT_JITCONFIG`, then writes
+  its registration to three files (`.runner`, `.credentials`, `.credentials_rsaparams`) in its root
+  directory. A probe workflow run by a Ruche runner found that, without further isolation: the
+  variable **is** readable in the environment of the listener process (`/proc/<pid>/environ`,
+  same user, same PID namespace), and the three files **are** readable. Nothing of Ruche's own
+  environment (`RUCHE_*`) is visible. So the configuration must be treated as readable by the job.
+  Why this is acceptable: the runner is single use and ephemeral (the configuration sets
+  `Ephemeral` and `DisableUpdate`), it already holds the job, and Ruche deletes it on GitHub as soon
+  as it ends. Ruche reduces the exposure: the configuration never goes on a command line or to a
+  file of Ruche's, and the runner's root directory is a memory file system that disappears with the
+  job. The probe is `scripts/e2e-real-connect.sh` with the workflow described in `docs/measurements.md`.
+- **Labels.** GitHub adds no default label to a just-in-time runner (measured): `RUCHE_RUNNER_LABELS`
+  must list `self-hosted`, the operating system, the architecture and any custom label the workflows ask for.
+- **Entry point.** Ruche starts the official listener directly (`bin/Runner.Listener run`), not the
+  `run.sh` wrapper: the wrapper rewrites a helper script in the runner directory and restarts the
+  listener in a loop, which a read-only runner directory and one-job runners do not need.
 
 ### 4.3 Connect, disconnect and reboot
 
-**Connect** (UI button or `PUT` route): the repository is added to `state.json` as *connected*;
+**Connect** (UI button, `POST` route): the repository is added to `state.json` as *connected*;
 `pool` immediately creates `RUCHE_IDLE_RUNNERS` JIT runners, and more as jobs queue up. Target:
 online in under 60 s. Acceptance criterion 1 (runner *online* before any job is queued) holds only
 with `RUCHE_IDLE_RUNNERS` of at least 1; the suggested value in `.env.example` is 1. With 0 (allowed,
@@ -206,18 +217,27 @@ the host's loopback and local network are cut off with `pasta`, see below), CPU/
 limits below.
 
 Always on (structural, not settings): `--unshare-pid --unshare-ipc --unshare-uts --die-with-parent
---new-session --clearenv`, fresh `/proc` and `/dev`, tmpfs `/dev/shm` and `/tmp`.
+--new-session`, fresh `/proc` and `/dev`, tmpfs `/dev/shm` and `/tmp`, an empty environment.
 
 Configurable (section 6): read-only binds (system dirs, a minimal `/etc` subset, toolchains such as
 a Node install), extra read-write binds (browser cache, a helper script the entrypoint rewrites),
 symlinks (`/bin` to `usr/bin` and so on), `PATH`, `LANG` and extra non-secret variables.
 
 Rules:
-- The runner distribution is mounted read-only. Only the slot's `home`, `tmp`, `work`, `diag` are writable.
+- The runner directory is replaced by a memory file system (`--tmpfs`) that holds read-only views
+  of the runner's own entries (every entry except hidden files and names starting with `_`), plus the
+  slot's `work` and `diag` directories as `_work` and `_diag`. What the runner writes at start (its
+  registration) lands in memory and disappears with the job; the shared runner directory is never
+  written. Only the slot's `home`, `tmp`, `work`, `diag` and the configured extra paths are writable.
 - `RUCHE_DATA_DIR` is never mounted as a whole: a job cannot see other slots, `state.json` or the lock.
-- The environment is cleared. Ruche's own variables (token, UI password) never reach a job. In JIT
-  mode the JIT config goes only to the runner process.
-- Startup self-test: run a trivial command in the sandbox. If user namespaces or `bwrap` are
+- The environment is built from scratch by Ruche (`env_clear` on the process it starts, not
+  `--setenv` arguments, so that no value ever appears on a command line): `PATH`, `LANG`, `HOME` and
+  `TMPDIR` (the slot's), the variables named in `RUCHE_SANDBOX_PASS_ENV` (copied from Ruche's own
+  environment, for a proxy or a CA bundle), `RUCHE_SANDBOX_EXTRA_ENV`, and the JIT configuration.
+  Ruche's own variables (token, UI password) never reach a job.
+- With `RUCHE_SANDBOX=none` (tests only) the runner is not isolated: it runs from a copy of the
+  runner directory made of hard links (one per slot), so the shared directory stays untouched.
+- Startup self-test (M4): run a trivial command in the sandbox. If user namespaces or `bwrap` are
   unavailable, Ruche refuses to start (`RUCHE_SANDBOX=none` exists for tests and logs a loud warning).
 - Ruche never reaches inside the job's PID namespace; the watchdog works on host PIDs.
 
@@ -270,7 +290,8 @@ next runner start, a running job is never interrupted.
 | Variable | Required when | Meaning |
 |---|---|---|
 | `RUCHE_RUNNER_DIR` | always | Official runner distribution (configured runner in `persistent` mode, read-only template in `jit` mode). |
-| `RUCHE_RUNNER_ENTRYPOINT` | always | Start script, relative to the runner dir. |
+| `RUCHE_RUNNER_ENTRYPOINT` | always | Program to start, relative to the runner dir: `bin/Runner.Listener` for the official runner. |
+| `RUCHE_RUNNER_ARGS` | optional | Arguments given to the entry point, for example `run` for the official listener (`bin/Runner.Listener`). Never put secrets here. |
 | `RUCHE_RUNNER_NAME_PREFIX` | `jit`, token registration | Prefix of runner names. Unique per instance. |
 | `RUCHE_RUNNER_LABELS` | `jit` | Labels sent to GitHub, including the default ones you want (to verify, see section 12). Optional otherwise. |
 | `RUCHE_RUNNER_WORKER_NAME` | watchdog on | Exact process name (`comm`, at most 15 characters) of the job process. Matched only among descendants of the supervised process. |
@@ -308,6 +329,7 @@ next runner start, a running job is never interrupted.
 | `RUCHE_SANDBOX_SYMLINKS` | optional | `link:target` pairs created in the sandbox root. |
 | `RUCHE_SANDBOX_PATH` | `bwrap` | `PATH` inside the sandbox. |
 | `RUCHE_SANDBOX_LANG` | optional | `LANG` inside the sandbox. |
+| `RUCHE_SANDBOX_PASS_ENV` | optional | Names of variables copied from Ruche's own environment to the runner (proxy, CA bundle). Values are never read from the config text. Names starting with `RUCHE_` are refused. |
 | `RUCHE_SANDBOX_EXTRA_ENV` | optional | `KEY=VALUE` list for the job. Not for secrets. |
 
 ### Limits and watchdog
@@ -332,6 +354,7 @@ next runner start, a running job is never interrupted.
 | `RUCHE_UI_ALLOW_NON_LOOPBACK` | optional | Must be `true` to bind a non-loopback address. TLS is expected from a reverse proxy. |
 | `RUCHE_UI_COOKIE_SECURE` | optional | `true` adds the `Secure` flag to the session cookie. |
 | `RUCHE_UI_TRUSTED_PROXY` | optional | IP addresses of reverse proxies whose `X-Forwarded-For` is believed (the last address, appended by the proxy). Unset: the peer address is used. |
+| `RUCHE_UI_REFRESH_SECS` | optional | Automatic reload period of the dashboard, until live updates (SSE) replace it. |
 | `RUCHE_UI_SESSION_TTL_SECS` | UI on | Session lifetime. |
 | `RUCHE_UI_LOGIN_MAX_FAILURES` | UI on | Failed logins before a lock. |
 | `RUCHE_UI_LOGIN_LOCK_SECS` | UI on | Lock duration. |
@@ -378,6 +401,8 @@ Auth and CSRF:
 | `GET /health` | Liveness, no detail: `ok`. |
 | `GET /login`, `POST /login`, `POST /logout` | Login form, session start, session end. |
 | `GET /` | Dashboard: your repositories (connected or not), slot states, memory. First paint without JS. |
+| `POST /repos/{owner}/{name}/connect` | M3. Connects a repository (session, CSRF token, Origin; 404 unknown, 409 archived or not administrator). |
+| `POST /repos/{owner}/{name}/disconnect` | M3. Stops its runners, deletes them on GitHub, wipes their directories, removes it from the state. |
 | `POST /repos/refresh` | M2. Asks GitHub for the repository list again now (CSRF token needed), then redirects to `/`. |
 | `GET /repos` | Fragment (M3): repository list with *Connect* / *Disconnect*. In M2 the list is part of `GET /`. |
 | `POST /repos/{owner}/{name}/connect` | Connect a repository (section 4.3). Returns the updated row. |
@@ -466,6 +491,8 @@ default labels are added, and the behaviour of repositories that belong to an or
   PR, and its output is pasted in the PR as proof. It runs `cargo fmt --check`,
   `cargo clippy -- -D warnings`, `cargo test` (once, not in a loop), and three repository checks:
   1. **Hardcode check** over `src/`: absolute paths, URLs, IPv4, port numbers, token-like strings.
+     A line ending with `// hardcode-ok: <reason>` is accepted; it is used only for the structural
+     mount points of the sandbox (`/proc`, `/dev`, `/dev/shm`, `/tmp`), which belong to its model.
   2. **Env doc check**: the set of `RUCHE_*` names read by the source, the set in `.env.example` and the
      set described in this file are the same (`RUCHE_TEST_*` names are documented but not read).
   3. **Privacy check**: no e-mail address, home-directory path or agent/internal id pattern anywhere
@@ -485,7 +512,7 @@ the maintainer's order (UI first); inside each one, steps are small commits.
 | M0 | This `SPEC.md` and `.env.example`. | Spec approved by the maintainer. **Stop here: no code before.** |
 | M1 | Cargo skeleton, `config` + `secret` + `check-config` (required/optional, env file, `*_FILE`, redaction, bind-overlap refusal), `testutil::TempDir`, `scripts/check.sh` (local gate, no CI), minimal axum server with `/health`, `/login`, CSRF, CSP. Choice of HTTP client crate by measurement. | A missing required variable gives a clear error naming it; `scripts/check.sh` output in the PR (fmt, clippy, tests, three repository checks); RSS and binary size measured and recorded. |
 | M2 | `github` client (auth, ETag, rate limits, error scrubbing) and the repository list page. | With a real read-only token (approved): your repositories appear on the first page in under 1 s from cache; mock-server tests. |
-| M3 | Connect / disconnect: JIT config, `pool`, `store`, one runner per job, cleanup of GitHub and disk, pending-cleanup retry, sandbox argument builder (pure function, so no job ever runs unsandboxed), JIT config readability test. | On a throwaway repository (approved): click *Connect*, runner online in under 1 min, a workflow runs, *Disconnect* leaves nothing on GitHub or disk. |
+| M3 | Connect / disconnect: JIT config, `pool`, `store`, one runner per job, cleanup of GitHub and disk, pending-cleanup retry, sandbox argument builder (pure function), JIT config readability test (real run). `RUCHE_SANDBOX=none` is only for the tests of this milestone. | On a throwaway repository (approved): click *Connect*, runner online in under 1 min, a workflow runs, *Disconnect* leaves nothing on GitHub or disk. |
 | M4 | Supervision and resilience: `supervisor` (restart with backoff, graceful stop, instance lock), `limits`, `watchdog` (pause/resume with hysteresis), `RUCHE_SANDBOX_NET=pasta`, reload (`SIGHUP`), state recovery at start, reboot lines documented, `persistent` mode for an existing runner. | Kill and reboot scenarios pass; fake worker paused and resumed, nothing else touched; state recovered. |
 | M5 | Hardening, docs, optional runner updater, SSE polish, security review of section 8, memory and speed checks. Release only with the maintainer's approval. | Checklist ticked, acceptance criteria of section 0 each proven. |
 
@@ -515,9 +542,18 @@ Still open, each before the milestone that needs it:
 2. **Real tests (M2, M3).** Which throwaway repository and which token (requested through the secret
    store, never in a chat)?
 
-To verify during implementation (not assumed):
-- Whether the JIT endpoint adds the default labels (`self-hosted`, OS, architecture) or needs them listed.
-- Whether the runner accepts the JIT config on an inherited descriptor, and what a job can read of it.
-- That a read-only runner directory works with writable bind mounts for `_work` and `_diag`, and whether to start `Runner.Listener` directly instead of the wrapper script.
-- How the runner behaves when it wants to self-update inside the read-only sandbox.
-- Idle RSS of the chosen stack against the 30 MB budget.
+Answered by measurement in M3 (real GitHub, official runner 2.338): GitHub adds no default label to a
+just-in-time runner (list them); the runner reads its configuration from `ACTIONS_RUNNER_INPUT_JITCONFIG`
+(no descriptor option exists), and a job can read it, see section 4.2; the JIT configuration disables the
+runner's self-update; starting `bin/Runner.Listener run` directly works; the runner needs a writable root
+for its registration files, hence the memory file system of section 5. Idle memory of the stack is
+measured in `docs/measurements.md`.
+
+Still to verify:
+- **The real `bwrap` run.** The development environment forbids user namespaces inside its own
+  sandbox (`bwrap` answers "No permissions to create a new namespace"), so the mount model of
+  section 5 is covered by command-line snapshot tests and by a real run **without** sandbox, but not
+  by a real run with `bwrap`. `scripts/e2e-real-connect.sh` runs the same scenario with
+  `RUCHE_TEST_SANDBOX=bwrap` on a host that allows it: this must be done by someone with such a host
+  before M3 is considered fully proven.
+- Memory with one supervised runner in `bwrap` against the 30 MB budget (M4).

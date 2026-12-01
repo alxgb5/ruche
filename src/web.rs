@@ -8,9 +8,10 @@ pub use auth::{Sessions, Throttle, constant_time_eq};
 
 use crate::config::{Core, Mode, Ui};
 use crate::repos::RepoCache;
+use crate::runners::{ConnectError, Manager};
 use crate::secret::Secret;
 use axum::Router;
-use axum::extract::{ConnectInfo, Form, State};
+use axum::extract::{ConnectInfo, Form, Path, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERRER_POLICY,
     RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
@@ -44,6 +45,7 @@ pub struct Settings {
     pub session_ttl: Duration,
     pub login_max_failures: u32,
     pub login_lock: Duration,
+    pub refresh: Option<Duration>,
     pub mode: Mode,
 }
 
@@ -56,6 +58,7 @@ impl Settings {
             session_ttl: ui.session_ttl,
             login_max_failures: ui.login_max_failures,
             login_lock: ui.login_lock,
+            refresh: ui.refresh,
             mode: core.mode,
         }
     }
@@ -64,16 +67,22 @@ impl Settings {
 pub struct AppState {
     settings: Settings,
     repos: Option<Arc<RepoCache>>,
+    runners: Option<Arc<Manager>>,
     sessions: Mutex<Sessions>,
     throttle: Mutex<Throttle>,
 }
 
 impl AppState {
-    pub fn new(settings: Settings, repos: Option<Arc<RepoCache>>) -> Arc<AppState> {
+    pub fn new(
+        settings: Settings,
+        repos: Option<Arc<RepoCache>>,
+        runners: Option<Arc<Manager>>,
+    ) -> Arc<AppState> {
         let throttle = Throttle::new(settings.login_max_failures, settings.login_lock);
         Arc::new(AppState {
             settings,
             repos,
+            runners,
             sessions: Mutex::new(Sessions::default()),
             throttle: Mutex::new(throttle),
         })
@@ -120,6 +129,8 @@ pub fn router(state: Shared) -> Router {
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
         .route("/repos/refresh", post(refresh_repos))
+        .route("/repos/{owner}/{name}/connect", post(connect_repo))
+        .route("/repos/{owner}/{name}/disconnect", post(disconnect_repo))
         .route("/", get(index))
         .layer(middleware::from_fn(guard))
         .with_state(state)
@@ -310,7 +321,15 @@ async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
         Some(cache) => Some(cache.get().await),
         None => None,
     };
-    pages::dashboard(&csrf, state.settings.mode, view.as_ref()).into_response()
+    let runners = state.runners.as_ref().map(|m| m.overview());
+    pages::dashboard(
+        &csrf,
+        state.settings.mode,
+        state.settings.refresh,
+        view.as_ref(),
+        runners.as_deref(),
+    )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -336,6 +355,81 @@ async fn refresh_repos(
     }
     if let Some(cache) = &state.repos {
         cache.refresh().await;
+    }
+    Redirect::to("/").into_response()
+}
+
+/// Session and CSRF checks shared by the routes that change something.
+fn authorize(state: &Shared, headers: &HeaderMap, token: &str) -> Result<(), Box<Response>> {
+    let Some((_, csrf)) = current_session(state, headers) else {
+        return Err(Box::new(Redirect::to("/login").into_response()));
+    };
+    if !constant_time_eq(token.as_bytes(), csrf.as_bytes()) {
+        return Err(Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                pages::message("Forbidden", "Invalid CSRF token."),
+            )
+                .into_response(),
+        ));
+    }
+    Ok(())
+}
+
+/// Connects a repository: runners are created for it from now on.
+async fn connect_repo(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((owner, name)): Path<(String, String)>,
+    Form(form): Form<RefreshForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let Some(manager) = &state.runners else {
+        return (
+            StatusCode::CONFLICT,
+            pages::message("Not available", "Runners are not managed in this mode."),
+        )
+            .into_response();
+    };
+    match manager.connect(&format!("{owner}/{name}")).await {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err(e) => {
+            let status = match e {
+                ConnectError::UnknownRepository => StatusCode::NOT_FOUND,
+                ConnectError::Closing => StatusCode::SERVICE_UNAVAILABLE,
+                ConnectError::Archived | ConnectError::NotAdmin => StatusCode::CONFLICT,
+            };
+            (status, pages::message("Cannot connect", &e.to_string())).into_response()
+        }
+    }
+}
+
+/// Disconnects a repository: its runners are stopped and deleted, its directories wiped.
+async fn disconnect_repo(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path((owner, name)): Path<(String, String)>,
+    Form(form): Form<RefreshForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let Some(manager) = &state.runners else {
+        return (
+            StatusCode::CONFLICT,
+            pages::message("Not available", "Runners are not managed in this mode."),
+        )
+            .into_response();
+    };
+    let report = manager.disconnect(&format!("{owner}/{name}")).await;
+    if report.slots_left > 0 || report.pending > 0 {
+        let text = format!(
+            "Disconnected, but {} runner(s) could not be removed yet; Ruche keeps trying.",
+            report.slots_left + report.pending
+        );
+        return (StatusCode::ACCEPTED, pages::message("Disconnected", &text)).into_response();
     }
     Redirect::to("/").into_response()
 }
