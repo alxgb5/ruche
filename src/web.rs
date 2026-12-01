@@ -7,6 +7,7 @@ mod pages;
 pub use auth::{Sessions, Throttle, constant_time_eq};
 
 use crate::config::{Core, Mode, Ui};
+use crate::repos::RepoCache;
 use crate::secret::Secret;
 use axum::Router;
 use axum::extract::{ConnectInfo, Form, State};
@@ -62,15 +63,17 @@ impl Settings {
 
 pub struct AppState {
     settings: Settings,
+    repos: Option<Arc<RepoCache>>,
     sessions: Mutex<Sessions>,
     throttle: Mutex<Throttle>,
 }
 
 impl AppState {
-    pub fn new(settings: Settings) -> Arc<AppState> {
+    pub fn new(settings: Settings, repos: Option<Arc<RepoCache>>) -> Arc<AppState> {
         let throttle = Throttle::new(settings.login_max_failures, settings.login_lock);
         Arc::new(AppState {
             settings,
+            repos,
             sessions: Mutex::new(Sessions::default()),
             throttle: Mutex::new(throttle),
         })
@@ -116,6 +119,7 @@ pub fn router(state: Shared) -> Router {
         .route("/static/app.css", get(stylesheet))
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
+        .route("/repos/refresh", post(refresh_repos))
         .route("/", get(index))
         .layer(middleware::from_fn(guard))
         .with_state(state)
@@ -299,10 +303,41 @@ async fn logout(
 }
 
 async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    match current_session(&state, &headers) {
-        Some((_, csrf)) => pages::dashboard(&csrf, state.settings.mode).into_response(),
-        None => Redirect::to("/login").into_response(),
+    let Some((_, csrf)) = current_session(&state, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let view = match &state.repos {
+        Some(cache) => Some(cache.get().await),
+        None => None,
+    };
+    pages::dashboard(&csrf, state.settings.mode, view.as_ref()).into_response()
+}
+
+#[derive(Deserialize)]
+struct RefreshForm {
+    csrf: String,
+}
+
+/// Asks GitHub for the repository list again now.
+async fn refresh_repos(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<RefreshForm>,
+) -> Response {
+    let Some((_, csrf)) = current_session(&state, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    if !constant_time_eq(form.csrf.as_bytes(), csrf.as_bytes()) {
+        return (
+            StatusCode::FORBIDDEN,
+            pages::message("Forbidden", "Invalid CSRF token."),
+        )
+            .into_response();
     }
+    if let Some(cache) = &state.repos {
+        cache.refresh().await;
+    }
+    Redirect::to("/").into_response()
 }
 
 #[cfg(test)]

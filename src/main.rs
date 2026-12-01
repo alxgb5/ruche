@@ -1,8 +1,10 @@
 use ruche::config::{self, Config, Loaded, SandboxKind, SandboxNet};
+use ruche::repos::RepoCache;
 use ruche::web::{self, AppState, Settings};
-use ruche::{log, log_info, log_warn};
+use ruche::{log, log_error, log_info, log_warn};
 use std::os::unix::fs::DirBuilderExt;
 use std::process::ExitCode;
+use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "usage: ruche <command>\n\ncommands:\n  check-config  validate the RUCHE_* variables and print them (secrets hidden)\n  run           start Ruche\n";
@@ -102,10 +104,29 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let state = AppState::new(Settings::from_config(&ui, &config.core));
+    let repos = match RepoCache::from_config(&config.github) {
+        Some(Ok(cache)) => Some(Arc::new(cache)),
+        Some(Err(e)) => {
+            eprintln!("ruche: {e}");
+            return ExitCode::FAILURE;
+        }
+        None => None,
+    };
+    let state = AppState::new(Settings::from_config(&ui, &config.core), repos.clone());
     let result = runtime.block_on(async move {
         let listener = web::bind(ui.bind).await?;
         log_info!("web UI listening on {}", listener.local_addr()?);
+        // Fill the list before the first visit, so that the first page does not wait for GitHub.
+        if let Some(cache) = repos {
+            tokio::spawn(async move {
+                let view = cache.get().await;
+                match (&view.snapshot, &view.error) {
+                    (Some(s), _) => log_info!("loaded {} repositories", s.repos.len()),
+                    (None, Some(e)) => log_error!("cannot load the repository list: {e}"),
+                    (None, None) => {}
+                }
+            });
+        }
         web::serve(listener, state, shutdown_signal()).await
     });
     match result {

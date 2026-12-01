@@ -83,6 +83,7 @@ pub struct Github {
     pub token: Option<Secret>,
     pub token_file: Option<PathBuf>,
     pub http_timeout: Option<Duration>,
+    pub repo_list_ttl: Option<Duration>,
     pub repos: Vec<RepoName>,
     pub runner_group_id: Option<u64>,
     pub poll_interval: Option<Duration>,
@@ -464,11 +465,35 @@ fn check_url(r: &mut Reader, name: &str, value: &str) {
     }
 }
 
+/// The token travels to this address: it must be https, except for a loopback address (tests,
+/// a local proxy).
+fn check_secure_url(r: &mut Reader, name: &str, value: &str) {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return;
+    };
+    if scheme == "https" {
+        return;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    let loopback = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !(scheme == "http" && loopback) {
+        r.error(
+            name,
+            "the token is sent there: use https (http is only accepted for a loopback address)",
+        );
+    }
+}
+
 fn build_github(r: &mut Reader, jit: bool, api_use: bool) -> Github {
     let why_api = "in jit mode or when the UI is on";
     let api_url = r.text(vars::GITHUB_API_URL, Need::When(api_use, why_api));
     if let Some(u) = &api_url {
         check_url(r, vars::GITHUB_API_URL, u);
+        check_secure_url(r, vars::GITHUB_API_URL, u);
     }
     let web_url = r.text(vars::GITHUB_WEB_URL, Need::Optional);
     if let Some(u) = &web_url {
@@ -484,6 +509,10 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool) -> Github {
         None => (None, None),
     };
     let http_timeout = r.seconds(vars::GITHUB_HTTP_TIMEOUT_SECS, Need::When(api_use, why_api));
+    let repo_list_ttl = r.seconds(
+        vars::GITHUB_REPO_LIST_TTL_SECS,
+        Need::When(api_use, why_api),
+    );
     let repos = build_repos(r);
     let why_jit = "in jit mode";
     let runner_group_id = r.uint(vars::GITHUB_RUNNER_GROUP_ID, Need::When(jit, why_jit), 0);
@@ -501,6 +530,7 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool) -> Github {
         token,
         token_file,
         http_timeout,
+        repo_list_ttl,
         repos,
         runner_group_id,
         poll_interval,

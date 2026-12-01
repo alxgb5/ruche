@@ -1,7 +1,9 @@
 //! Server-rendered pages. maud escapes every value by default.
 
 use crate::config::Mode;
+use crate::repos::View;
 use maud::{DOCTYPE, Markup, html};
+use std::time::Duration;
 
 fn layout(title: &str, body: Markup) -> Markup {
     html! {
@@ -37,7 +39,7 @@ pub fn login(notice: Option<&str>) -> Markup {
     )
 }
 
-pub fn dashboard(csrf: &str, mode: Mode) -> Markup {
+pub fn dashboard(csrf: &str, mode: Mode, repos: Option<&View>) -> Markup {
     let mode_label = match mode {
         Mode::Persistent => "persistent",
         Mode::Jit => "jit",
@@ -53,14 +55,74 @@ pub fn dashboard(csrf: &str, mode: Mode) -> Markup {
                 }
             }
             main {
-                p { "Version " (env!("CARGO_PKG_VERSION")) ", mode " (mode_label) "." }
-                section {
-                    h2 { "Repositories" }
-                    p class="muted" { "The repository list arrives with the next milestone." }
-                }
+                p class="muted" { "Version " (env!("CARGO_PKG_VERSION")) ", mode " (mode_label) "." }
+                (repo_section(csrf, repos))
             }
         },
     )
+}
+
+fn repo_section(csrf: &str, view: Option<&View>) -> Markup {
+    html! {
+        section {
+            h2 { "Repositories" }
+            @match view {
+                None => p class="muted" { "GitHub access is not configured." },
+                Some(view) => (repo_list(csrf, view)),
+            }
+        }
+    }
+}
+
+fn repo_list(csrf: &str, view: &View) -> Markup {
+    html! {
+        @if let Some(error) = &view.error {
+            p class="notice" role="alert" { "The list may be out of date: " (error) }
+        }
+        @if let Some(snapshot) = &view.snapshot {
+            @let manageable = snapshot.repos.iter().filter(|r| r.admin && !r.archived).count();
+            p {
+                (snapshot.repos.len()) " repositories, " (manageable)
+                " where runners can be connected. Updated " (age(snapshot.fetched.elapsed())) " ago."
+            }
+            table {
+                thead { tr { th { "Repository" } th { "Visibility" } th { "Notes" } th { "Runners" } } }
+                tbody {
+                    @for repo in &snapshot.repos {
+                        tr {
+                            td { (repo.full_name) }
+                            td { @if repo.private { "private" } @else { "public" } }
+                            td {
+                                @if repo.archived { "archived " }
+                                @if repo.fork { "fork" }
+                            }
+                            td {
+                                @if repo.archived { span class="muted" { "archived" } }
+                                @else if repo.admin { "can be connected" }
+                                @else { span class="muted" { "needs admin rights" } }
+                            }
+                        }
+                    }
+                }
+            }
+        } @else if view.error.is_none() {
+            p class="muted" { "No repository yet." }
+        }
+        form method="post" action="/repos/refresh" {
+            input type="hidden" name="csrf" value=(csrf);
+            button type="submit" { "Refresh" }
+        }
+    }
+}
+
+/// "12 s", "3 min", "2 h".
+fn age(d: Duration) -> String {
+    let secs = d.as_secs();
+    match secs {
+        0..=59 => format!("{secs} s"),
+        60..=3599 => format!("{} min", secs / 60),
+        _ => format!("{} h", secs / 3600),
+    }
 }
 
 pub fn message(title: &str, text: &str) -> Markup {
