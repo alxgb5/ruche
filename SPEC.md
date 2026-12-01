@@ -432,6 +432,7 @@ Auth and CSRF:
 - Every state-changing request needs the per-session CSRF token (header sent by htmx, or hidden
   form field) and a matching `Origin`; otherwise 403. `GET` never changes state.
 - The `Origin` check compares with the `Host` header: behind a reverse proxy, forward `Host` unchanged.
+- The referrer policy is `same-origin`: with `no-referrer` browsers send `Origin: null` with form posts and the check above would refuse every sign-in. A request with no usable `Origin` (absent or `null`) is accepted only when the browser says `Sec-Fetch-Site: same-origin` (a header scripts cannot set); an explicit foreign `Origin` is always refused.
 - The "source" of a login attempt is the **client address**: the peer address, or, when the peer is listed in
   `RUCHE_UI_TRUSTED_PROXY`, the last address of `X-Forwarded-For` (the one the proxy appended; earlier
   entries are client input and ignored). Without `RUCHE_UI_TRUSTED_PROXY` behind a proxy, everybody

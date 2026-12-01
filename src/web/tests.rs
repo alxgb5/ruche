@@ -37,6 +37,7 @@ struct Req {
     body: String,
     peer: SocketAddr,
     forwarded_for: Vec<String>,
+    extra: Vec<(&'static str, String)>,
 }
 
 impl Req {
@@ -49,6 +50,7 @@ impl Req {
             body: String::new(),
             peer: addr(1),
             forwarded_for: Vec::new(),
+            extra: Vec::new(),
         }
     }
     fn post(uri: &'static str, body: &str) -> Req {
@@ -60,6 +62,7 @@ impl Req {
             body: body.to_string(),
             peer: addr(1),
             forwarded_for: Vec::new(),
+            extra: Vec::new(),
         }
     }
     fn cookie(mut self, c: &str) -> Req {
@@ -68,6 +71,10 @@ impl Req {
     }
     fn origin(mut self, o: Option<&str>) -> Req {
         self.origin = o.map(String::from);
+        self
+    }
+    fn header(mut self, name: &'static str, value: &str) -> Req {
+        self.extra.push((name, value.to_string()));
         self
     }
     fn forwarded(mut self, value: &str) -> Req {
@@ -92,6 +99,9 @@ impl Req {
         }
         for f in self.forwarded_for {
             b = b.header("x-forwarded-for", f);
+        }
+        for (name, value) in self.extra {
+            b = b.header(name, value);
         }
         let mut req = b.body(Body::from(self.body)).unwrap();
         req.extensions_mut().insert(ConnectInfo(self.peer));
@@ -137,7 +147,7 @@ async fn health_is_public_and_carries_security_headers() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(header(&resp, "content-security-policy"), Some(CSP));
     assert_eq!(header(&resp, "x-content-type-options"), Some("nosniff"));
-    assert_eq!(header(&resp, "referrer-policy"), Some("no-referrer"));
+    assert_eq!(header(&resp, "referrer-policy"), Some("same-origin"));
     assert_eq!(header(&resp, "cache-control"), Some("no-store"));
     assert_eq!(text(resp).await, "ok");
 }
@@ -261,6 +271,53 @@ async fn state_changing_requests_need_a_matching_origin() {
         assert!(header(&resp, "set-cookie").is_none());
         assert!(header(&resp, "content-security-policy").is_some());
     }
+}
+
+#[tokio::test]
+async fn a_browser_that_sends_origin_null_is_accepted_only_when_it_says_the_request_is_from_this_site()
+ {
+    // What a browser sends with a form post when the referrer policy hides the referrer.
+    let app = app_with(settings());
+    let body = "password=correct+horse";
+    let ok = send(
+        &app,
+        Req::post("/login", body)
+            .origin(Some("null"))
+            .header("sec-fetch-site", "same-origin"),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+    for (origin, site) in [
+        (Some("null"), None),
+        (Some("null"), Some("cross-site")),
+        (Some("null"), Some("same-site")),
+        (None, Some("cross-site")),
+        // An explicit foreign Origin wins over the header.
+        (Some("http://evil.test"), Some("same-origin")),
+    ] {
+        let mut req = Req::post("/login", body).origin(origin);
+        if let Some(site) = site {
+            req = req.header("sec-fetch-site", site);
+        }
+        let resp = send(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{origin:?} {site:?}");
+    }
+    // No Origin at all but the browser says same-origin: accepted.
+    let resp = send(
+        &app,
+        Req::post("/login", body)
+            .origin(None)
+            .header("sec-fetch-site", "same-origin"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn the_referrer_policy_lets_the_browser_send_its_origin_to_this_site_only() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::get("/health")).await;
+    assert_eq!(header(&resp, "referrer-policy"), Some("same-origin"));
 }
 
 #[tokio::test]
@@ -822,6 +879,21 @@ mod runner_routes {
         assert_eq!(v["runners"]["repositories"], 1);
         assert_eq!(v["runners"]["busy"], 0);
         assert!(v["version"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_log_panel_of_a_runner_that_ended_says_so_and_stops_asking() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let mut req = Req::get("/slots/gone/logs").cookie(&cookie);
+        req = req.header("hx-request", "true");
+        let resp = send(&e.app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = text(resp).await;
+        assert!(
+            html.contains("has ended") && !html.contains("hx-get"),
+            "{html}"
+        );
     }
 
     #[tokio::test]

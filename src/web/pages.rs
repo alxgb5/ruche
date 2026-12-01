@@ -331,6 +331,16 @@ pub fn logs_fragment(id: &str, lines: &[String]) -> Markup {
     }
 }
 
+/// The panel of a runner that is gone: no refresh trigger, so the browser stops asking.
+pub fn logs_gone(id: &str) -> Markup {
+    html! {
+        div class="log" {
+            h3 { "Output of " (id) }
+            p class="muted" { "This runner has ended." }
+        }
+    }
+}
+
 pub fn logs_page(id: &str, lines: &[String]) -> Markup {
     layout(
         "Output",

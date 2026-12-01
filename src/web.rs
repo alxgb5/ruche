@@ -122,6 +122,9 @@ type Shared = Arc<AppState>;
 /// Header added by a reverse proxy with the address of its client.
 const FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 
+/// Set by browsers on every request, and not by scripts: where the request comes from.
+const SEC_FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
+
 /// Locks a mutex. After a panic elsewhere the data is still used (it only holds counters and
 /// sessions, never a half-written invariant that matters), so the login throttling can never be
 /// skipped silently.
@@ -220,23 +223,29 @@ async fn guard(request: Request<axum::body::Body>, next: Next) -> Response {
 fn add_security_headers(h: &mut HeaderMap) {
     h.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    h.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // `no-referrer` would make browsers send `Origin: null` with form posts, which the Origin check
+    // refuses; `same-origin` sends the real Origin to this site and nothing to other sites.
+    h.insert(REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     h.entry(CACHE_CONTROL)
         .or_insert(HeaderValue::from_static("no-store"));
 }
 
-/// The `Origin` header must be present and name the same host as the `Host` header.
+/// The `Origin` header must be present and name the same host as the `Host` header. A browser
+/// that sends no usable `Origin` (absent or `null`) but says the request comes from this very
+/// site (`Sec-Fetch-Site: same-origin`, a header scripts cannot set) is accepted too.
 fn same_origin(h: &HeaderMap) -> bool {
-    let (Some(origin), Some(host)) = (
-        h.get(ORIGIN).and_then(|v| v.to_str().ok()),
-        h.get(HOST).and_then(|v| v.to_str().ok()),
-    ) else {
-        return false;
-    };
-    origin
-        .split_once("://")
-        .map(|(_, rest)| rest == host)
-        .unwrap_or(false)
+    let host = h.get(HOST).and_then(|v| v.to_str().ok());
+    let origin = h.get(ORIGIN).and_then(|v| v.to_str().ok());
+    match (origin, host) {
+        (Some(origin), Some(host)) if origin != "null" => origin
+            .split_once("://")
+            .map(|(_, rest)| rest == host)
+            .unwrap_or(false),
+        _ => h
+            .get(SEC_FETCH_SITE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == "same-origin"),
+    }
 }
 
 fn cookie_value(h: &HeaderMap, name: &str) -> Option<String> {
@@ -421,14 +430,19 @@ async fn slot_logs(
         return unauthorized();
     }
     let lines = state.runners.as_ref().and_then(|m| m.slot_lines(&id));
+    let fragment = headers.contains_key("hx-request");
     let Some(lines) = lines else {
+        // A panel left open on a runner that ended: say so once (it stops asking), no error.
+        if fragment {
+            return pages::logs_gone(&id).into_response();
+        }
         return (
             StatusCode::NOT_FOUND,
             pages::message("Not found", "There is no such runner."),
         )
             .into_response();
     };
-    if headers.contains_key("hx-request") {
+    if fragment {
         pages::logs_fragment(&id, &lines).into_response()
     } else {
         pages::logs_page(&id, &lines).into_response()
