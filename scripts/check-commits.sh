@@ -22,7 +22,7 @@ check_range() { # repo-dir base
   if ! git -C "$dir" rev-parse --verify -q "$base" >/dev/null; then
     echo "commit check: base '$base' not found, skipped"; return 0
   fi
-  allowed=$(printf '%s' "${CHECK_COMMIT_IDENTITY:-}" | tr ';' '\n' | sed '/^[[:space:]]*$/d')
+  allowed=$(printf '%s' "${CHECK_COMMIT_IDENTITY:-}" | tr ';' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d')
   if [ -z "$allowed" ]; then echo "commit check: CHECK_COMMIT_IDENTITY not set, the identity rule is skipped"; fi
   while IFS= read -r hash; do
     [ -n "$hash" ] || continue
@@ -71,6 +71,8 @@ Co-authored-by: Someone Named Openbot <x@users.noreply.example.test>"
   expect "a Co-authored-by line is not searched" 0 "$ok"
   expect "no identity set: only the name rule" 0 ""
   expect "several identities, one matches" 0 "Other <o@users.noreply.example.test>;$ok"
+  expect "spaces around the separator are ignored" 0 "Other <o@users.noreply.example.test> ;  $ok  "
+  expect "the matching identity may come first" 0 "$ok; Other <o@users.noreply.example.test>"
   commit "Somebody Else" "else@users.noreply.example.test" "wrong author"
   expect "another author fails" 1 "$ok"
   expect "another author passes when no identity is required" 0 ""
