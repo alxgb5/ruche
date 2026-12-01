@@ -406,6 +406,10 @@ fn build(r: &mut Reader) -> Option<Config> {
         if let Some(p) = &env_file {
             secret.push((vars::ENV_FILE, p.clone()));
         }
+        // The log holds the output of the runners of every slot.
+        if let Some(p) = &log_file {
+            secret.push((vars::LOG_FILE, p.clone()));
+        }
         if let Some(p) = &github.token_file {
             secret.push((vars::GITHUB_TOKEN_FILE, p.clone()));
         }
