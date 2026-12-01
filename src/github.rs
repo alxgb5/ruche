@@ -14,7 +14,8 @@ use reqwest::{StatusCode, redirect};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Page size asked from GitHub: its maximum, to need as few requests as possible.
@@ -62,6 +63,8 @@ pub enum Error {
     UntrustedLink,
     /// The client could not be built from the settings.
     Setup(String),
+    /// No GitHub connection yet (App mode before the sign-in, or after a disconnection).
+    NotConnected,
 }
 
 impl fmt::Display for Error {
@@ -85,6 +88,7 @@ impl fmt::Display for Error {
                 write!(f, "GitHub pointed to an address outside the configured API")
             }
             Error::Setup(m) => write!(f, "cannot set up the GitHub client: {m}"),
+            Error::NotConnected => write!(f, "GitHub is not connected yet"),
         }
     }
 }
@@ -163,8 +167,12 @@ pub struct Client {
     http: reqwest::Client,
     base: String,
     version: String,
-    token: Secret,
-    redactor: Redactor,
+    /// The credential in use; it can change while Ruche runs (a connection made from the UI,
+    /// a refresh). `None` until GitHub is connected.
+    token: RwLock<Option<Secret>>,
+    redactor: RwLock<Redactor>,
+    /// App mode: the repositories come from the installations the user token reaches.
+    installations: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -177,16 +185,63 @@ impl Client {
             .redirect(redirect::Policy::none())
             .build()
             .map_err(|e| Error::Setup(e.without_url().to_string()))?;
-        let mut redactor = Redactor::new();
-        redactor.add(&settings.token);
-        Ok(Client {
+        let client = Client {
             http,
             base: settings.api_url.trim_end_matches('/').to_string(),
             version: settings.api_version,
-            token: settings.token,
-            redactor,
+            token: RwLock::new(None),
+            redactor: RwLock::new(Redactor::new()),
+            installations: AtomicBool::new(false),
             inner: Mutex::new(Inner::default()),
-        })
+        };
+        // An empty token means "not connected yet" (App mode).
+        client.set_token(Some(settings.token).filter(|t| !t.is_empty()));
+        Ok(client)
+    }
+
+    /// Replaces the credential (`None`: disconnected). Its value is added to what error messages
+    /// hide, and cached pages are dropped (they belong to the previous credential).
+    pub fn set_token(&self, token: Option<Secret>) {
+        if let Some(t) = &token {
+            self.redactor
+                .write()
+                .unwrap_or_else(|p| p.into_inner())
+                .add(t);
+        }
+        *self.token.write().unwrap_or_else(|p| p.into_inner()) = token;
+        self.inner().pages.clear();
+    }
+
+    /// True when a credential is set.
+    pub fn is_connected(&self) -> bool {
+        self.token
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
+    /// Lists the repositories of the installations of the App instead of the user's own list.
+    pub fn use_installations(&self) {
+        self.installations.store(true, Ordering::SeqCst);
+    }
+
+    fn redact(&self, text: &str) -> String {
+        self.redactor
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .redact(text)
+    }
+
+    /// The `Authorization` header for the current credential.
+    fn bearer(&self) -> Result<HeaderValue, Error> {
+        let guard = self.token.read().unwrap_or_else(|p| p.into_inner());
+        let token = guard.as_ref().ok_or(Error::NotConnected)?;
+        let mut auth =
+            HeaderValue::from_str(&format!("Bearer {}", token.expose())).map_err(|_| {
+                Error::Setup("the token holds characters not allowed in a header".to_string())
+            })?;
+        auth.set_sensitive(true);
+        Ok(auth)
     }
 
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -195,6 +250,9 @@ impl Client {
 
     /// Every repository the token can see, sorted by name.
     pub async fn list_repos(&self) -> Result<Vec<Repo>, Error> {
+        if self.installations.load(Ordering::SeqCst) {
+            return self.list_installation_repos().await;
+        }
         if let Some(until) = self.inner().blocked_until {
             let now = Instant::now();
             if until > now {
@@ -234,13 +292,81 @@ impl Client {
         }
     }
 
+    /// App mode: every repository of every installation of the App that the user can reach. A
+    /// repository that does not say what the user may do there is offered as manageable: GitHub
+    /// refuses the creation of a runner if the user is not an administrator, and says so.
+    async fn list_installation_repos(&self) -> Result<Vec<Repo>, Error> {
+        #[derive(Deserialize)]
+        struct Installations {
+            installations: Vec<Installation>,
+        }
+        #[derive(Deserialize)]
+        struct Installation {
+            id: u64,
+        }
+        #[derive(Deserialize)]
+        struct Repositories {
+            repositories: Vec<WireRepo>,
+        }
+        let first = format!("{}/user/installations?per_page={PAGE_SIZE}", self.base);
+        let mut ids = Vec::new();
+        for page in self.get_pages::<Installations>(first).await? {
+            ids.extend(page.installations.into_iter().map(|i| i.id));
+        }
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut all = Vec::new();
+        for id in ids {
+            let url = format!(
+                "{}/user/installations/{id}/repositories?per_page={PAGE_SIZE}",
+                self.base
+            );
+            for page in self.get_pages::<Repositories>(url).await? {
+                for w in page.repositories {
+                    let mut repo = Repo::from(w);
+                    repo.admin = true;
+                    if seen.insert(repo.full_name.clone()) {
+                        all.push(repo);
+                    }
+                }
+            }
+        }
+        all.sort_by_key(|r| r.full_name.to_lowercase());
+        Ok(all)
+    }
+
+    /// Every page of a paginated answer, following `Link` headers that stay on the API address.
+    async fn get_pages<T: serde::de::DeserializeOwned>(
+        &self,
+        first: String,
+    ) -> Result<Vec<T>, Error> {
+        let mut url = first;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        loop {
+            if !seen.insert(url.clone()) {
+                return Err(Error::Parse);
+            }
+            let (status, headers, body) = self.call(self.http.get(&url)).await?;
+            if !status.is_success() {
+                return Err(self.failure(status, &body));
+            }
+            out.push(serde_json::from_slice(&body).map_err(|_| Error::Parse)?);
+            let next = headers
+                .get_all(header::LINK)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(next_link);
+            match next {
+                Some(next) if next.starts_with(&format!("{}/", self.base)) => url = next,
+                Some(_) => return Err(Error::UntrustedLink),
+                None => return Ok(out),
+            }
+        }
+    }
+
     async fn get_page(&self, url: &str) -> Result<CachedPage, Error> {
         let cached = self.inner().pages.get(url).cloned();
-        let mut auth =
-            HeaderValue::from_str(&format!("Bearer {}", self.token.expose())).map_err(|_| {
-                Error::Setup("the token holds characters not allowed in a header".to_string())
-            })?;
-        auth.set_sensitive(true);
+        let auth = self.bearer()?;
         let mut request = self
             .http
             .get(url)
@@ -255,7 +381,7 @@ impl Client {
         let response = request
             .send()
             .await
-            .map_err(|e| Error::Network(self.redactor.redact(&e.without_url().to_string())))?;
+            .map_err(|e| Error::Network(self.redact(&e.without_url().to_string())))?;
         let status = response.status();
         let headers = response.headers().clone();
         self.note_rate_limit(&headers, status);
@@ -271,9 +397,10 @@ impl Client {
                     .iter()
                     .filter_map(|v| v.to_str().ok())
                     .find_map(next_link);
-                let body = response.bytes().await.map_err(|e| {
-                    Error::Network(self.redactor.redact(&e.without_url().to_string()))
-                })?;
+                let body = response
+                    .bytes()
+                    .await
+                    .map_err(|e| Error::Network(self.redact(&e.without_url().to_string())))?;
                 let wire: Vec<WireRepo> =
                     serde_json::from_slice(&body).map_err(|_| Error::Parse)?;
                 let page = CachedPage {
@@ -313,25 +440,21 @@ impl Client {
         if let Some(retry_after) = self.blocked_remaining() {
             return Err(Error::RateLimited { retry_after });
         }
-        let mut auth =
-            HeaderValue::from_str(&format!("Bearer {}", self.token.expose())).map_err(|_| {
-                Error::Setup("the token holds characters not allowed in a header".to_string())
-            })?;
-        auth.set_sensitive(true);
+        let auth = self.bearer()?;
         let response = builder
             .header(header::AUTHORIZATION, auth)
             .header(header::ACCEPT, "application/vnd.github+json")
             .header("x-github-api-version", &self.version)
             .send()
             .await
-            .map_err(|e| Error::Network(self.redactor.redact(&e.without_url().to_string())))?;
+            .map_err(|e| Error::Network(self.redact(&e.without_url().to_string())))?;
         let status = response.status();
         let headers = response.headers().clone();
         self.note_rate_limit(&headers, status);
         let body = response
             .bytes()
             .await
-            .map_err(|e| Error::Network(self.redactor.redact(&e.without_url().to_string())))?
+            .map_err(|e| Error::Network(self.redact(&e.without_url().to_string())))?
             .to_vec();
         Ok((status, headers, body))
     }
@@ -358,11 +481,7 @@ impl Client {
         let text = serde_json::from_slice::<Body>(body)
             .map(|b| b.message)
             .unwrap_or_default();
-        self.redactor
-            .redact(&text)
-            .chars()
-            .take(MESSAGE_MAX_CHARS)
-            .collect()
+        self.redact(&text).chars().take(MESSAGE_MAX_CHARS).collect()
     }
 
     fn repo_url(&self, repo: &str, tail: &str) -> Result<String, Error> {
@@ -564,7 +683,7 @@ impl Client {
                 .unwrap_or_default(),
             Err(_) => String::new(),
         };
-        let clean = self.redactor.redact(&text);
+        let clean = self.redact(&text);
         clean.chars().take(MESSAGE_MAX_CHARS).collect()
     }
 }

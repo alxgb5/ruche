@@ -44,7 +44,8 @@ enum Sink {
 
 struct Logger {
     level: Level,
-    redactor: Redactor,
+    /// What the log hides. Grows while Ruche runs: tokens obtained from GitHub are added.
+    redactor: Mutex<Redactor>,
     sink: Mutex<Sink>,
 }
 
@@ -62,10 +63,21 @@ pub fn init(level: Level, file: Option<&Path>, redactor: Redactor) -> std::io::R
     Ok(LOGGER
         .set(Logger {
             level,
-            redactor,
+            redactor: Mutex::new(redactor),
             sink: Mutex::new(sink),
         })
         .is_ok())
+}
+
+/// Adds a secret learned while running (a token) to what every log line hides.
+pub fn register_secret(secret: &crate::secret::Secret) {
+    if let Some(logger) = LOGGER.get() {
+        logger
+            .redactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .add(secret);
+    }
 }
 
 /// Formats seconds since the Unix epoch as an UTC timestamp.
@@ -103,7 +115,11 @@ pub fn log(level: Level, args: fmt::Arguments<'_>) {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let text = logger.redactor.redact(&args.to_string());
+    let text = logger
+        .redactor
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .redact(&args.to_string());
     let line = format!("{} {} {}\n", format_timestamp(now), level.label(), text);
     if let Ok(mut sink) = logger.sink.lock() {
         let _ = match &mut *sink {
