@@ -81,8 +81,38 @@ pub struct Runner {
     pub auto_update: Option<AutoUpdate>,
 }
 
+/// How Ruche gets its GitHub credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GithubAuth {
+    /// A token given by the operator (`RUCHE_GITHUB_TOKEN`).
+    Token,
+    /// A GitHub App connected from the web UI.
+    App,
+}
+
+/// An App given by the operator instead of created from the UI.
+#[derive(Clone, Debug)]
+pub struct EnvApp {
+    pub client_id: String,
+    pub slug: String,
+    pub client_secret: Secret,
+    pub client_secret_file: Option<PathBuf>,
+}
+
+/// Settings of the connection made from the UI (`GithubAuth::App`).
+#[derive(Clone, Debug)]
+pub struct AppAuth {
+    /// Address at which the administrator's browser reaches this Ruche.
+    pub public_url: String,
+    /// Key of the encrypted store; when unset Ruche creates one in the data directory.
+    pub key_file: Option<PathBuf>,
+    pub env_app: Option<EnvApp>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Github {
+    pub auth: Option<GithubAuth>,
+    pub app: Option<AppAuth>,
     pub api_url: Option<String>,
     pub web_url: Option<String>,
     pub api_version: Option<String>,
@@ -173,6 +203,9 @@ impl Config {
         let mut r = Redactor::new();
         if let Some(t) = &self.github.token {
             r.add(t);
+        }
+        if let Some(app) = self.github.app.as_ref().and_then(|a| a.env_app.as_ref()) {
+            r.add(&app.client_secret);
         }
         if let Some(ui) = &self.ui {
             r.add(&ui.password);
@@ -394,7 +427,7 @@ fn build(r: &mut Reader) -> Option<Config> {
     let auto_update = build_auto_update(r);
 
     // GitHub
-    let github = build_github(r, jit, api_use);
+    let github = build_github(r, jit, api_use, ui_on);
 
     // Sandbox
     let sandbox = build_sandbox(r);
@@ -423,6 +456,18 @@ fn build(r: &mut Reader) -> Option<Config> {
         }
         if let Some(p) = ui.as_ref().and_then(|u| u.password_file.clone()) {
             secret.push((vars::UI_PASSWORD_FILE, p));
+        }
+        if let Some(app) = &github.app {
+            if let Some(p) = &app.key_file {
+                secret.push((vars::TOKEN_STORE_KEY_FILE, p.clone()));
+            }
+            if let Some(p) = app
+                .env_app
+                .as_ref()
+                .and_then(|a| a.client_secret_file.clone())
+            {
+                secret.push((vars::GITHUB_APP_CLIENT_SECRET_FILE, p));
+            }
         }
         let mut writable = secret.clone();
         if let Some(p) = &runner_dir {
@@ -569,22 +614,48 @@ fn check_secure_url(r: &mut Reader, name: &str, value: &str) {
     }
 }
 
-fn build_github(r: &mut Reader, jit: bool, api_use: bool) -> Github {
+fn build_github(r: &mut Reader, jit: bool, api_use: bool, ui_on: bool) -> Github {
     let why_api = "in jit mode or when the UI is on";
     let api_url = r.text(vars::GITHUB_API_URL, Need::When(api_use, why_api));
     if let Some(u) = &api_url {
         check_url(r, vars::GITHUB_API_URL, u);
         check_secure_url(r, vars::GITHUB_API_URL, u);
     }
-    let web_url = r.text(vars::GITHUB_WEB_URL, Need::Optional);
+    let auth = r.choice(
+        vars::GITHUB_AUTH,
+        Need::When(api_use, why_api),
+        &[("token", GithubAuth::Token), ("app", GithubAuth::App)],
+    );
+    let app_mode = auth == Some(GithubAuth::App);
+    let token_mode = auth == Some(GithubAuth::Token);
+    if app_mode && !ui_on {
+        r.error(
+            vars::GITHUB_AUTH,
+            "app needs the web UI (set RUCHE_BIND_ADDR): the connection is made there",
+        );
+    }
+    let web_url = r.text(
+        vars::GITHUB_WEB_URL,
+        Need::When(app_mode, "when GitHub is connected from the UI"),
+    );
     if let Some(u) = &web_url {
         check_url(r, vars::GITHUB_WEB_URL, u);
+        if app_mode {
+            check_secure_url(r, vars::GITHUB_WEB_URL, u);
+        }
     }
+    let app = if app_mode { build_app_auth(r) } else { None };
     let api_version = r.text(vars::GITHUB_API_VERSION, Need::When(api_use, why_api));
+    if app_mode && (r.is_set(vars::GITHUB_TOKEN) || r.is_set(vars::GITHUB_TOKEN_FILE)) {
+        r.error(
+            vars::GITHUB_TOKEN,
+            "not used when RUCHE_GITHUB_AUTH is app (the token comes from the connection made in the UI)",
+        );
+    }
     let (token, token_file) = match r.secret(
         vars::GITHUB_TOKEN,
         vars::GITHUB_TOKEN_FILE,
-        Need::When(api_use, why_api),
+        Need::When(token_mode, "when RUCHE_GITHUB_AUTH is token"),
     ) {
         Some((s, f)) => (Some(s), f),
         None => (None, None),
@@ -605,6 +676,8 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool) -> Github {
         .uint(vars::MAX_CONCURRENT_JOBS, Need::When(jit, why_jit), 1)
         .and_then(|n| u32::try_from(n).ok());
     Github {
+        auth,
+        app,
         api_url,
         web_url,
         api_version,
@@ -618,6 +691,73 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool) -> Github {
         idle_runners,
         max_concurrent_jobs,
     }
+}
+
+/// The address at which the browser reaches Ruche: `https`, or `http` for a loopback address, with
+/// no path (the return addresses are added to it).
+fn check_public_url(r: &mut Reader, name: &str, value: &str) {
+    let Some((scheme, rest)) = value.split_once("://") else {
+        r.error(name, "must look like https://host[:port]");
+        return;
+    };
+    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
+        r.error(
+            name,
+            "must be an address with no path, like https://host[:port]",
+        );
+        return;
+    }
+    let host = match rest.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or(""),
+        None => rest.rsplit_once(':').map_or(rest, |(h, _)| h),
+    };
+    let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !(scheme == "https" || (scheme == "http" && loopback)) {
+        r.error(
+            name,
+            "must be https (http is only accepted for a loopback address): secrets are typed and sent through it",
+        );
+    }
+}
+
+fn build_app_auth(r: &mut Reader) -> Option<AppAuth> {
+    let why = "when GitHub is connected from the UI";
+    let public_url = r.text(vars::PUBLIC_URL, Need::When(true, why));
+    if let Some(u) = &public_url {
+        check_public_url(r, vars::PUBLIC_URL, u);
+    }
+    let key_file = r.existing_file(vars::TOKEN_STORE_KEY_FILE, Need::Optional);
+    // An App made by hand: its identity is given whole or not at all.
+    let id = r.text(vars::GITHUB_APP_CLIENT_ID, Need::Optional);
+    let slug = r.text(vars::GITHUB_APP_SLUG, Need::Optional);
+    let secret = r.secret(
+        vars::GITHUB_APP_CLIENT_SECRET,
+        vars::GITHUB_APP_CLIENT_SECRET_FILE,
+        Need::Optional,
+    );
+    let given = [id.is_some(), slug.is_some(), secret.is_some()];
+    let env_app = if given.iter().all(|g| *g) {
+        let (client_secret, client_secret_file) = secret?;
+        Some(EnvApp {
+            client_id: id?,
+            slug: slug?,
+            client_secret,
+            client_secret_file,
+        })
+    } else {
+        if given.iter().any(|g| *g) {
+            r.error(
+                vars::GITHUB_APP_CLIENT_ID,
+                "an App made by hand needs RUCHE_GITHUB_APP_CLIENT_ID, RUCHE_GITHUB_APP_SLUG and RUCHE_GITHUB_APP_CLIENT_SECRET (or _FILE) together",
+            );
+        }
+        None
+    };
+    Some(AppAuth {
+        public_url: public_url?,
+        key_file,
+        env_app,
+    })
 }
 
 fn build_repos(r: &mut Reader) -> Vec<RepoName> {

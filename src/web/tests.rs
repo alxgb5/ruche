@@ -1337,3 +1337,374 @@ mod reload_routes {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
     }
 }
+
+mod github_routes {
+    use super::*;
+    use crate::ghauth::{self, Auth};
+    use crate::github::{Client, Settings as GithubSettings};
+    use crate::secret::Secret;
+    use crate::testutil::{MockResponse, MockServer, TempDir};
+    use crate::vault::{Key, Vault};
+    use std::time::Duration;
+
+    const PUBLIC: &str = "https://ruche.example.test";
+
+    struct Env {
+        _t: TempDir,
+        server: MockServer,
+        auth: Arc<Auth>,
+        client: Arc<Client>,
+        app: Router,
+    }
+
+    fn json(status: u16, v: serde_json::Value) -> MockResponse {
+        MockResponse::json(status, &v.to_string())
+    }
+
+    async fn env() -> Env {
+        let t = TempDir::new();
+        let server = MockServer::start(|r| {
+            let line = r.request_line.as_str();
+            if line.starts_with("POST /app-manifests/good-code/conversions") {
+                json(201, serde_json::json!({
+                    "slug": "my-ruche", "client_id": "Iv1.fakeid", "client_secret": "fake-client-secret",
+                    "webhook_secret": "fake-webhook", "pem": "fake-pem"
+                }))
+            } else if line.starts_with("POST /login/oauth/access_token") {
+                let body: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+                if body["code"] == "good" {
+                    json(200, serde_json::json!({"access_token": "access-secret-0", "expires_in": 3600, "refresh_token": "refresh-secret-0", "refresh_token_expires_in": 100000}))
+                } else {
+                    json(200, serde_json::json!({"error": "bad_verification_code"}))
+                }
+            } else if line.starts_with("GET /user ") {
+                json(200, serde_json::json!({"login": "octocat"}))
+            } else if line.starts_with("GET /user/installations/7/repositories") {
+                json(200, serde_json::json!({"repositories": [
+                    {"full_name": "octo/app-one", "private": true, "permissions": {"admin": true}}]}))
+            } else if line.starts_with("GET /user/installations") {
+                json(200, serde_json::json!({"installations": [{"id": 7}]}))
+            } else {
+                json(404, serde_json::json!({"message": "Not Found"}))
+            }
+        })
+        .await;
+        let client = Arc::new(
+            Client::new(GithubSettings {
+                api_url: server.url(),
+                api_version: "2022-11-28".to_string(),
+                token: Secret::new(String::new()),
+                timeout: Duration::from_secs(5),
+                user_agent: "ruche-test/0".to_string(),
+            })
+            .unwrap(),
+        );
+        client.use_installations();
+        let (key, _) = Key::load_or_create(&t.path().join("key")).unwrap();
+        let auth = Auth::open(
+            ghauth::Settings {
+                web_url: server.url(),
+                api_url: server.url(),
+                public_url: PUBLIC.to_string(),
+                flow_ttl: Duration::from_secs(600),
+                timeout: Duration::from_secs(5),
+                user_agent: "ruche-test/0".to_string(),
+                env_app: None,
+            },
+            Vault::new(t.path().join("vault.bin"), key),
+            Some(client.clone()),
+        )
+        .unwrap();
+        let repos = Arc::new(RepoCache::new(client.clone(), Duration::from_secs(3600)));
+        let state = AppState::with_auth(settings(), Some(repos), None, None, Some(auth.clone()));
+        Env {
+            _t: t,
+            server,
+            auth,
+            client,
+            app: router(state),
+        }
+    }
+
+    async fn dashboard(e: &Env, cookie: &str) -> String {
+        text(send(&e.app, Req::get("/").cookie(cookie)).await).await
+    }
+
+    fn state_in(html: &str) -> String {
+        let at = html.find("state=").expect("a state") + 6;
+        html[at..].split(['"', '&']).next().unwrap().to_string()
+    }
+
+    /// Signs in, creates the App through the pages, returns (cookie, csrf).
+    async fn with_app(e: &Env) -> (String, String) {
+        let cookie = login(&e.app).await;
+        let csrf = csrf_in(&dashboard(e, &cookie).await);
+        let page = text(
+            send(
+                &e.app,
+                Req::post(
+                    "/github/app/new",
+                    &format!("csrf={csrf}&name=Ruche+Test&org="),
+                )
+                .cookie(&cookie),
+            )
+            .await,
+        )
+        .await;
+        let state = state_in(&page);
+        let back = format!("/github/app/callback?code=good-code&state={state}");
+        let resp = send(&e.app, Req::get(Box::leak(back.into_boxed_str()))).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "no cookie needed on the return"
+        );
+        (cookie, csrf)
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_offers_to_create_the_app_first() {
+        let e = env().await;
+        let cookie = login(&e.app).await;
+        let html = dashboard(&e, &cookie).await;
+        assert!(
+            html.contains("Create my GitHub App") && html.contains("name=\"name\""),
+            "{html}"
+        );
+        assert!(!html.contains("Connect GitHub</button>"));
+    }
+
+    #[tokio::test]
+    async fn the_manifest_page_may_post_to_github_only_and_only_that_page() {
+        let e = env().await;
+        let cookie = login(&e.app).await;
+        let csrf = csrf_in(&dashboard(&e, &cookie).await);
+        let resp = send(
+            &e.app,
+            Req::post(
+                "/github/app/new",
+                &format!("csrf={csrf}&name=Ruche+Test&org=my-org"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let csp = header(&resp, "content-security-policy")
+            .unwrap()
+            .to_string();
+        assert!(
+            csp.contains(&format!("form-action 'self' {}", e.server.url())),
+            "{csp}"
+        );
+        assert!(
+            csp.contains("default-src 'self'"),
+            "the rest of the policy is kept: {csp}"
+        );
+        let html = text(resp).await;
+        assert!(
+            html.contains("/organizations/my-org/settings/apps/new?state="),
+            "{html}"
+        );
+        assert!(html.contains("name=\"manifest\""));
+        assert!(
+            html.contains("&quot;administration&quot;:&quot;write&quot;"),
+            "the permissions are shown in the manifest"
+        );
+        // Every other page keeps the plain policy.
+        let other = send(&e.app, Req::get("/health")).await;
+        assert!(
+            header(&other, "content-security-policy")
+                .unwrap()
+                .contains("form-action 'self';")
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_the_app_needs_a_session_and_the_token() {
+        let e = env().await;
+        let resp = send(&e.app, Req::post("/github/app/new", "csrf=x&name=a&org=")).await;
+        assert!(resp.status().is_redirection());
+        let cookie = login(&e.app).await;
+        let resp = send(
+            &e.app,
+            Req::post("/github/app/new", "csrf=wrong&name=a&org=").cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send(
+            &e.app,
+            Req::post("/github/app/new", "csrf=x&name=a&org=")
+                .origin(Some("http://evil.test"))
+                .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(e.server.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_return_from_github_creates_the_app_without_a_session_cookie() {
+        let e = env().await;
+        let (cookie, _) = with_app(&e).await;
+        let html = dashboard(&e, &cookie).await;
+        assert!(
+            html.contains("my-ruche") && html.contains("Connect GitHub</button>"),
+            "{html}"
+        );
+        assert!(html.contains("/apps/my-ruche/installations/new"));
+        assert!(
+            !html.contains("fake-client-secret")
+                && !html.contains("fake-webhook")
+                && !html.contains("fake-pem")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_return_with_an_unknown_state_is_refused_and_asks_nothing_of_github() {
+        let e = env().await;
+        let resp = send(
+            &e.app,
+            Req::get("/github/app/callback?code=good-code&state=nope"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(text(resp).await.contains("not one this Ruche started"));
+        let resp = send(&e.app, Req::get("/github/callback?code=good&state=nope")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let resp = send(&e.app, Req::get("/github/app/callback")).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(e.server.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn signing_in_redirects_to_github_and_the_return_connects() {
+        let e = env().await;
+        let (cookie, csrf) = with_app(&e).await;
+        // Needs the token.
+        let resp = send(
+            &e.app,
+            Req::post("/github/connect", "csrf=wrong").cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send(
+            &e.app,
+            Req::post("/github/connect", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let to = header(&resp, "location").unwrap().to_string();
+        assert!(
+            to.starts_with(&format!(
+                "{}/login/oauth/authorize?client_id=Iv1.fakeid",
+                e.server.url()
+            )),
+            "{to}"
+        );
+        let back = format!("/github/callback?code=good&state={}", state_in(&to));
+        let resp = send(&e.app, Req::get(Box::leak(back.into_boxed_str()))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(e.client.is_connected());
+        let html = dashboard(&e, &cookie).await;
+        assert!(
+            html.contains("octocat") && html.contains("Disconnect GitHub"),
+            "{html}"
+        );
+        assert!(
+            html.contains("octo/app-one"),
+            "the repositories of the installation are listed"
+        );
+        for secret in ["access-secret-0", "refresh-secret-0", "fake-client-secret"] {
+            assert!(!html.contains(secret), "{secret} must never be in a page");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_on_githubs_page_is_shown_as_a_short_code() {
+        let e = env().await;
+        let resp = send(&e.app, Req::get("/github/callback?error=access_denied")).await;
+        let html = text(resp).await;
+        assert!(html.contains("did not connect (access_denied)"));
+        let resp = send(
+            &e.app,
+            Req::get("/github/callback?error=%3Cscript%3Ealert(1)%3C%2Fscript%3E"),
+        )
+        .await;
+        let html = text(resp).await;
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(!e.client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn disconnecting_and_forgetting_need_the_token_and_clean_up() {
+        let e = env().await;
+        let (cookie, csrf) = with_app(&e).await;
+        let resp = send(
+            &e.app,
+            Req::post("/github/connect", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        let back = format!(
+            "/github/callback?code=good&state={}",
+            state_in(header(&resp, "location").unwrap())
+        );
+        send(&e.app, Req::get(Box::leak(back.into_boxed_str()))).await;
+        assert!(e.client.is_connected());
+        let resp = send(
+            &e.app,
+            Req::post("/github/disconnect", "csrf=wrong").cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(e.client.is_connected());
+        let resp = send(
+            &e.app,
+            Req::post("/github/disconnect", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(!e.client.is_connected() && !e.auth.view().connected);
+        assert!(
+            dashboard(&e, &cookie)
+                .await
+                .contains("Connect GitHub</button>")
+        );
+        let resp = send(
+            &e.app,
+            Req::post("/github/app/forget", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(
+            dashboard(&e, &cookie)
+                .await
+                .contains("Create my GitHub App")
+        );
+    }
+
+    #[tokio::test]
+    async fn without_the_ui_connection_the_routes_say_so() {
+        let app = app_with(settings());
+        let cookie = login(&app).await;
+        let csrf = csrf_in(&text(send(&app, Req::get("/").cookie(&cookie)).await).await);
+        for uri in [
+            "/github/connect",
+            "/github/disconnect",
+            "/github/app/forget",
+        ] {
+            let resp = send(
+                &app,
+                Req::post(uri, &format!("csrf={csrf}")).cookie(&cookie),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{uri}");
+        }
+        let resp = send(&app, Req::get("/github/callback?code=a&state=b")).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        assert!(
+            !html.contains("Create my GitHub App"),
+            "no panel in token mode"
+        );
+    }
+}

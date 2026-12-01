@@ -282,6 +282,15 @@ impl Auth {
         }
     }
 
+    /// `scheme://host[:port]` of GitHub's web site: the one place a form may be posted to.
+    pub fn web_origin(&self) -> String {
+        let web = self.web();
+        match web.split_once("://") {
+            Some((scheme, rest)) => format!("{scheme}://{}", rest.split('/').next().unwrap_or("")),
+            None => web.to_string(),
+        }
+    }
+
     pub fn view(&self) -> View {
         let inner = lock(&self.inner);
         let slug = inner.app.as_ref().map(|a| a.slug.clone());
