@@ -656,7 +656,12 @@ mod runner_routes {
 
     /// A manager that never starts a process (no idle runner wanted, no queued job).
     async fn env(refresh: Option<Duration>) -> Env {
+        env_in(refresh, false).await
+    }
+
+    async fn env_in(refresh: Option<Duration>, persistent: bool) -> Env {
         let t = TempDir::new();
+        t.file("runner/.runner", "{}");
         let server = MockServer::start(|r| {
             if r.request_line.starts_with("GET /user/repos") {
                 MockResponse::json(200, REPOS)
@@ -683,6 +688,7 @@ mod runner_routes {
         let runner_dir = t.dir("runner");
         t.file("runner/bin/Runner.Listener", "#!/bin/sh\n");
         let settings_for_runners = RunnerSettings {
+            persistent,
             data_dir: t.dir("data"),
             runner_dir,
             entrypoint: PathBuf::from("bin/Runner.Listener"),
@@ -723,7 +729,7 @@ mod runner_routes {
             },
             host_env: HashMap::new(),
         };
-        let manager = Manager::start(settings_for_runners, client, repos.clone())
+        let manager = Manager::start(settings_for_runners, Some(client), Some(repos.clone()))
             .await
             .unwrap();
         let mut s = settings();
@@ -739,6 +745,24 @@ mod runner_routes {
 
     async fn dashboard(e: &Env, cookie: &str) -> String {
         text(send(&e.app, Req::get("/").cookie(cookie)).await).await
+    }
+
+    #[tokio::test]
+    async fn persistent_mode_shows_the_one_runner_and_refuses_connections() {
+        let e = env_in(None, true).await;
+        let cookie = login(&e.app).await;
+        let html = dashboard(&e, &cookie).await;
+        let csrf = csrf_in(&html);
+        assert!(html.contains("<h2>Runner</h2>"), "{html}");
+        assert!(html.contains("not managed in this mode"));
+        assert!(!html.contains("/connect\"") && !html.contains("/disconnect\""));
+        let refused = send(
+            &e.app,
+            Req::post("/repos/o/r/connect", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert!(!e.manager.is_connected("o/r"));
     }
 
     #[tokio::test]
@@ -888,6 +912,7 @@ mod reload_routes {
             e.insert(k.to_string(), v);
         }
         t.file("runner/run.sh", "");
+        t.file("runner/.runner", "{}");
         e
     }
 

@@ -15,7 +15,9 @@ cleanup() { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/nu
 trap cleanup EXIT
 
 mkdir -p "$work/runner" "$work/data"
-: > "$work/runner/run.sh"
+: > "$work/runner/.runner"
+# A stand-in for the runner: it stays up until it is stopped, like the real one.
+printf '#!/bin/bash\nexec tail -f /dev/null\n' > "$work/runner/run.sh"; chmod +x "$work/runner/run.sh"
 umask 077
 printf 'password-for-the-check\n' > "$work/ui-password"
 printf 'not-a-real-token\n' > "$work/token"
