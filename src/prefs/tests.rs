@@ -148,3 +148,16 @@ fn live_and_restart_variables_are_told_apart() {
     assert!(!applies_live(vars::LOG_LEVEL));
     assert!(!applies_live(vars::RUNNER_AUTO_UPDATE));
 }
+
+#[test]
+fn the_help_texts_are_plain_text() {
+    // The page shows them as they are: no markup characters to look wrong on screen.
+    for f in FIELDS {
+        assert!(!f.help.contains('`') && !f.label.contains('`'), "{}", f.var);
+    }
+    let labels = FIELDS
+        .iter()
+        .find(|f| f.var == vars::RUNNER_LABELS)
+        .unwrap();
+    assert!(labels.help.contains("GitHub's own runners"));
+}

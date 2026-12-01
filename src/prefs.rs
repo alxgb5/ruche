@@ -56,7 +56,7 @@ pub const FIELDS: &[Field] = &[
         var: vars::RUNNER_LABELS,
         group: GROUP_RUNNERS,
         label: "Labels",
-        help: "Comma-separated labels of the runners (what `runs-on` asks for).",
+        help: "Comma-separated labels of the runners (what runs-on asks for). Do not take the labels of GitHub's own runners (ubuntu-latest and the like): a job meant for those would run here.",
         kind: Kind::Text,
     },
     Field {
@@ -98,7 +98,7 @@ pub const FIELDS: &[Field] = &[
         var: vars::CPU_CORES,
         group: GROUP_LIMITS,
         label: "CPU cores",
-        help: "Cores the runners may use, for example `2,3`. Empty: all.",
+        help: "Cores the runners may use, for example 2,3. Empty: all.",
         kind: Kind::Text,
     },
     Field {
@@ -112,7 +112,7 @@ pub const FIELDS: &[Field] = &[
         var: vars::IO_PRIORITY,
         group: GROUP_LIMITS,
         label: "Disk priority",
-        help: "`idle` or `best-effort:<0-7>`. Empty: unchanged.",
+        help: "idle, or best-effort:<0-7>. Empty: unchanged.",
         kind: Kind::Text,
     },
     Field {
