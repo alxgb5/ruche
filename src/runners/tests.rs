@@ -1196,3 +1196,45 @@ async fn the_memory_guard_pauses_the_persistent_runners_job_and_never_its_listen
     f.manager.watchdog_tick(2500, &proc_view.snapshot());
     wait_state(worker, 'S').await;
 }
+
+#[tokio::test]
+async fn the_memory_guard_leaves_the_job_of_a_slot_that_is_being_stopped_alone() {
+    let f = guard_fixture(|_, _| {}).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("an idle slot", || slots_of(&f, Phase::Idle).len() == 1).await;
+    let view = slots_of(&f, Phase::Idle).remove(0);
+    let slot = view.pid.unwrap();
+    let proc_view = Proc::new(Path::new("/proc"));
+    let mut worker = 0;
+    for _ in 0..200 {
+        if let Some(w) =
+            procfs::worker_targets(&proc_view.snapshot(), &[slot], "fake-worker").first()
+        {
+            worker = *w;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(worker != 0);
+    // The slot is marked as stopping (without starting its stop, to look at the guard alone).
+    lock(&f.manager.inner)
+        .slots
+        .get_mut(&view.id)
+        .unwrap()
+        .phase = Phase::Stopping;
+    f.manager.watchdog_tick(100, &proc_view.snapshot());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_ne!(
+        state_of(worker),
+        Some('T'),
+        "a job of a stopping slot is not paused"
+    );
+    // Back to normal: the same pressure pauses it.
+    lock(&f.manager.inner)
+        .slots
+        .get_mut(&view.id)
+        .unwrap()
+        .phase = Phase::Idle;
+    f.manager.watchdog_tick(100, &proc_view.snapshot());
+    wait_state(worker, 'T').await;
+}
