@@ -3,7 +3,7 @@
 use crate::config::Mode;
 use crate::github::Repo;
 use crate::repos::View;
-use crate::runners::RepoView;
+use crate::runners::{RepoView, WatchView};
 use maud::{DOCTYPE, Markup, html};
 use std::time::Duration;
 
@@ -51,6 +51,7 @@ pub fn dashboard(
     refresh: Option<Duration>,
     repos: Option<&View>,
     runners: Option<&[RepoView]>,
+    watch: Option<&WatchView>,
 ) -> Markup {
     let mode_label = match mode {
         Mode::Persistent => "persistent",
@@ -62,6 +63,7 @@ pub fn dashboard(
         html! {
             header {
                 h1 { "Ruche" }
+                a href="/config" { "Configuration" }
                 form method="post" action="/logout" {
                     input type="hidden" name="csrf" value=(csrf);
                     button type="submit" { "Sign out" }
@@ -69,6 +71,15 @@ pub fn dashboard(
             }
             main {
                 p class="muted" { "Version " (env!("CARGO_PKG_VERSION")) ", mode " (mode_label) "." }
+                @if let Some(w) = watch.filter(|w| w.paused) {
+                    p class="notice" role="alert" {
+                        "Jobs are paused: low free memory"
+                        @if let (Some(now), Some(low)) = (w.available_mb, w.low_mb) {
+                            " (" (now) " MB free, under " (low) " MB)"
+                        }
+                        "."
+                    }
+                }
                 (repo_section(csrf, repos, runners))
             }
         },
@@ -169,6 +180,44 @@ fn age(d: Duration) -> String {
         60..=3599 => format!("{} min", secs / 60),
         _ => format!("{} h", secs / 3600),
     }
+}
+
+/// The effective configuration as text, and the reload button.
+pub fn config(csrf: &str, text: &str) -> Markup {
+    layout(
+        "Configuration",
+        None,
+        html! {
+            header {
+                h1 { "Configuration" }
+                a href="/" { "Back" }
+            }
+            main {
+                p class="muted" { "Secrets are never shown. The process environment cannot change while Ruche runs; the env file can be read again." }
+                pre { (text) }
+                form method="post" action="/reload" {
+                    input type="hidden" name="csrf" value=(csrf);
+                    button type="submit" { "Reload" }
+                }
+            }
+        },
+    )
+}
+
+/// A page that lists problems (each names a variable, never a value).
+pub fn problems(title: &str, intro: &str, lines: &[String]) -> Markup {
+    layout(
+        title,
+        None,
+        html! {
+            main {
+                h1 { (title) }
+                p { (intro) }
+                ul { @for l in lines { li { (l) } } }
+                p { a href="/config" { "Back to the configuration" } }
+            }
+        },
+    )
 }
 
 pub fn message(title: &str, text: &str) -> Markup {

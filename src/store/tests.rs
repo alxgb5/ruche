@@ -83,6 +83,35 @@ fn failed_write_leaves_the_old_state() {
 }
 
 #[test]
+fn a_second_instance_cannot_take_the_same_data_directory() {
+    let t = TempDir::new();
+    let first = lock_instance(t.path()).unwrap();
+    assert!(first.is_some());
+    assert!(
+        lock_instance(t.path()).unwrap().is_none(),
+        "refused while the first holds it"
+    );
+    let other = TempDir::new();
+    assert!(
+        lock_instance(other.path()).unwrap().is_some(),
+        "another data directory is free"
+    );
+    drop(first);
+    assert!(
+        lock_instance(t.path()).unwrap().is_some(),
+        "free again once released"
+    );
+    assert_eq!(
+        fs::metadata(t.path().join(LOCK_NAME))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[test]
 fn state_holds_only_names_and_numbers() {
     let text = serde_json::to_string(&sample()).unwrap();
     for word in ["token", "password", "secret", "jit", "credential"] {

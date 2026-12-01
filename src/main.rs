@@ -1,19 +1,22 @@
 use ruche::config::{self, Config, Loaded, SandboxKind, SandboxNet};
+use ruche::reload::Reloader;
 use ruche::repos::RepoCache;
 use ruche::runners::{self, Manager};
+use ruche::selftest;
 use ruche::web::{self, AppState, Settings};
-use ruche::{log, log_error, log_info, log_warn};
+use ruche::{log, log_debug, log_error, log_info, log_warn};
 use std::os::unix::fs::DirBuilderExt;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "usage: ruche <command>\n\ncommands:\n  check-config  validate the RUCHE_* variables and print them (secrets hidden)\n  run           start Ruche\n";
+const USAGE: &str = "usage: ruche <command>\n\ncommands:\n  check-config  validate the RUCHE_* variables and print them (secrets hidden)\n  run           start Ruche\n  sandbox-exec  run a command in the configured sandbox (to check by hand what a job can do)\n";
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("check-config") => check_config(),
         Some("run") => run(),
+        Some("sandbox-exec") => sandbox_exec(),
         _ => {
             eprint!("{USAGE}");
             ExitCode::from(2)
@@ -61,12 +64,40 @@ fn check_config() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `ruche sandbox-exec <command> [args]`: the command runs in the configured sandbox.
+fn sandbox_exec() -> ExitCode {
+    let command: Vec<String> = std::env::args().skip(2).collect();
+    let loaded = match load() {
+        Ok(l) => l,
+        Err(code) => return code,
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("ruche: cannot start the runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(selftest::exec(&loaded.config, &command)) {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(e) => {
+            eprintln!("ruche: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run() -> ExitCode {
     let loaded = match load() {
         Ok(l) => l,
         Err(code) => return code,
     };
+    let shown = config::describe(&loaded.values);
     let config = loaded.config;
+    let process_env: std::collections::HashMap<String, String> = std::env::vars().collect();
     if let Err(e) = log::init(
         config.core.log_level,
         config.core.log_file.as_deref(),
@@ -83,6 +114,18 @@ fn run() -> ExitCode {
         eprintln!("ruche: cannot create the data directory: {e}");
         return ExitCode::FAILURE;
     }
+    // One Ruche per data directory: a second start (a cron line, a double click) leaves quietly.
+    let _instance_lock = match ruche::store::lock_instance(&config.core.data_dir) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            log_debug!("another Ruche already uses this data directory, leaving");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("ruche: cannot take the lock of the data directory: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     for w in warnings(&config) {
         log_warn!("{w}");
     }
@@ -140,6 +183,12 @@ fn run() -> ExitCode {
                 }
             });
         }
+        if let Some(settings) = &runner_settings {
+            selftest::run(settings)
+                .await
+                .map_err(|e| std::io::Error::other(format!("the sandbox self-test failed: {e}")))?;
+            log_info!("sandbox self-test passed");
+        }
         let manager = match (runner_settings, &client, &repos) {
             (Some(settings), Some(client), Some(repos)) => {
                 let m = Manager::start(settings, client.clone(), repos.clone())
@@ -150,12 +199,23 @@ fn run() -> ExitCode {
             }
             _ => None,
         };
+        // SIGHUP and the "Reload" button read the configuration again.
+        let reloader = Arc::new(Reloader::new(process_env, manager.clone(), shown));
+        if let Ok(mut hangup) = signal(SignalKind::hangup()) {
+            let reloader = reloader.clone();
+            tokio::spawn(async move {
+                while hangup.recv().await.is_some() {
+                    reloader.reload();
+                }
+            });
+        }
         let served = match ui {
             Some(ui) => {
-                let state = AppState::new(
+                let state = AppState::with_reloader(
                     Settings::from_config(&ui, &core),
                     repos.clone(),
                     manager.clone(),
+                    Some(reloader.clone()),
                 );
                 let listener = web::bind(ui.bind).await?;
                 log_info!("web UI listening on {}", listener.local_addr()?);

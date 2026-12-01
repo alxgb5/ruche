@@ -687,6 +687,7 @@ mod runner_routes {
             runner_dir,
             entrypoint: PathBuf::from("bin/Runner.Listener"),
             args: vec![],
+            check_args: vec![],
             name_prefix: "web-".to_string(),
             labels: vec!["self-hosted".to_string()],
             group_id: 1,
@@ -698,6 +699,13 @@ mod runner_routes {
             backoff_max: Duration::from_secs(1),
             http_timeout: Duration::from_secs(5),
             log_lines: 10,
+            limits: crate::proc::Limits::default(),
+            worker_name: None,
+            proc_dir: None,
+            ram: None,
+            watchdog_interval: None,
+            pause_max: None,
+            job_max: None,
             sandbox: Sandbox {
                 kind: SandboxKind::None,
                 bwrap_path: None,
@@ -843,5 +851,122 @@ mod runner_routes {
         let e = env(None).await;
         let cookie = login(&e.app).await;
         assert!(!dashboard(&e, &cookie).await.contains("http-equiv"));
+    }
+}
+
+mod reload_routes {
+    use super::*;
+    use crate::config::{self, Config, vars};
+    use crate::reload::Reloader;
+    use crate::testutil::TempDir;
+    use std::collections::HashMap;
+
+    fn env(t: &TempDir, file: &std::path::Path) -> HashMap<String, String> {
+        let mut e = HashMap::new();
+        for (k, v) in [
+            (vars::DATA_DIR, t.dir("data").to_str().unwrap().to_string()),
+            (vars::MODE, "persistent".to_string()),
+            (vars::SHUTDOWN_GRACE_SECS, "30".to_string()),
+            (vars::RESTART_BACKOFF_MIN_SECS, "2".to_string()),
+            (vars::RESTART_BACKOFF_MAX_SECS, "300".to_string()),
+            (
+                vars::RUNNER_DIR,
+                t.dir("runner").to_str().unwrap().to_string(),
+            ),
+            (vars::RUNNER_ENTRYPOINT, "run.sh".to_string()),
+            (vars::SANDBOX, "none".to_string()),
+            (vars::ENV_FILE, file.to_str().unwrap().to_string()),
+        ] {
+            e.insert(k.to_string(), v);
+        }
+        t.file("runner/run.sh", "");
+        e
+    }
+
+    fn app(t: &TempDir, file: &std::path::Path) -> Router {
+        let e = env(t, file);
+        let shown = config::describe(&Config::load(&e).unwrap().values);
+        let reloader = Arc::new(Reloader::new(e, None, shown));
+        router(AppState::with_reloader(
+            settings(),
+            None,
+            None,
+            Some(reloader),
+        ))
+    }
+
+    #[tokio::test]
+    async fn the_configuration_page_shows_names_and_hides_secrets() {
+        let t = TempDir::new();
+        let file = t.file(
+            "ruche.env",
+            "RUCHE_LOG_LEVEL=info\nRUCHE_GITHUB_TOKEN=tok-hidden-value\n",
+        );
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let app = app(&t, &file);
+        assert_eq!(
+            send(&app, Req::get("/config")).await.status(),
+            StatusCode::SEE_OTHER
+        );
+        let cookie = login(&app).await;
+        let html = text(send(&app, Req::get("/config").cookie(&cookie)).await).await;
+        assert!(html.contains("RUCHE_LOG_LEVEL=info"));
+        assert!(html.contains("RUCHE_GITHUB_TOKEN=set") && !html.contains("tok-hidden-value"));
+    }
+
+    #[tokio::test]
+    async fn reload_needs_the_csrf_token_and_reports_problems_without_values() {
+        let t = TempDir::new();
+        let file = t.file("ruche.env", "RUCHE_LOG_LEVEL=info\n");
+        let app = app(&t, &file);
+        let cookie = login(&app).await;
+        let csrf = csrf_in(&text(send(&app, Req::get("/config").cookie(&cookie)).await).await);
+        let wrong = send(&app, Req::post("/reload", "csrf=wrong").cookie(&cookie)).await;
+        assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+
+        // A valid change is applied and the page is shown again.
+        std::fs::write(&file, "RUCHE_LOG_LEVEL=debug\n").unwrap();
+        let ok = send(
+            &app,
+            Req::post("/reload", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+        assert!(
+            text(send(&app, Req::get("/config").cookie(&cookie)).await)
+                .await
+                .contains("RUCHE_LOG_LEVEL=debug")
+        );
+
+        // An invalid one is refused: 422, the variable is named, the value is not.
+        std::fs::write(&file, "RUCHE_LOG_LEVEL=typo-that-is-not-a-level\n").unwrap();
+        let bad = send(
+            &app,
+            Req::post("/reload", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = text(bad).await;
+        assert!(html.contains("RUCHE_LOG_LEVEL") && !html.contains("typo-that-is-not-a-level"));
+        assert!(
+            text(send(&app, Req::get("/config").cookie(&cookie)).await)
+                .await
+                .contains("RUCHE_LOG_LEVEL=debug"),
+            "still the running configuration"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_reloader_the_route_says_so() {
+        let app = app_with(settings());
+        let cookie = login(&app).await;
+        let csrf = csrf_in(&text(send(&app, Req::get("/").cookie(&cookie)).await).await);
+        let resp = send(
+            &app,
+            Req::post("/reload", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
     }
 }

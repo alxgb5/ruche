@@ -21,6 +21,9 @@
 #   RUCHE_TEST_SANDBOX_PATH               PATH inside the sandbox (default: the current PATH)
 #   RUCHE_TEST_PASS_ENV                   names of variables to pass to the runner (default: proxies)
 #   RUCHE_TEST_JOB_WAIT_SECS              how long to wait for the workflow run (default 300)
+#   RUCHE_TEST_BIN                        a built ruche to use (default: build the release binary here)
+#   RUCHE_TEST_EXTRA_ENV                  more RUCHE_* settings for Ruche, space separated (limits, memory guard)
+#   RUCHE_TEST_EXPECT_NICE                when set, the runner process must have this niceness (limits check)
 set -euo pipefail
 : "${RUCHE_TEST_GITHUB_API_URL:?}" "${RUCHE_TEST_GITHUB_API_VERSION:?}" "${RUCHE_TEST_GITHUB_TOKEN_SANDBOX_FILE:?}"
 : "${RUCHE_TEST_GITHUB_REPO:?}" "${RUCHE_TEST_RUNNER_DIR:?}" "${RUCHE_TEST_RUNNER_LABEL:?}" "${RUCHE_TEST_WORKFLOW_BRANCH:?}"
@@ -31,8 +34,12 @@ REPO=$RUCHE_TEST_GITHUB_REPO
 API=$RUCHE_TEST_GITHUB_API_URL
 TOKEN_FILE=$RUCHE_TEST_GITHUB_TOKEN_SANDBOX_FILE
 
-cargo build --release -j 2 --quiet
-bin="$PWD/target/release/ruche"
+if [ -n "${RUCHE_TEST_BIN:-}" ]; then
+  bin=$RUCHE_TEST_BIN
+else
+  cargo build --release -j 2 --quiet
+  bin="$PWD/target/release/ruche"
+fi
 work=$(mktemp -d "${TMPDIR:-.}/e2e-connect.XXXXXX")
 pid=""
 fail=0
@@ -63,7 +70,7 @@ start_ruche() {
   local envs=(
     RUCHE_DATA_DIR="$work/data" RUCHE_MODE=jit RUCHE_LOG_LEVEL=info RUCHE_LOG_FILE="$work/ruche.log"
     RUCHE_SHUTDOWN_GRACE_SECS=20 RUCHE_RESTART_BACKOFF_MIN_SECS=2 RUCHE_RESTART_BACKOFF_MAX_SECS=60
-    RUCHE_RUNNER_DIR="$RUCHE_TEST_RUNNER_DIR" RUCHE_RUNNER_ENTRYPOINT=bin/Runner.Listener RUCHE_RUNNER_ARGS=run
+    RUCHE_RUNNER_DIR="$RUCHE_TEST_RUNNER_DIR" RUCHE_RUNNER_ENTRYPOINT=bin/Runner.Listener RUCHE_RUNNER_ARGS=run RUCHE_RUNNER_CHECK_ARGS=--version
     RUCHE_RUNNER_NAME_PREFIX="$prefix" RUCHE_RUNNER_LABELS="self-hosted,Linux,X64,$RUCHE_TEST_RUNNER_LABEL"
     RUCHE_SANDBOX="$SANDBOX" RUCHE_SANDBOX_PATH="${RUCHE_TEST_SANDBOX_PATH:-$PATH}" RUCHE_SANDBOX_PASS_ENV="$pass_env"
     RUCHE_GITHUB_API_URL="$API" RUCHE_GITHUB_API_VERSION="$RUCHE_TEST_GITHUB_API_VERSION"
@@ -73,6 +80,8 @@ start_ruche() {
     RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60
     RUCHE_UI_SSE_KEEPALIVE_SECS=15 RUCHE_LOG_BUFFER_LINES=200
   )
+  # shellcheck disable=SC2206
+  [ -n "${RUCHE_TEST_EXTRA_ENV:-}" ] && envs+=(${RUCHE_TEST_EXTRA_ENV})
   [ -n "${RUCHE_TEST_BWRAP_PATH:-}" ] && envs+=(RUCHE_BWRAP_PATH="$RUCHE_TEST_BWRAP_PATH" RUCHE_SANDBOX_NET=host)
   [ -n "${RUCHE_TEST_SANDBOX_RO_BINDS:-}" ] && envs+=(RUCHE_SANDBOX_RO_BINDS="$RUCHE_TEST_SANDBOX_RO_BINDS")
   [ -n "${RUCHE_TEST_SANDBOX_SYMLINKS:-}" ] && envs+=(RUCHE_SANDBOX_SYMLINKS="$RUCHE_TEST_SANDBOX_SYMLINKS")
@@ -125,6 +134,14 @@ fi
 rss_kb=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status")
 say "A. Ruche's own memory with one idle runner: ${rss_kb} KiB (budget $((${CHECK_RSS_MAX_MB:-30} * 1024)) KiB; the runner process is separate)"
 [ "$rss_kb" -le $((${CHECK_RSS_MAX_MB:-30} * 1024)) ] || bad "A. Ruche uses too much memory"
+if [ -n "${RUCHE_TEST_EXPECT_NICE:-}" ]; then
+  # The listener is a child of Ruche (no sandbox in this run); the limits are inherited by its jobs.
+  child=$(pgrep -P "$pid" | head -1)
+  nice_v=$(awk '{print $19}' "/proc/$child/stat" 2>/dev/null || echo ?)
+  cpus_v=$(awk '/^Cpus_allowed_list:/ {print $2}' "/proc/$child/status" 2>/dev/null || echo ?)
+  say "A. limits on the runner process: nice $nice_v, cpus $cpus_v"
+  [ "$nice_v" = "$RUCHE_TEST_EXPECT_NICE" ] || bad "A. niceness $nice_v instead of $RUCHE_TEST_EXPECT_NICE"
+fi
 status=$(my_runners)
 echo "$status" | grep -q ' online$' && say "A. GitHub sees: $(echo "$status" | sed "s/$prefix/<prefix>/" | tr '\n' ';')" || bad "A. GitHub does not list an online runner: $status"
 
@@ -154,7 +171,7 @@ print(j['id'], j['conclusion'], j.get('runner_name') or '')")
   case "$runner_name" in "$prefix"*) say "B. the job ran on a Ruche runner ($prefix...)";; *) bad "B. the job ran on '$runner_name'";; esac
   loc=$(gh -D - -o /dev/null "$API/repos/$REPO/actions/jobs/$job_id/logs" | tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
   if [ -n "$loc" ]; then
-    curl -sS "$loc" | sed 's/^[0-9T:.Z-]* //' | grep -E 'hello from|JIT_|RUCHE_VARS|ROOT_' | sed 's/^/   job says: /' || true
+    curl -sS "$loc" | sed 's/^[0-9T:.Z-]* //' | grep -E 'hello from|JIT_|RUCHE_VARS|ROOT_|JOB_' | sed 's/^/   job says: /' || true
   fi
 fi
 for _ in $(seq 1 60); do

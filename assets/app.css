@@ -17,3 +17,5 @@ th, td { text-align: left; padding: 0.25rem 0.5rem; border-bottom: 1px solid #88
 .slot.stopping { opacity: 0.6; }
 td form { display: inline; }
 td p.notice { margin: 0.25rem 0; }
+pre { overflow-x: auto; padding: 0.5rem; border: 1px solid #8884; }
+header a { margin-left: auto; margin-right: 1rem; }
