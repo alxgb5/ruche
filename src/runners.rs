@@ -37,14 +37,23 @@ const JIT_ENV: &str = "ACTIONS_RUNNER_INPUT_JITCONFIG";
 /// Lines of the official runner's output that say what it is doing.
 const LINE_LISTENING: &str = "Listening for Jobs";
 const LINE_RUNNING: &str = "Running job:";
+/// The official runner prints this when a job is over (`Job <name> completed with result: <result>`).
+const LINE_DONE: &str = "completed with result:";
 /// Directory of the slots inside the data directory (fixed internal name).
 const SLOTS_DIR: &str = "slots";
+/// Directory of the one runner of `persistent` mode: it is kept between starts (its work
+/// directory holds caches), unlike the slots of just-in-time runners.
+const PERSISTENT_DIR: &str = "persistent";
+/// Name of that runner as slot and as repository key (fixed internal name).
+const PERSISTENT_ID: &str = "persistent";
 /// Longest runner output line kept (the rest is cut).
 const LINE_MAX_CHARS: usize = 2000;
 
 /// What the pool needs from the configuration.
 #[derive(Clone)]
 pub struct Settings {
+    /// `persistent` mode: supervise one runner prepared by hand, no GitHub call to create it.
+    pub persistent: bool,
     pub data_dir: PathBuf,
     pub runner_dir: PathBuf,
     pub entrypoint: PathBuf,
@@ -82,6 +91,11 @@ pub struct Settings {
     pub host_env: HashMap<String, String>,
 }
 
+/// A pool setting: required in just-in-time mode, replaced by an unused value otherwise.
+fn pool<T>(persistent: bool, value: Option<T>, unused: T) -> Option<T> {
+    if persistent { Some(unused) } else { value }
+}
+
 impl Settings {
     /// These settings with the ones that can change while Ruche runs taken from `new`: runner
     /// labels and group, polling period, idle runners, cap, shutdown grace, restart backoff, job
@@ -109,26 +123,35 @@ impl Settings {
 
     /// `None` outside just-in-time mode.
     pub fn from_config(config: &Config, host_env: HashMap<String, String>) -> Option<Settings> {
-        if config.core.mode != Mode::Jit {
-            return None;
-        }
+        let persistent = config.core.mode == Mode::Persistent;
+        // In persistent mode the pool settings do not exist: they take values that are never used
+        // (the check period is the restart backoff, the wait at shutdown is the grace period).
         Some(Settings {
+            persistent,
             data_dir: config.core.data_dir.clone(),
             runner_dir: config.runner.dir.clone(),
             entrypoint: config.runner.entrypoint.clone(),
             args: config.runner.args.clone(),
             check_args: config.runner.check_args.clone(),
             api_url: config.github.api_url.clone(),
-            name_prefix: config.runner.name_prefix.clone()?,
+            name_prefix: pool(persistent, config.runner.name_prefix.clone(), String::new())?,
             labels: config.runner.labels.clone(),
-            group_id: config.github.runner_group_id?,
-            idle: config.github.idle_runners?,
-            max_jobs: config.github.max_concurrent_jobs?,
-            poll_interval: config.github.poll_interval?,
+            group_id: pool(persistent, config.github.runner_group_id, 0)?,
+            idle: pool(persistent, config.github.idle_runners, 0)?,
+            max_jobs: pool(persistent, config.github.max_concurrent_jobs, 1)?,
+            poll_interval: pool(
+                persistent,
+                config.github.poll_interval,
+                config.core.backoff_min,
+            )?,
             grace: config.core.shutdown_grace,
             backoff_min: config.core.backoff_min,
             backoff_max: config.core.backoff_max,
-            http_timeout: config.github.http_timeout?,
+            http_timeout: pool(
+                persistent,
+                config.github.http_timeout,
+                config.core.shutdown_grace,
+            )?,
             log_lines: config.ui.as_ref().map_or(0, |u| u.log_buffer_lines),
             limits: proc::Limits {
                 nice: config.limits.nice,
@@ -179,6 +202,7 @@ impl fmt::Display for Phase {
 struct Slot {
     record: SlotRecord,
     phase: Phase,
+    started: Instant,
     since: Instant,
     ever_idle: bool,
     pid: Option<u32>,
@@ -224,6 +248,16 @@ pub struct SlotView {
     pub pid: Option<u32>,
 }
 
+/// The runner of `persistent` mode as the UI shows it.
+#[derive(Clone, Debug)]
+pub struct PersistentView {
+    /// `None` while it is not running (waiting to be started again).
+    pub phase: Option<Phase>,
+    pub age: Duration,
+    pub error: Option<String>,
+    pub retry_in: Option<Duration>,
+}
+
 /// A connected repository as the UI shows it.
 #[derive(Clone, Debug)]
 pub struct RepoView {
@@ -240,6 +274,8 @@ pub enum ConnectError {
     Archived,
     NotAdmin,
     Closing,
+    /// `persistent` mode supervises one runner, nothing is created per repository.
+    Persistent,
 }
 
 impl fmt::Display for ConnectError {
@@ -251,6 +287,7 @@ impl fmt::Display for ConnectError {
                 "the token owner needs administrator rights on this repository"
             }
             ConnectError::Closing => "Ruche is stopping",
+            ConnectError::Persistent => "runners are not created per repository in persistent mode",
         })
     }
 }
@@ -270,8 +307,9 @@ pub struct DisconnectReport {
 
 pub struct Manager {
     settings: RwLock<Arc<Settings>>,
-    client: Arc<Client>,
-    repos: Arc<RepoCache>,
+    /// GitHub access: absent in persistent mode without a user interface.
+    client: Option<Arc<Client>>,
+    repos: Option<Arc<RepoCache>>,
     store: Store,
     inner: Mutex<Inner>,
     wake: Notify,
@@ -282,6 +320,22 @@ pub struct Manager {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// What an exit code of the official runner means, for the operator.
+fn exit_note(code: i32) -> String {
+    match code {
+        3 | 4 => format!(
+            "the runner exited with code {code}: it wants to update itself, which its read-only directory does not allow; replace the runner directory with a newer official runner and keep its registration files"
+        ),
+        6 => format!(
+            "the runner exited with code {code}: it refreshed its configuration and wants to restart, but the registration files are read-only for it, so the change cannot be saved; if this repeats, run the runner once by hand, outside Ruche, to save it, then start Ruche again"
+        ),
+        7 => format!(
+            "the runner exited with code {code}: its version is no longer accepted by GitHub, replace the runner directory with a newer official runner"
+        ),
+        other => format!("the runner exited with code {other}"),
+    }
 }
 
 fn random_id() -> String {
@@ -322,8 +376,8 @@ impl Manager {
     /// Loads the state, removes what the previous run left, and starts the pool.
     pub async fn start(
         settings: Settings,
-        client: Arc<Client>,
-        repos: Arc<RepoCache>,
+        client: Option<Arc<Client>>,
+        repos: Option<Arc<RepoCache>>,
     ) -> Result<Arc<Manager>, String> {
         let store = Store::new(&settings.data_dir);
         let state = store.load().map_err(|e| e.to_string())?;
@@ -349,9 +403,13 @@ impl Manager {
             closing: AtomicBool::new(false),
             watch,
         });
-        manager.reconcile().await;
-        let pool = manager.clone();
-        tokio::spawn(async move { pool.pool_loop().await });
+        let main_loop = manager.clone();
+        if manager.cfg().persistent {
+            tokio::spawn(async move { main_loop.persistent_loop().await });
+        } else {
+            manager.reconcile().await;
+            tokio::spawn(async move { main_loop.pool_loop().await });
+        }
         if let (Some(dir), Some(every), true) = (
             manager.cfg().proc_dir.clone(),
             manager.cfg().watchdog_interval,
@@ -432,7 +490,10 @@ impl Manager {
     /// Deletes every runner of this instance (name prefix) registered on the repository.
     /// Returns how many were deleted.
     async fn sweep(&self, repo: &str) -> usize {
-        let runners = match self.client.list_runners(repo).await {
+        let Some(client) = &self.client else {
+            return 0;
+        };
+        let runners = match client.list_runners(repo).await {
             Ok(r) => r,
             Err(e) => {
                 log_warn!("cannot list the runners of {repo}: {e}");
@@ -461,8 +522,11 @@ impl Manager {
     }
 
     async fn delete_runner(&self, repo: &str, id: u64) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
         for attempt in 0..2 {
-            match self.client.delete_runner(repo, id).await {
+            match client.delete_runner(repo, id).await {
                 Ok(()) => return true,
                 Err(e) => log_warn!(
                     "cannot delete runner {id} of {repo} (try {}): {e}",
@@ -486,14 +550,12 @@ impl Manager {
     }
 
     async fn retry_pending(&self) {
+        let Some(client) = &self.client else {
+            return;
+        };
         let todo: Vec<PendingCleanup> = lock(&self.inner).state.pending.clone();
         for p in todo {
-            if self
-                .client
-                .delete_runner(&p.repo, p.runner_id)
-                .await
-                .is_ok()
-            {
+            if client.delete_runner(&p.repo, p.runner_id).await.is_ok() {
                 let mut inner = lock(&self.inner);
                 inner.state.pending.retain(|x| *x != p);
                 self.save(&inner);
@@ -506,7 +568,10 @@ impl Manager {
         if self.closing.load(Ordering::SeqCst) {
             return Err(ConnectError::Closing);
         }
-        let known = self.repos.known();
+        if self.cfg().persistent {
+            return Err(ConnectError::Persistent);
+        }
+        let known = self.repos.as_ref().map(|r| r.known()).unwrap_or_default();
         let found = known
             .iter()
             .find(|r| r.full_name == repo)
@@ -533,6 +598,9 @@ impl Manager {
     /// Connects the repositories named in the configuration (no check against GitHub's list: the
     /// operator wrote them on purpose).
     pub fn seed(&self, repos: &[String]) {
+        if self.cfg().persistent {
+            return;
+        }
         let mut inner = lock(&self.inner);
         let mut added = false;
         for repo in repos {
@@ -780,6 +848,126 @@ impl Manager {
         }
     }
 
+    /// Process of the persistent runner while it runs.
+    pub fn persistent_pid(&self) -> Option<u32> {
+        lock(&self.inner)
+            .slots
+            .get(PERSISTENT_ID)
+            .and_then(|s| s.pid)
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.cfg().persistent
+    }
+
+    /// The one runner of `persistent` mode, for the UI.
+    pub fn persistent_view(&self) -> Option<PersistentView> {
+        if !self.cfg().persistent {
+            return None;
+        }
+        let inner = lock(&self.inner);
+        let slot = inner.slots.get(PERSISTENT_ID);
+        let rt = inner.runtime.get(PERSISTENT_ID);
+        Some(PersistentView {
+            phase: slot.map(|s| s.phase),
+            age: slot.map(|s| s.since.elapsed()).unwrap_or_default(),
+            error: rt.and_then(|r| r.last_error.clone()),
+            retry_in: rt
+                .and_then(|r| r.blocked_until)
+                .and_then(|t| t.checked_duration_since(Instant::now())),
+        })
+    }
+
+    /// `persistent` mode: keeps the one runner running. A runner that ends is started again,
+    /// after a delay that grows while it keeps ending quickly.
+    async fn persistent_loop(self: Arc<Self>) {
+        loop {
+            if self.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            self.enforce_job_limit();
+            self.start_persistent_runner();
+            // The check period is the shortest restart delay; a runner that ends wakes the loop.
+            let period = self.cfg().backoff_min;
+            tokio::select! {
+                _ = self.wake.notified() => {}
+                _ = tokio::time::sleep(period) => {}
+            }
+        }
+    }
+
+    fn start_persistent_runner(self: &Arc<Self>) {
+        let stop = Arc::new(Notify::new());
+        {
+            let mut inner = lock(&self.inner);
+            if inner.slots.contains_key(PERSISTENT_ID) {
+                return;
+            }
+            if inner
+                .runtime
+                .get(PERSISTENT_ID)
+                .and_then(|r| r.blocked_until)
+                .is_some_and(|t| t > Instant::now())
+            {
+                return;
+            }
+            let record = SlotRecord {
+                id: PERSISTENT_ID.to_string(),
+                repo: PERSISTENT_ID.to_string(),
+                runner_id: 0,
+                runner_name: String::new(),
+            };
+            inner.slots.insert(
+                PERSISTENT_ID.to_string(),
+                Slot {
+                    record,
+                    phase: Phase::Starting,
+                    started: Instant::now(),
+                    since: Instant::now(),
+                    ever_idle: false,
+                    pid: None,
+                    stop: stop.clone(),
+                    log: VecDeque::new(),
+                },
+            );
+        }
+        if let Err(message) = self.launch(PERSISTENT_ID, None, stop) {
+            lock(&self.inner).slots.remove(PERSISTENT_ID);
+            self.record_failure(PERSISTENT_ID, message);
+        } else {
+            log_info!("persistent runner started");
+        }
+    }
+
+    /// The runner of `persistent` mode ended: nothing to delete on GitHub, nothing to wipe (its
+    /// registration is the operator's, its directories are kept).
+    fn finish_persistent(&self, note: Option<String>) {
+        let (ran, stopping) = {
+            let mut inner = lock(&self.inner);
+            match inner.slots.remove(PERSISTENT_ID) {
+                Some(slot) => (slot.started.elapsed(), slot.phase == Phase::Stopping),
+                None => return,
+            }
+        };
+        if !stopping && !self.closing.load(Ordering::SeqCst) {
+            let message = note.unwrap_or_else(|| "the runner ended".to_string());
+            let cfg = self.cfg();
+            if ran >= cfg.backoff_max {
+                // It ran for a long time: not a loop of failures, a short pause is enough.
+                let mut inner = lock(&self.inner);
+                let rt = inner.runtime.entry(PERSISTENT_ID.to_string()).or_default();
+                rt.failures = 0;
+                rt.blocked_until = Some(Instant::now() + cfg.backoff_min);
+                rt.last_error = Some(message.clone());
+                log_warn!("the persistent runner ended: {message}");
+            } else {
+                self.record_failure(PERSISTENT_ID, message);
+            }
+        }
+        self.changed.notify_waiters();
+        self.wake.notify_one();
+    }
+
     /// Connected repositories with their slots, for the UI.
     pub fn overview(&self) -> Vec<RepoView> {
         let inner = lock(&self.inner);
@@ -871,12 +1059,15 @@ impl Manager {
                 .count();
             (supply as u32, inner.slots.len() as u32)
         };
-        let queued = match self.client.queued_jobs(repo, &self.cfg().labels).await {
-            Ok(n) => n,
-            Err(e) => {
-                log_debug!("cannot read the queue of {repo}: {e}");
-                0
-            }
+        let queued = match &self.client {
+            Some(c) => match c.queued_jobs(repo, &self.cfg().labels).await {
+                Ok(n) => n,
+                Err(e) => {
+                    log_debug!("cannot read the queue of {repo}: {e}");
+                    0
+                }
+            },
+            None => 0,
         };
         let wanted = self.cfg().idle.max(queued).saturating_sub(supply);
         let room = self.cfg().max_jobs.saturating_sub(total);
@@ -891,8 +1082,11 @@ impl Manager {
     async fn spawn_slot(self: &Arc<Self>, repo: &str) -> bool {
         let id = random_id();
         let name = format!("{}{id}", self.cfg().name_prefix);
-        let jit = match self
-            .client
+        let Some(client) = self.client.clone() else {
+            self.record_failure(repo, "GitHub access is not configured".to_string());
+            return false;
+        };
+        let jit = match client
             .generate_jit(repo, &name, &self.cfg().labels, self.cfg().group_id)
             .await
         {
@@ -918,6 +1112,7 @@ impl Manager {
                 Slot {
                     record,
                     phase: Phase::Starting,
+                    started: Instant::now(),
                     since: Instant::now(),
                     ever_idle: false,
                     pid: None,
@@ -927,7 +1122,7 @@ impl Manager {
             );
             self.save(&inner);
         }
-        match self.launch(&id, &jit.config, stop) {
+        match self.launch(&id, Some(&jit.config), stop) {
             Ok(()) => true,
             Err(message) => {
                 self.finish_slot(&id, Some(message)).await;
@@ -940,16 +1135,28 @@ impl Manager {
     fn launch(
         self: &Arc<Self>,
         id: &str,
-        config: &Secret,
+        config: Option<&Secret>,
         stop: Arc<Notify>,
     ) -> Result<(), String> {
         let cfg = self.cfg();
         let s = &*cfg;
-        let dirs = SlotDirs::under(&self.slots_dir().join(id));
+        let dir = if s.persistent {
+            s.data_dir.join(PERSISTENT_DIR)
+        } else {
+            self.slots_dir().join(id)
+        };
+        let dirs = SlotDirs::under(&dir);
         dirs.create()
             .map_err(|e| format!("cannot create the slot directories: {e}"))?;
-        let entries = sandbox::runner_entries(&s.runner_dir).map_err(|e| e.to_string())?;
+        let mut entries = sandbox::runner_entries(&s.runner_dir).map_err(|e| e.to_string())?;
+        if s.persistent {
+            // A runner prepared by hand needs its registration, read-only.
+            entries.extend(sandbox::registration_entries(&s.runner_dir));
+            entries.sort();
+        }
         if s.sandbox.kind == SandboxKind::None {
+            // Rebuilt at each start (the directory is kept between starts in persistent mode).
+            let _ = remove_tree(&dirs.root);
             sandbox::prepare_plain_root(&s.runner_dir, &entries, &dirs.root)
                 .map_err(|e| e.to_string())?;
         }
@@ -969,20 +1176,24 @@ impl Manager {
             .current_dir(&plan.cwd)
             .env_clear()
             .envs(sandbox::environment(&s.sandbox, &dirs, &s.host_env))
-            .env(JIT_ENV, config.expose())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false);
         // Its own process group: a group signal reaches the runner and what it started, nothing else.
         command.as_std_mut().process_group(0);
+        if let Some(config) = config {
+            command.env(JIT_ENV, config.expose());
+        }
         proc::apply_limits(command.as_std_mut(), &s.limits);
         let mut child = command
             .spawn()
             .map_err(|e| format!("cannot start the runner: {e}"))?;
         let pid = child.id();
         let mut redactor = Redactor::new();
-        redactor.add(config);
+        if let Some(config) = config {
+            redactor.add(config);
+        }
         {
             let mut inner = lock(&self.inner);
             if let Some(slot) = inner.slots.get_mut(id) {
@@ -1061,7 +1272,7 @@ impl Manager {
             let _ = r.await;
         }
         let note = match status {
-            Ok(s) => s.code().map(|c| format!("the runner exited with code {c}")),
+            Ok(s) => s.code().map(exit_note),
             Err(e) => Some(format!("cannot wait for the runner: {e}")),
         };
         self.finish_slot(&id, note).await;
@@ -1088,6 +1299,13 @@ impl Manager {
             rt.failures = 0;
             rt.blocked_until = None;
             rt.last_error = None;
+        } else if (line.contains(LINE_LISTENING) || line.contains(LINE_DONE))
+            && slot.phase == Phase::Busy
+            && id == PERSISTENT_ID
+        {
+            // The runner of `persistent` mode does not end after a job: it is ready for the next.
+            slot.phase = Phase::Idle;
+            slot.since = Instant::now();
         } else if line.contains(LINE_RUNNING) && slot.phase != Phase::Stopping {
             slot.phase = Phase::Busy;
             slot.since = Instant::now();
@@ -1109,6 +1327,10 @@ impl Manager {
         let Some((record, ever_idle, stopping)) = info else {
             return;
         };
+        if self.cfg().persistent {
+            self.finish_persistent(note);
+            return;
+        }
         let deleted = self.delete_runner(&record.repo, record.runner_id).await;
         let dir = self.slots_dir().join(id);
         let wiped = tokio::task::spawn_blocking(move || remove_tree(&dir)).await;

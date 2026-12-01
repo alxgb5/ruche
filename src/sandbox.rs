@@ -19,6 +19,17 @@ use std::path::{Path, PathBuf};
 
 /// Name of the runner's work directory inside its root (a convention of the official runner).
 pub const WORK_DIR: &str = "_work";
+/// Files a configured runner keeps in its root: its registration and its environment. A runner
+/// prepared by hand (`persistent` mode) needs them, read-only, in the sandbox.
+pub const REGISTRATION_FILES: &[&str] = &[
+    ".runner",
+    ".credentials",
+    ".credentials_rsaparams",
+    ".env",
+    ".path",
+];
+/// The file whose presence tells that a runner has been configured.
+pub const RUNNER_REGISTRATION: &str = ".runner";
 /// Name of the runner's diagnostic directory inside its root.
 pub const DIAG_DIR: &str = "_diag";
 
@@ -97,6 +108,15 @@ pub struct Plan {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
+}
+
+/// The registration files that exist in a runner directory.
+pub fn registration_entries(dir: &Path) -> Vec<String> {
+    REGISTRATION_FILES
+        .iter()
+        .filter(|n| dir.join(n).is_file())
+        .map(|n| n.to_string())
+        .collect()
 }
 
 /// Entries of the runner directory that the sandbox shows: everything except hidden files and

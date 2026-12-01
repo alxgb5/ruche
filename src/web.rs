@@ -335,7 +335,13 @@ async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
         Some(cache) => Some(cache.get().await),
         None => None,
     };
-    let runners = state.runners.as_ref().map(|m| m.overview());
+    // Repositories with runners (just-in-time mode) or the one runner (persistent mode).
+    let runners = state
+        .runners
+        .as_ref()
+        .filter(|m| !m.is_persistent())
+        .map(|m| m.overview());
+    let persistent = state.runners.as_ref().and_then(|m| m.persistent_view());
     let watch = state.runners.as_ref().and_then(|m| m.watch_view());
     pages::dashboard(
         &csrf,
@@ -343,6 +349,7 @@ async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
         state.settings.refresh,
         view.as_ref(),
         runners.as_deref(),
+        persistent.as_ref(),
         watch.as_ref(),
     )
     .into_response()
@@ -469,7 +476,9 @@ async fn connect_repo(
             let status = match e {
                 ConnectError::UnknownRepository => StatusCode::NOT_FOUND,
                 ConnectError::Closing => StatusCode::SERVICE_UNAVAILABLE,
-                ConnectError::Archived | ConnectError::NotAdmin => StatusCode::CONFLICT,
+                ConnectError::Archived | ConnectError::NotAdmin | ConnectError::Persistent => {
+                    StatusCode::CONFLICT
+                }
             };
             (status, pages::message("Cannot connect", &e.to_string())).into_response()
         }

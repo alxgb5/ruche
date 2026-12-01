@@ -1,6 +1,6 @@
 # Ruche specification
 
-Status: M0 to M3 approved and merged. M4a (instance lock, limits, memory guard, reload, start-up sandbox self-test, `pasta` command line) is implemented; supervising a hand-prepared runner (`persistent` mode) and everything after it described here is not yet.
+Status: M0 to M3 approved and merged. M4a (instance lock, limits, memory guard, reload, start-up sandbox self-test, `pasta` command line) is implemented, and so is M4b (`persistent` mode: supervising a runner prepared by hand). Registration with a token, the runner updater and everything after them described here are not yet.
 
 Ruche is one small Rust binary that supervises **self-hosted GitHub Actions runners**. It keeps the
 official runner binary, registers runners through the GitHub API, runs each runner in a
@@ -119,11 +119,19 @@ Two modes, chosen by `RUCHE_MODE`.
 
 ### 4.1 `persistent` (existing runner, M4b)
 
-An operator prepares a runner directory with the official `config.sh` (or Ruche does it in M4b
-with a registration token). Ruche supervises that one runner: sandbox, limits, watchdog, restart.
-Credential files written by `config.sh` stay readable by the sandboxed job (known limitation).
+An operator prepares a runner directory with the official `config.sh` (`RUCHE_RUNNER_DIR` must
+contain its `.runner` file, or Ruche refuses to start). Ruche supervises that one runner:
+sandbox, limits, memory guard, job time limit, restart with backoff (a runner that ran for at
+least the maximum delay is restarted after the shortest one, a runner that keeps failing is
+slowed down). Ruche never calls GitHub for it (no repository to connect, nothing to delete when
+it stops: the registration is the operator's). Its working directory (`data/persistent`) is kept
+between restarts, so caches survive. Credential files written by `config.sh` stay readable by the
+sandboxed job (known limitation, see section 5).
 
-Registration with a token (M4b):
+The runner is never updated by Ruche in M4b: when it asks for it (exit code 3 or 4) Ruche says so
+in the dashboard and the log, and the operator replaces the runner directory. The updater is M5.
+
+Registration with a token (not in M4b, M5 at the earliest):
 
 1. `POST {api}/repos/{owner}/{repo}/actions/runners/registration-token` returns a token valid one hour.
 2. Ruche runs the official `config.sh` unattended with the web URL of the repository, the token,
@@ -265,6 +273,8 @@ Network (`RUCHE_SANDBOX_NET`):
   (address, route and resolver work), and must NOT connect to a listener that the check itself
   opens on the host loopback (the isolation holds). If not, Ruche refuses to start and says which
   one failed. The host's public address is not probed.
+  In `persistent` mode the host probed is the one of `gitHubUrl` in the runner's `.runner` file (there may
+  be no web UI and so no API address); Ruche refuses to start when that file cannot be read.
 - `host`: the network is shared. Every service listening on the host loopback is reachable from
   jobs, not only Ruche. Allowed, with a warning at start.
 - Availability on a given host is not assumed: `pasta` is not installed on the development server,
@@ -553,7 +563,7 @@ the maintainer's order (UI first); inside each one, steps are small commits.
 | M2 | `github` client (auth, ETag, rate limits, error scrubbing) and the repository list page. | With a real read-only token (approved): your repositories appear on the first page in under 1 s from cache; mock-server tests. |
 | M3 | Connect / disconnect: JIT config, `pool`, `store`, one runner per job, cleanup of GitHub and disk, pending-cleanup retry, sandbox argument builder (pure function), JIT config readability test (real run). `RUCHE_SANDBOX=none` is only for the tests of this milestone. | On a throwaway repository (approved): click *Connect*, runner online in under 1 min, a workflow runs, *Disconnect* leaves nothing on GitHub or disk. |
 | M4a | Instance lock (one Ruche per data directory), `limits` (niceness, I/O priority, CPU cores, applied before the runner starts and inherited by its jobs), `watchdog` (pause and resume of the job processes with hysteresis, only below the slots Ruche started), job time limit, reload (`SIGHUP`, `POST /reload`, `/config`), start-up sandbox self-test, `ruche sandbox-exec`, `RUCHE_SANDBOX_NET=pasta` command line (unproven, see section 5), reboot lines documented (`docs/operations.md`). | Real run with the official runner: the runner and its job carry the configured limits; lock, reload and self-test checked on the release binary; the guard pauses only the job process below our slots (tests with a fake job process). |
-| M4b | `persistent` mode: supervise a runner prepared by hand (restart with backoff, same sandbox and limits), replacing the shell prototype; runner updater. | The prototype's runner can be moved under Ruche without changing its registration. |
+| M4b | `persistent` mode: supervise a runner prepared by hand (restart with backoff, same sandbox and limits), replacing the shell prototype. Runner updater and registration by token move to M5. | The prototype's runner can be moved under Ruche without changing its registration. |
 | M5 | Hardening, docs, optional runner updater, SSE polish, security review of section 8, memory and speed checks. Release only with the maintainer's approval. | Checklist ticked, acceptance criteria of section 0 each proven. |
 
 Note on order: M3 includes the sandbox argument builder (small) so that the first real end-to-end

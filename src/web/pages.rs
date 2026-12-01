@@ -3,7 +3,7 @@
 use crate::config::Mode;
 use crate::github::Repo;
 use crate::repos::View;
-use crate::runners::{RepoView, WatchView};
+use crate::runners::{PersistentView, RepoView, WatchView};
 use maud::{DOCTYPE, Markup, html};
 use std::time::Duration;
 
@@ -51,6 +51,7 @@ pub fn dashboard(
     refresh: Option<Duration>,
     repos: Option<&View>,
     runners: Option<&[RepoView]>,
+    persistent: Option<&PersistentView>,
     watch: Option<&WatchView>,
 ) -> Markup {
     let mode_label = match mode {
@@ -80,25 +81,52 @@ pub fn dashboard(
                         "."
                     }
                 }
-                (repo_section(csrf, repos, runners))
+                @if let Some(p) = persistent {
+                    (persistent_section(p))
+                }
+                (repo_section(csrf, repos, runners, persistent.is_some()))
             }
         },
     )
 }
 
-fn repo_section(csrf: &str, view: Option<&View>, runners: Option<&[RepoView]>) -> Markup {
+/// The one runner of `persistent` mode.
+fn persistent_section(p: &PersistentView) -> Markup {
     html! {
         section {
-            h2 { "Repositories" }
-            @match view {
-                None => p class="muted" { "GitHub access is not configured." },
-                Some(view) => (repo_list(csrf, view, runners)),
+            h2 { "Runner" }
+            @match p.phase {
+                Some(phase) => p { span class={"slot " (phase.as_str())} { (phase.as_str()) } " for " (age(p.age)) "." },
+                None => p class="muted" { "Not running." },
+            }
+            @if let Some(error) = &p.error {
+                p class="notice" role="alert" {
+                    (error)
+                    @if let Some(wait) = p.retry_in { " (next try in " (age(wait)) ")" }
+                }
             }
         }
     }
 }
 
-fn repo_list(csrf: &str, view: &View, runners: Option<&[RepoView]>) -> Markup {
+fn repo_section(
+    csrf: &str,
+    view: Option<&View>,
+    runners: Option<&[RepoView]>,
+    persistent: bool,
+) -> Markup {
+    html! {
+        section {
+            h2 { "Repositories" }
+            @match view {
+                None => p class="muted" { "GitHub access is not configured." },
+                Some(view) => (repo_list(csrf, view, runners, persistent)),
+            }
+        }
+    }
+}
+
+fn repo_list(csrf: &str, view: &View, runners: Option<&[RepoView]>, persistent: bool) -> Markup {
     html! {
         @if let Some(error) = &view.error {
             p class="notice" role="alert" { "The list may be out of date: " (error) }
@@ -121,7 +149,7 @@ fn repo_list(csrf: &str, view: &View, runners: Option<&[RepoView]>) -> Markup {
                                 @if repo.archived { "archived " }
                                 @if repo.fork { "fork" }
                             }
-                            td { (runner_cell(csrf, repo, connected, runners.is_some())) }
+                            td { (runner_cell(csrf, repo, connected, runners.is_some(), persistent)) }
                         }
                     }
                 }
@@ -136,7 +164,13 @@ fn repo_list(csrf: &str, view: &View, runners: Option<&[RepoView]>) -> Markup {
     }
 }
 
-fn runner_cell(csrf: &str, repo: &Repo, connected: Option<&RepoView>, managed: bool) -> Markup {
+fn runner_cell(
+    csrf: &str,
+    repo: &Repo,
+    connected: Option<&RepoView>,
+    managed: bool,
+    persistent: bool,
+) -> Markup {
     html! {
         @if let Some(view) = connected {
             @if view.slots.is_empty() {
@@ -157,6 +191,8 @@ fn runner_cell(csrf: &str, repo: &Repo, connected: Option<&RepoView>, managed: b
                 input type="hidden" name="csrf" value=(csrf);
                 button type="submit" { "Disconnect" }
             }
+        } @else if persistent {
+            span class="muted" { "not managed in this mode" }
         } @else if repo.archived {
             span class="muted" { "archived" }
         } @else if !repo.admin {
