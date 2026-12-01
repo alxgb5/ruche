@@ -107,6 +107,7 @@ case "$FAKE_MODE" in
   crash) exit 3 ;;
   quick) echo "Listening for Jobs"; exit 1 ;;
   update) exit 3 ;;
+  refreshed) exit 6 ;;
   print_secret) echo "oops $ACTIONS_RUNNER_INPUT_JITCONFIG"; echo "Listening for Jobs"; trap 'exit 0' TERM; while true; do sleep 0.05; done ;;
   job) echo "Listening for Jobs"; sleep 0.4; echo "Running job: test"; sleep 0.4; exit 0 ;;
   twojobs) echo "Listening for Jobs"; sleep 0.3; echo "Running job: one"; sleep 0.3; echo "Listening for Jobs"; sleep 0.3; echo "Running job: two"; sleep 0.3; echo "Listening for Jobs"; trap 'exit 0' TERM; while true; do sleep 0.05; done ;;
@@ -1095,6 +1096,17 @@ async fn a_runner_that_asks_for_an_update_gets_a_clear_message() {
     let e = pview(&f).error.unwrap();
     assert!(
         e.contains("code 3") && e.contains("update itself") && e.contains("newer official runner"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn a_runner_that_refreshed_its_configuration_gets_a_clear_message() {
+    let f = persistent_fixture("refreshed", |_| {}).await;
+    wait_for("the failure", || pview(&f).error.is_some()).await;
+    let e = pview(&f).error.unwrap();
+    assert!(
+        e.contains("code 6") && e.contains("read-only") && e.contains("by hand"),
         "{e}"
     );
 }

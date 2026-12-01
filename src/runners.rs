@@ -328,6 +328,9 @@ fn exit_note(code: i32) -> String {
         3 | 4 => format!(
             "the runner exited with code {code}: it wants to update itself, which its read-only directory does not allow; replace the runner directory with a newer official runner and keep its registration files"
         ),
+        6 => format!(
+            "the runner exited with code {code}: it refreshed its configuration and wants to restart, but the registration files are read-only for it, so the change cannot be saved; if this repeats, run the runner once by hand, outside Ruche, to save it, then start Ruche again"
+        ),
         7 => format!(
             "the runner exited with code {code}: its version is no longer accepted by GitHub, replace the runner directory with a newer official runner"
         ),
