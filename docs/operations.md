@@ -95,9 +95,17 @@ Use this to move an existing runner under Ruche without registering it again.
    If the runner is killed hard (`SIGKILL`, a crash), GitHub keeps its old session for a while: the
    new process prints "A session for this runner already exists" and retries every 30 seconds until
    GitHub drops it (163 s in the real run). Nothing to do but wait.
+   The registration files are read-only for the runner. When it exits with code 6 (it refreshed its
+   configuration and cannot save it), Ruche says so; run the runner once by hand, outside Ruche, then
+   start Ruche again.
 5. The runner is never updated by Ruche. When it says it wants to update itself (exit code 3 or 4),
    Ruche reports it; stop Ruche, put a newer official runner in the directory (keeping `.runner`
    and the credential files), start Ruche again.
+
+**Trust.** In this mode the files written by `config.sh` (`.runner`, `.credentials`,
+`.credentials_rsaparams`) are in the runner directory seen by the job. A job can read them,
+`.credentials_rsaparams` (the runner's private key) included, and could act as this runner. Use this
+mode only for repositories whose workflows you trust. The `jit` mode has no such file.
 
 ## Checking the sandbox
 
