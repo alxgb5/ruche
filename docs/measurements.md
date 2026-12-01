@@ -48,3 +48,46 @@ token on a real account (85 repositories, one page of 100):
 
 GitHub alone takes close to a second, which is why the list is loaded at start and kept in memory
 (`RUCHE_GITHUB_REPO_LIST_TTL_SECS`): the first page after a start is not slowed by it.
+
+## Connecting a repository, against the real GitHub API (M3)
+
+Measured by `scripts/e2e-real-connect.sh` on a throwaway private repository, with a token limited to
+that repository, the official runner 2.338.2, `RUCHE_SANDBOX=none` (see below), one idle runner wanted:
+
+| Step | Measured |
+|---|---|
+| *Connect* clicked, runner shown idle on the dashboard | 4.9 s (budget 60 s) |
+| GitHub lists the runner as online | yes |
+| Ruche's own memory with one idle runner (the runner process is separate) | 6.0 MiB (budget 30 MB) |
+| Workflow run pushed afterwards | succeeded, on a Ruche runner |
+| Replacement runner idle after the job | yes (the finished runner is gone from GitHub) |
+| Ruche stopped (SIGTERM) | exit code 0, no runner left on GitHub, no slot directory left, repository kept in the state file |
+| Ruche started again | runner idle again after 4.6 s, without any click |
+| *Disconnect* clicked | nothing left on GitHub, nothing left in the slot directories, repository gone from the state file, nothing created afterwards |
+
+What the probe job printed (the workflow of the throwaway repository counts, it never prints a value):
+
+```
+JIT_ENV_VISIBLE_IN_PROCESSES=1       the JIT variable is readable in the listener's environment
+ROOT_FILE_READABLE=.runner           the three registration files are readable in the runner root
+ROOT_FILE_READABLE=.credentials
+ROOT_FILE_READABLE=.credentials_rsaparams
+RUCHE_VARS_VISIBLE=0                 none of Ruche's own variables reaches the job
+```
+
+The probe workflow lives on the `e2e-src` branch of the throwaway repository and only reacts to a
+push on the `e2e` branch:
+
+```yaml
+on: { push: { branches: [e2e] } }
+jobs:
+  probe:
+    runs-on: [self-hosted, <the label given to the runners>]
+    steps: [ hello, then count the processes whose environment holds the JIT variable,
+             the registration files readable from the runner root, and RUCHE_* variables ]
+```
+
+Limit of this measurement: the development environment does not allow `bwrap` to create
+namespaces, so this run used `RUCHE_SANDBOX=none` (an isolated copy of the runner per slot, made of
+hard links). The same script runs with `RUCHE_TEST_SANDBOX=bwrap` on a host that allows it. The whole scenario
+was run twice, with the same result.

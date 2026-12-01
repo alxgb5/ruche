@@ -1,15 +1,26 @@
 #!/usr/bin/env bash
 # Fails when the program source holds a hardcoded value: absolute path, URL, IPv4 address,
 # port number, secret-like string. Test files (tests.rs, testutil.rs) are not scanned.
+#
+# One closed exception: in `sandbox.rs` (directly in the scanned directory, nowhere else), a line
+# that carries `// hardcode-ok: <reason>` may hold the literals "/proc", "/dev", "/dev/shm" and
+# "/tmp", the structural mount points of the sandbox. Those four literals are removed from such a
+# line before it is scanned; every other value on it, and the same marker anywhere else or with
+# another path, is still refused.
 # Usage: scripts/check-hardcode.sh [source-dir]      scripts/check-hardcode.sh --self-test
 set -euo pipefail
 
+# File (inside the scanned directory) where the marker has an effect.
+MARKED_FILE=sandbox.rs
+
 scan() {
-  local dir="$1" status=0 file
+  local dir="$1" status=0 file body
   while IFS= read -r file; do
     # Comment-only lines are skipped.
-    local body
     body=$(grep -vE '^[[:space:]]*//' "$file" || true)
+    if [ "$file" = "$dir/$MARKED_FILE" ]; then
+      body=$(printf '%s\n' "$body" | sed -E '/hardcode-ok: [^ ]/ s#"/(proc|dev/shm|dev|tmp)"#""#g')
+    fi
     check() { # label, regex
       local hits
       hits=$(printf '%s\n' "$body" | grep -nE "$2" || true)
@@ -33,12 +44,22 @@ self_test() {
   local tmp
   tmp=$(mktemp -d "${TMPDIR:-.}/hardcode-selftest.XXXXXX")
   trap 'rm -rf "$tmp"' RETURN
+  # Accepted: ordinary code, a comment, and the four marked mount points in sandbox.rs.
   printf 'fn ok() { let x = "RUCHE_NAME"; let r = "/health"; let f = format!("{:02}:{:02}", 1, 2); }\n// "/etc/passwd" in a comment\n' > "$tmp/good.rs"
-  scan "$tmp" 2>/dev/null || { echo "self-test: clean file was refused" >&2; return 1; }
-  local n=0 bad
-  while IFS= read -r bad; do
-    rm -f "$tmp"/*.rs; printf '%s\n' "$bad" > "$tmp/bad.rs"
-    if scan "$tmp" 2>/dev/null; then echo "self-test: not detected: $bad" >&2; return 1; fi
+  cat > "$tmp/$MARKED_FILE" <<'GOOD'
+a.extend(["--proc".into(), "/proc".into()]); // hardcode-ok: structural sandbox mount point
+a.extend(["--dev".into(), "/dev".into()]); // hardcode-ok: structural sandbox mount point
+a.extend(["--tmpfs".into(), "/dev/shm".into()]); // hardcode-ok: structural sandbox mount point
+a.extend(["--tmpfs".into(), "/tmp".into()]); // hardcode-ok: structural sandbox mount point
+GOOD
+  scan "$tmp" 2>/dev/null || { echo "self-test: clean files were refused" >&2; return 1; }
+  rm -f "$tmp"/*.rs
+
+  local n=0 name line
+  # Refused: a violation in an ordinary file.
+  while IFS= read -r line; do
+    printf '%s\n' "$line" > "$tmp/bad.rs"
+    if scan "$tmp" 2>/dev/null; then echo "self-test: not detected: $line" >&2; return 1; fi
     n=$((n+1))
   done <<'CASES'
 let p = "/var/lib/data";
@@ -49,8 +70,34 @@ let b = "0.0.0.0:8080";
 let t = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
 let s = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP1234";
 let password = "hunter2";
+let m = "/proc";
+let m = "/proc"; // hardcode-ok:
+let m = "/proc"; // hardcode-ok: structural sandbox mount point
+let m = "/dev/shm"; // hardcode-ok: structural sandbox mount point
 CASES
-  echo "hardcode check self-test: $n violations detected, clean file accepted"
+  rm -f "$tmp"/*.rs
+  # Refused: the marker in sandbox.rs, but with a path outside the closed list, a longer path,
+  # another hazard on the same line, no reason, or no marker.
+  while IFS= read -r line; do
+    rm -f "$tmp"/*.rs
+    printf '%s\n' "$line" > "$tmp/$MARKED_FILE"
+    if scan "$tmp" 2>/dev/null; then echo "self-test: not detected in $MARKED_FILE: $line" >&2; return 1; fi
+    n=$((n+1))
+  done <<'CASES'
+let m = "/etc"; // hardcode-ok: structural sandbox mount point
+let m = "/tmp/data"; // hardcode-ok: structural sandbox mount point
+let m = "/dev/null"; // hardcode-ok: structural sandbox mount point
+let m = ("/proc", "/var/x"); // hardcode-ok: structural sandbox mount point
+let m = ("/proc", "https://example.org"); // hardcode-ok: structural sandbox mount point
+let m = "/proc"; // hardcode-ok:
+let m = "/proc";
+CASES
+  # Refused: the marker in a file of a sub directory named like the allowed one.
+  rm -f "$tmp"/*.rs; mkdir -p "$tmp/sub"
+  printf 'let m = "/proc"; // hardcode-ok: structural sandbox mount point\n' > "$tmp/sub/$MARKED_FILE"
+  if scan "$tmp" 2>/dev/null; then echo "self-test: marker accepted in a nested $MARKED_FILE" >&2; return 1; fi
+  n=$((n+1))
+  echo "hardcode check self-test: $n violations detected, clean files and the closed exception accepted"
 }
 
 if [ "${1:-}" = "--self-test" ]; then self_test; exit $?; fi

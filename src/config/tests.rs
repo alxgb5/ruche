@@ -673,3 +673,31 @@ fn api_url_must_be_https_except_for_a_loopback_address() {
         );
     }
 }
+
+#[test]
+fn runner_args_pass_env_and_refresh_are_optional_and_validated() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    let c = Config::load(&e).unwrap().config;
+    assert!(
+        c.runner.args.is_empty()
+            && c.sandbox.pass_env.is_empty()
+            && c.ui.unwrap().refresh.is_none()
+    );
+    set(&mut e, vars::RUNNER_ARGS, "run, --once");
+    set(&mut e, vars::SANDBOX_PASS_ENV, "HTTPS_PROXY,SSL_CERT_FILE");
+    set(&mut e, vars::UI_REFRESH_SECS, "5");
+    let c = Config::load(&e).unwrap().config;
+    assert_eq!(c.runner.args, vec!["run", "--once"]);
+    assert_eq!(c.sandbox.pass_env, vec!["HTTPS_PROXY", "SSL_CERT_FILE"]);
+    assert_eq!(c.ui.unwrap().refresh, Some(Duration::from_secs(5)));
+    for bad in ["RUCHE_GITHUB_TOKEN", "1BAD", "has space", "a-b"] {
+        set(&mut e, vars::SANDBOX_PASS_ENV, bad);
+        assert_eq!(
+            vars_in(&Config::load(&e).unwrap_err()),
+            vec![vars::SANDBOX_PASS_ENV],
+            "{bad}"
+        );
+    }
+}
