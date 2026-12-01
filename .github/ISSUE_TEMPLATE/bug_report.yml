@@ -1,0 +1,42 @@
+name: Bug report
+description: Something does not work as the documentation says
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks. **Remove tokens, passwords and the names of private repositories** from everything you paste.
+        For a security problem use the private form described in SECURITY.md instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you saw.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration
+      description: The output of `ruche check-config` (it prints names and hides secrets), with private values removed.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: The relevant lines of the log, with secrets and private names removed.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      description: Distribution and version, kernel, `bwrap --version`, whether `pasta` is used.
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: ["jit", "persistent", "not sure"]
