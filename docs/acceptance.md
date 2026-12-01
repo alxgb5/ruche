@@ -58,10 +58,10 @@ on her own host (real `bubblewrap`, `pasta`, a real browser).
 | Capability | Shown | Not shown |
 |---|---|---|
 | Live dashboard (event stream, htmx) | tests; a real Chromium replay by the reviewer (change appears without reload, no CSP violation) | long-running streams behind a buffering proxy |
-| Runner updater | real run: official runner 2.338.0 to 2.338.2 in 8 s, same registration, online again (sandbox off); the reviewer proved three points under a real `bwrap`: the old directory kept for a running job, the version read inside the sandbox with a cleared environment, a chained-link archive refused | a complete update under `bwrap`; an update while a real job runs |
+| Runner updater | real run: official runner 2.338.0 to 2.338.2 in 8 s, same registration, online again (sandbox off); the reviewer proved three points under a real `bwrap`: the old directory kept for a running job, the version read inside the sandbox with a cleared environment, a chained-link archive refused (by the unpacking code, not inside a sandbox) | a complete update under `bwrap`; an update while a real job runs |
 | GitHub App from the UI | tests against a mock (manifest, state, PKCE, renewal, races) | **the real GitHub** |
 | Settings and first setup | tests, release-binary check, reviewer's real-browser replay | |
-| Redesign | every page looked at in a real browser by the reviewer, light, dark and 375 px mobile | |
+| Redesign | every page looked at in a real browser by the reviewer in light; in dark the dashboard and the login page; on a 375 px mobile screen the dashboard | the other pages in dark and on mobile |
 | Docker / Coolify | nothing run | everything: see `docs/docker.md` |
 
 ## Before a release
