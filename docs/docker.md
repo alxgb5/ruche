@@ -35,6 +35,16 @@ variables of the platform and are not meant to be editable from the web page: th
 stolen session from running code outside the sandbox. To change one, edit the compose
 file.
 
+What bounds the load is set **on the settings page** instead (`docs/first-setup.md`): the labels, how
+many runners wait and how many jobs run together, the poll interval, the limits (longest job, CPU
+cores, niceness, disk priority), the delays, the runner updates, the log level. The compose file gives
+the **memory guard** what it needs to read (`RUCHE_PROC_DIR`, `RUCHE_WATCHDOG_INTERVAL_SECS`), so
+"Pause jobs under" and "Resume jobs above" there switch it on. **It reads the free memory the
+kernel shows in `/proc`, which inside a container is the host's, not the limit of the container**
+(a memory limit set on the container is enforced by Docker, not seen by the guard): set the
+thresholds for the host. Values you set on the page live in the `ruche-data` volume; a variable set
+in the platform wins over them and shows as read only on the page.
+
 ## The runner
 
 The image has no runner. At the first start the data of the `ruche-runner` volume is empty and Ruche

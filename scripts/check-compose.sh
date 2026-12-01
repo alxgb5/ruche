@@ -123,6 +123,13 @@ self_test() {
   expect "an invalid value fails" bad "$tmp/broken.yml"
   sed '/^      RUCHE_DATA_DIR: /d' docker-compose.yml > "$tmp/missing.yml"
   expect "a missing required variable fails" bad "$tmp/missing.yml"
+  # The memory guard: the thresholds (set later on the settings page) need what the compose file gives.
+  sed 's/^      RUCHE_MODE: jit$/      RUCHE_MODE: jit\n      RUCHE_RAM_LOW_MB: "512"\n      RUCHE_RAM_HIGH_MB: "1024"/' docker-compose.yml > "$tmp/ram.yml"
+  expect "the memory thresholds are valid on top of the compose file" ok "$tmp/ram.yml"
+  sed '/^      RUCHE_PROC_DIR: /d' "$tmp/ram.yml" > "$tmp/ram-no-proc.yml"
+  expect "the memory thresholds need the proc directory" bad "$tmp/ram-no-proc.yml"
+  sed '/^      RUCHE_WATCHDOG_INTERVAL_SECS: /d' "$tmp/ram.yml" > "$tmp/ram-no-interval.yml"
+  expect "the memory thresholds need the sampling period" bad "$tmp/ram-no-interval.yml"
   rm -rf "$tmp"
   rc=$ok
   [ $rc -eq 0 ] && echo "compose check self-test: every case behaves"
