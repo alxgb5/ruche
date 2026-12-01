@@ -253,6 +253,10 @@ Network (`RUCHE_SANDBOX_NET`):
   current server, and installing them is outside Ruche's scope (needs the host owner's approval).
 
 Known limitations (documented, as in the prototype):
+- A job sees the **skeleton** of the parent directories of its own slot (empty directories named
+  like the data directory, `slots` and the slot id, created as mount points for the slot's own
+  paths). It sees names, no content: not the state file, not another slot, not a secret. Checked on a
+  real `bwrap` 0.11.1 with a probing fake runner (review of M3).
 - With `RUCHE_SANDBOX_NET=host`, loopback is reachable from jobs, **including the Ruche UI/API
   port and any other local service**. UI authentication and per-source failure counting are
   mandatory, and the UI should bind to loopback behind a reverse proxy.
@@ -491,8 +495,11 @@ default labels are added, and the behaviour of repositories that belong to an or
   PR, and its output is pasted in the PR as proof. It runs `cargo fmt --check`,
   `cargo clippy -- -D warnings`, `cargo test` (once, not in a loop), and three repository checks:
   1. **Hardcode check** over `src/`: absolute paths, URLs, IPv4, port numbers, token-like strings.
-     A line ending with `// hardcode-ok: <reason>` is accepted; it is used only for the structural
-     mount points of the sandbox (`/proc`, `/dev`, `/dev/shm`, `/tmp`), which belong to its model.
+     One closed exception: in `src/sandbox.rs` and nowhere else, a line carrying
+     `// hardcode-ok: <reason>` may hold the four literals `/proc`, `/dev`, `/dev/shm` and `/tmp`
+     (structural mount points of the sandbox, part of its model). Those literals are removed from
+     such a line before the scan; any other path, value or reason-less marker on it, and the marker
+     in any other file, is refused. The self-test proves each of these refusals.
   2. **Env doc check**: the set of `RUCHE_*` names read by the source, the set in `.env.example` and the
      set described in this file are the same (`RUCHE_TEST_*` names are documented but not read).
   3. **Privacy check**: no e-mail address, home-directory path or agent/internal id pattern anywhere
