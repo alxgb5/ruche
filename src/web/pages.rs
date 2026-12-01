@@ -115,7 +115,6 @@ pub fn live(
 fn slot_tools(csrf: &str, slot: &SlotView) -> Markup {
     let busy = slot.phase == Phase::Busy;
     html! {
-        " "
         a href={"/slots/" (slot.id) "/logs"} hx-get={"/slots/" (slot.id) "/logs"} hx-target="#logs" hx-swap="innerHTML" { "log" }
         @if slot.phase != Phase::Stopping {
             form method="post" action={"/slots/" (slot.id) "/restart"} {
@@ -141,7 +140,7 @@ fn persistent_section(csrf: &str, p: &PersistentView) -> Markup {
         section {
             h2 { "Runner" }
             @match p.phase {
-                Some(phase) => p {
+                Some(phase) => div class="slotrow" {
                     span class={"slot " (phase.as_str())} { (phase.as_str()) } " for " (age(p.age)) "."
                     @if let Some(t) = &tools { (slot_tools(csrf, t)) }
                 },
@@ -225,8 +224,10 @@ fn runner_cell(
                 "connected, no runner yet"
             } @else {
                 @for slot in &view.slots {
-                    span class={"slot " (slot.phase.as_str())} { (slot.phase.as_str()) }
-                    (slot_tools(csrf, slot))
+                    div class="slotrow" {
+                        span class={"slot " (slot.phase.as_str())} { (slot.phase.as_str()) }
+                        (slot_tools(csrf, slot))
+                    }
                 }
             }
             @if let Some(error) = &view.error {
