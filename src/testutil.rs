@@ -75,6 +75,8 @@ pub struct MockResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    /// Bytes sent instead of `body` (a binary answer).
+    pub raw: Option<Vec<u8>>,
     pub delay: std::time::Duration,
 }
 
@@ -84,6 +86,19 @@ impl MockResponse {
             status,
             headers: vec![("content-type".to_string(), "application/json".to_string())],
             body: body.to_string(),
+            raw: None,
+            delay: std::time::Duration::ZERO,
+        }
+    }
+    pub fn bytes(status: u16, body: Vec<u8>) -> MockResponse {
+        MockResponse {
+            status,
+            headers: vec![(
+                "content-type".to_string(),
+                "application/octet-stream".to_string(),
+            )],
+            body: String::new(),
+            raw: Some(body),
             delay: std::time::Duration::ZERO,
         }
     }
@@ -179,12 +194,14 @@ impl MockServer {
                     for (k, v) in &resp.headers {
                         out.push_str(&format!("{k}: {v}\r\n"));
                     }
+                    let body = resp.raw.unwrap_or_else(|| resp.body.into_bytes());
                     out.push_str(&format!(
-                        "content-length: {}\r\nconnection: close\r\n\r\n{}",
-                        resp.body.len(),
-                        resp.body
+                        "content-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
                     ));
-                    let _ = stream.write_all(out.as_bytes()).await;
+                    let mut bytes = out.into_bytes();
+                    bytes.extend_from_slice(&body);
+                    let _ = stream.write_all(&bytes).await;
                     let _ = stream.shutdown().await;
                 });
             }
