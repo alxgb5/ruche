@@ -54,8 +54,20 @@ values in force, not the file's.
 (and so Ruche's own port and every local service) does not. At start Ruche checks it from inside the
 sandbox: the GitHub API host must be reachable by its name, a listener on the host loopback must not.
 
-On a host where the resolver file points to a local stub (systemd-resolved: a loopback address),
-names do not resolve inside a namespace of its own. Show the real resolver list instead:
+On a host whose resolver is a loopback address (systemd-resolved's stub, Docker's embedded
+resolver), names do not resolve inside a namespace of its own. The simple fix, for every such host:
+
+```
+RUCHE_SANDBOX_DNS_FORWARD=169.254.1.1
+```
+
+`pasta` then answers at that address and asks the host's resolver (loopback or not), and each job's
+resolver file names it (Ruche writes it per slot and mounts it over the job's resolver file; when the
+host's resolver file is a link, over the link's target). Nothing else changes: the isolation from
+the host's loopback is checked at start as before. Use an address nothing else uses (a link-local
+one such as the example); it has no effect with `RUCHE_SANDBOX_NET=host`.
+
+Without that variable, show the real resolver list instead:
 
 ```
 RUCHE_SANDBOX_RO_MOUNTS=/run/systemd/resolve/resolv.conf:/etc/resolv.conf

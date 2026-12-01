@@ -778,6 +778,7 @@ mod runner_routes {
                 bwrap_path: None,
                 net: None,
                 pasta_path: None,
+                dns_forward: None,
                 ro_binds: vec![],
                 ro_mounts: vec![],
                 rw_binds: vec![],

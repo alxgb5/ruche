@@ -126,6 +126,7 @@ fn sandbox_none(mode: &str) -> Sandbox {
         bwrap_path: None,
         net: None,
         pasta_path: None,
+        dns_forward: None,
         ro_binds: Vec::new(),
         ro_mounts: Vec::new(),
         rw_binds: Vec::new(),

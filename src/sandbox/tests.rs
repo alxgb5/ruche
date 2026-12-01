@@ -7,6 +7,7 @@ fn config(kind: SandboxKind) -> Sandbox {
         bwrap_path: Some(PathBuf::from("/x/bwrap")),
         net: Some(SandboxNet::Host),
         pasta_path: None,
+        dns_forward: None,
         ro_binds: vec![PathBuf::from("/s/usr"), PathBuf::from("/s/etc-ssl")],
         ro_mounts: vec![],
         rw_binds: vec![PathBuf::from("/s/cache")],
@@ -352,4 +353,90 @@ fn extra_read_only_paths_are_shown_at_their_own_path() {
         a.windows(3)
             .any(|w| w[0] == "--ro-bind" && w[1] == "/x/ruche" && w[2] == "/x/ruche")
     );
+}
+
+// ---------------------------------------------------------------- the resolver of a pasta sandbox
+
+fn pasta_config(dns: Option<&str>) -> Sandbox {
+    let mut cfg = config(SandboxKind::Bwrap);
+    cfg.net = Some(SandboxNet::Pasta);
+    cfg.pasta_path = Some(PathBuf::from("/x/pasta"));
+    cfg.dns_forward = dns.map(|d| d.parse().unwrap());
+    cfg
+}
+
+#[test]
+fn a_forwarded_resolver_is_given_to_pasta_and_named_in_the_resolver_file_of_the_job() {
+    let t = TempDir::new();
+    let dir = t.dir("slot");
+    let slot = SlotDirs::under(&dir);
+    let cfg = pasta_config(Some("169.254.1.1"));
+    let entries = vec!["bin".to_string()];
+    let a = text(&build(&spec(&cfg, &slot, &entries, &[])).unwrap());
+    // pasta: the option, with the address, before the separator.
+    let dash = a.iter().position(|x| x == "--").unwrap();
+    let i = a.iter().position(|x| x == "--dns-forward").unwrap();
+    assert!(i < dash);
+    assert_eq!(a[i + 1], "169.254.1.1");
+    // bwrap: the generated file is mounted read-only over the resolver file, after the other binds
+    // (so a bind of the whole etc directory does not hide it).
+    let inside = mount_point_of(Path::new(RESOLVER_FILE));
+    let mount = a
+        .windows(3)
+        .position(|w| w[0] == "--ro-bind" && w[2] == inside.to_string_lossy())
+        .expect("the resolver file is mounted");
+    assert_eq!(a[mount + 1], slot.resolv.to_string_lossy());
+    assert!(mount > a.iter().position(|x| x == "/s/etc-ssl").unwrap());
+    assert_eq!(
+        fs::read_to_string(&slot.resolv).unwrap(),
+        "nameserver 169.254.1.1\n"
+    );
+}
+
+#[test]
+fn without_a_forwarded_resolver_nothing_is_added() {
+    let t = TempDir::new();
+    let slot = SlotDirs::under(&t.dir("slot"));
+    let cfg = pasta_config(None);
+    let entries = vec!["bin".to_string()];
+    let a = text(&build(&spec(&cfg, &slot, &entries, &[])).unwrap());
+    assert!(!a.contains(&"--dns-forward".to_string()));
+    assert!(!a.iter().any(|x| x == "/etc/resolv.conf")); // hardcode-ok: test
+    assert!(!slot.resolv.exists());
+}
+
+#[test]
+fn the_host_network_keeps_the_resolver_of_the_host() {
+    let t = TempDir::new();
+    let slot = SlotDirs::under(&t.dir("slot"));
+    let mut cfg = pasta_config(Some("169.254.1.1"));
+    cfg.net = Some(SandboxNet::Host);
+    let entries = vec!["bin".to_string()];
+    let plan = build(&spec(&cfg, &slot, &entries, &[])).unwrap();
+    let a = text(&plan);
+    assert!(!a.contains(&"--dns-forward".to_string()));
+    assert!(!a.iter().any(|x| x == "/etc/resolv.conf")); // hardcode-ok: test
+    assert!(!slot.resolv.exists(), "no file written for nothing");
+}
+
+#[test]
+fn a_slot_that_cannot_hold_the_resolver_file_is_reported() {
+    let t = TempDir::new();
+    let slot = SlotDirs::under(&t.path().join("no-such-dir"));
+    let cfg = pasta_config(Some("169.254.1.1"));
+    let entries = vec!["bin".to_string()];
+    let e = build(&spec(&cfg, &slot, &entries, &[])).unwrap_err();
+    assert!(e.to_string().contains("resolver file"), "{e}");
+}
+
+#[test]
+fn a_link_is_mounted_over_at_its_target_and_a_plain_file_at_itself() {
+    let t = TempDir::new();
+    let real = t.file("run/stub-resolv.conf", "x");
+    let link = t.path().join("etc-resolv.conf");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(mount_point_of(&link), fs::canonicalize(&real).unwrap());
+    assert_eq!(mount_point_of(&real), fs::canonicalize(&real).unwrap());
+    let missing = t.path().join("not-there");
+    assert_eq!(mount_point_of(&missing), missing);
 }

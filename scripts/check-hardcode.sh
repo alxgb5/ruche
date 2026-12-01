@@ -3,9 +3,9 @@
 # port number, secret-like string. Test files (tests.rs, testutil.rs) are not scanned.
 #
 # One closed exception: in `sandbox.rs` (directly in the scanned directory, nowhere else), a line
-# that carries `// hardcode-ok: <reason>` may hold the literals "/proc", "/dev", "/dev/shm" and
-# "/tmp", the structural mount points of the sandbox. Those four literals are removed from such a
-# line before it is scanned; every other value on it, and the same marker anywhere else or with
+# that carries `// hardcode-ok: <reason>` may hold the literals "/proc", "/dev", "/dev/shm", "/tmp"
+# and "/etc/resolv.conf", the structural mount points of the sandbox. Those literals are removed from
+# such a line before it is scanned; every other value on it, and the same marker anywhere else or with
 # another path, is still refused.
 # Usage: scripts/check-hardcode.sh [source-dir]      scripts/check-hardcode.sh --self-test
 set -euo pipefail
@@ -19,7 +19,7 @@ scan() {
     # Comment-only lines are skipped.
     body=$(grep -vE '^[[:space:]]*//' "$file" || true)
     if [ "$file" = "$dir/$MARKED_FILE" ]; then
-      body=$(printf '%s\n' "$body" | sed -E '/hardcode-ok: [^ ]/ s#"/(proc|dev/shm|dev|tmp)"#""#g')
+      body=$(printf '%s\n' "$body" | sed -E '/hardcode-ok: [^ ]/ s#"/(proc|dev/shm|dev|tmp|etc/resolv\.conf)"#""#g')
     fi
     check() { # label, regex
       local hits
@@ -74,6 +74,7 @@ let m = "/proc";
 let m = "/proc"; // hardcode-ok:
 let m = "/proc"; // hardcode-ok: structural sandbox mount point
 let m = "/dev/shm"; // hardcode-ok: structural sandbox mount point
+let m = "/etc/resolv.conf"; // hardcode-ok: structural sandbox mount point
 CASES
   rm -f "$tmp"/*.rs
   # Refused: the marker in sandbox.rs, but with a path outside the closed list, a longer path,
@@ -85,6 +86,8 @@ CASES
     n=$((n+1))
   done <<'CASES'
 let m = "/etc"; // hardcode-ok: structural sandbox mount point
+let m = "/etc/resolv.conf.d/x"; // hardcode-ok: structural sandbox mount point
+let m = "/etc/resolv.conf";
 let m = "/tmp/data"; // hardcode-ok: structural sandbox mount point
 let m = "/dev/null"; // hardcode-ok: structural sandbox mount point
 let m = ("/proc", "/var/x"); // hardcode-ok: structural sandbox mount point

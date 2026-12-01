@@ -1,4 +1,4 @@
-use ruche::config::{self, Config, GithubAuth, Loaded, SandboxKind, SandboxNet};
+use ruche::config::{self, Config, GithubAuth, Loaded};
 use ruche::ghauth;
 use ruche::reload::Reloader;
 use ruche::repos::{Prefill, RepoCache};
@@ -39,23 +39,6 @@ fn load() -> Result<Loaded, ExitCode> {
     })
 }
 
-fn warnings(config: &Config) -> Vec<String> {
-    let mut out = Vec::new();
-    if config.sandbox.kind == SandboxKind::None {
-        out.push(format!(
-            "{}=none: jobs run without a sandbox (tests only)",
-            config::vars::SANDBOX
-        ));
-    }
-    if config.sandbox.net == Some(SandboxNet::Host) {
-        out.push(format!(
-            "{}=host: jobs can reach every service listening on the host loopback",
-            config::vars::SANDBOX_NET
-        ));
-    }
-    out
-}
-
 fn generate_key() -> ExitCode {
     match Key::generate_hex() {
         Ok(hex) => {
@@ -78,7 +61,7 @@ fn check_config() -> ExitCode {
         Err(code) => return code,
     };
     print!("{}", config::describe(&loaded.values));
-    for w in warnings(&loaded.config) {
+    for w in loaded.config.warnings() {
         eprintln!("warning: {w}");
     }
     eprintln!("configuration is valid");
@@ -172,7 +155,7 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    for w in warnings(&config) {
+    for w in config.warnings() {
         log_warn!("{w}");
     }
     let runner_settings = runners::Settings::from_config(&config, std::env::vars().collect());

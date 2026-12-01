@@ -52,6 +52,7 @@ fn settings(t: &TempDir, runner_script: &str, bwrap: PathBuf, check: &[&str]) ->
             bwrap_path: Some(bwrap),
             net: Some(SandboxNet::Host),
             pasta_path: None,
+            dns_forward: None,
             ro_binds: vec![ro],
             ro_mounts: vec![],
             rw_binds: vec![],

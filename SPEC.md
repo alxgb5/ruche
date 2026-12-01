@@ -398,10 +398,16 @@ Network (`RUCHE_SANDBOX_NET`):
   (passt 2026-01, Ubuntu 26.04, user namespaces allowed): loopback and public address of the host
   refused, Internet by address reachable. **To be preferred over `host` once the start-up network
   check passes on your host.**
-- DNS: `pasta` copies the host's resolver list. On a host whose resolver file points to a local stub
-  (systemd-resolved: a loopback address, not reachable from a namespace of its own) no name resolves
-  inside. Show the real resolver list instead with `RUCHE_SANDBOX_RO_MOUNTS`, for example the file
-  of the real upstream servers shown as the resolver file (see `docs/operations.md`).
+- DNS: `pasta` copies the host's resolver list. On a host whose resolver is a loopback address
+  (systemd-resolved's stub, Docker's embedded resolver: not reachable from a namespace of its own)
+  no name resolves inside. **`RUCHE_SANDBOX_DNS_FORWARD=<address>` fixes that for every host**:
+  `pasta` is given `--dns-forward <address>` (it answers there and asks the host's resolver, loopback
+  or not), and Ruche writes, for each slot, a resolver file holding `nameserver <address>` and mounts
+  it read-only over the job's resolver file (at its real path when the host's is a link, as `bwrap`
+  cannot mount over a link whose target the sandbox does not have). Nothing else changes: the
+  gateway is still not mapped to the host and no port is forwarded. Without the variable, show the
+  real resolver list with `RUCHE_SANDBOX_RO_MOUNTS`, for example the file of the real upstream
+  servers shown as the resolver file (see `docs/operations.md`). No effect with `host`.
 - Start-up network check with `pasta` (after the runner's check command): the Ruche program runs
   inside the sandbox (`ruche net-probe`) and must connect to the GitHub API host **by its name**
   (address, route and resolver work), and must NOT connect to a listener that the check itself
@@ -507,6 +513,7 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_BWRAP_PATH` | `bwrap` | Path of the `bwrap` executable. |
 | `RUCHE_SANDBOX_NET` | `bwrap` | `pasta` (own loopback, Internet through NAT) or `host` (shared network, warning). |
 | `RUCHE_PASTA_PATH` | `pasta` | Path of the `pasta` executable. |
+| `RUCHE_SANDBOX_DNS_FORWARD` | optional | With `pasta`: an address that `pasta` forwards to the host's resolver; the job's resolver file names it. Makes names resolve whatever the host's resolver is. No effect with `host`. |
 | `RUCHE_SANDBOX_RO_BINDS` | `bwrap` | Host files or dirs mounted read-only at the same path. `check-config` refuses any entry that overlaps `RUCHE_DATA_DIR`, the env file, the log file (`RUCHE_LOG_FILE`, it holds the output of every slot) or a secret file (`*_FILE`), in either direction (a parent folder such as a home directory would let every job read the token), with the same canonicalisation as for writable binds. The runner directory itself may be bound read-only. |
 | `RUCHE_SANDBOX_RO_MOUNTS` | optional | `/host/path:/path/inside` pairs: a host file shown read-only at another path (the real resolver list on a systemd-resolved host). Mounted after the plain read-only binds, so it wins over them. The host side gets the same overlap refusal as `RUCHE_SANDBOX_RO_BINDS`. |
 | `RUCHE_SANDBOX_RW_BINDS` | optional | Host files or dirs mounted read-write at the same path. `check-config` refuses any entry that overlaps `RUCHE_RUNNER_DIR`, `RUCHE_DATA_DIR`, the env file or a secret file (`*_FILE`), after path canonicalisation and symlink resolution, in either direction (parent or child). Any `..` component in a bind entry is refused, and a path that cannot be resolved counts as overlapping. |
@@ -540,7 +547,7 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_UI_PASSWORD_MIN_CHARS` | optional | Shortest password accepted when it is set in the UI. |
 | `RUCHE_UI_ALLOW_NON_LOOPBACK` | optional | Must be `true` to bind a non-loopback address. TLS is expected from a reverse proxy. |
 | `RUCHE_UI_COOKIE_SECURE` | optional | `true` adds the `Secure` flag to the session cookie. |
-| `RUCHE_UI_TRUSTED_PROXY` | optional | IP addresses of reverse proxies whose `X-Forwarded-For` is believed (the last address, appended by the proxy). Unset: the peer address is used. |
+| `RUCHE_UI_TRUSTED_PROXY` | optional | IP addresses of reverse proxies whose `X-Forwarded-For` is believed (the last address, appended by the proxy). Unset: the peer address is used. Ruche warns at start when it is empty while the page listens on a non-loopback address (behind a proxy every visitor then shares one login lockout). |
 | `RUCHE_UI_REFRESH_SECS` | optional | Reload period of the whole dashboard page, for a browser without scripts. Leave it unset when live updates work. |
 | `RUCHE_UI_SESSION_TTL_SECS` | UI on | Session lifetime. |
 | `RUCHE_UI_LOGIN_MAX_FAILURES` | UI on | Failed logins before a lock. |
