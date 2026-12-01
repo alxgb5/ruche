@@ -134,3 +134,28 @@ async fn the_list_is_dropped_when_github_is_disconnected() {
     assert_eq!(c.get().await.snapshot.unwrap().repos.len(), 1);
     assert_eq!(server.count(), 2);
 }
+
+#[tokio::test]
+async fn the_first_load_waits_quietly_without_a_credential() {
+    let server = MockServer::start(|_| MockResponse::json(200, ONE_REPO)).await;
+    let c = cache(&server.url(), Duration::from_secs(3600));
+    c.client.set_token(None);
+    assert_eq!(c.prefill().await, Prefill::Waiting);
+    assert_eq!(
+        server.count(),
+        0,
+        "nothing is asked, nothing is logged as an error"
+    );
+    assert!(c.get().await.error.is_none());
+    // The stored credential is given to the client: the same call now loads the list.
+    c.client
+        .set_token(Some(Secret::new("tok-stored".to_string())));
+    assert_eq!(c.prefill().await, Prefill::Loaded(1));
+}
+
+#[tokio::test]
+async fn the_first_load_reports_a_real_failure() {
+    let server = MockServer::start(|_| MockResponse::json(500, "{}")).await;
+    let c = cache(&server.url(), Duration::from_secs(3600));
+    assert!(matches!(c.prefill().await, Prefill::Failed(_)));
+}

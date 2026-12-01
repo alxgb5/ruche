@@ -1,7 +1,7 @@
 use ruche::config::{self, Config, GithubAuth, Loaded, SandboxKind, SandboxNet};
 use ruche::ghauth;
 use ruche::reload::Reloader;
-use ruche::repos::RepoCache;
+use ruche::repos::{Prefill, RepoCache};
 use ruche::runners::{self, Manager};
 use ruche::selftest;
 use ruche::vault::{self, AppIdentity, Key, Shared, Vault};
@@ -322,17 +322,6 @@ fn run() -> ExitCode {
     let ui = config.ui.clone();
     let core = config.core.clone();
     let result = runtime.block_on(async move {
-        // Fill the list before the first visit, so that the first page does not wait for GitHub.
-        if let Some(cache) = repos.clone() {
-            tokio::spawn(async move {
-                let view = cache.get().await;
-                match (&view.snapshot, &view.error) {
-                    (Some(s), _) => log_info!("loaded {} repositories", s.repos.len()),
-                    (None, Some(e)) => log_error!("cannot load the repository list: {e}"),
-                    (None, None) => {}
-                }
-            });
-        }
         if let Some(settings) = &runner_settings {
             selftest::run(settings)
                 .await
@@ -348,6 +337,19 @@ fn run() -> ExitCode {
             }
             None => None,
         };
+        // Fill the list before the first visit, so that the first page does not wait for GitHub.
+        // After `auth.start()`: that is what gives the stored credential to the client.
+        if let Some(cache) = repos.clone() {
+            tokio::spawn(async move {
+                match cache.prefill().await {
+                    Prefill::Loaded(n) => log_info!("loaded {n} repositories"),
+                    Prefill::Waiting => {
+                        log_info!("repository list: waiting for GitHub to be connected")
+                    }
+                    Prefill::Failed(e) => log_error!("cannot load the repository list: {e}"),
+                }
+            });
+        }
         let manager = match runner_settings {
             Some(settings) => {
                 let m = Manager::start(settings, client.clone(), repos.clone())

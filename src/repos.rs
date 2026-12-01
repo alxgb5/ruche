@@ -17,6 +17,15 @@ pub struct View {
     pub error: Option<String>,
 }
 
+/// Result of the first load at start.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Prefill {
+    Loaded(usize),
+    /// No credential yet (App mode before the first connection): nothing was asked, nothing is wrong.
+    Waiting,
+    Failed(String),
+}
+
 pub struct RepoCache {
     client: Arc<Client>,
     ttl: Duration,
@@ -83,6 +92,19 @@ impl RepoCache {
             .as_ref()
             .map(|s| s.repos.clone())
             .unwrap_or_default()
+    }
+
+    /// The first load, at start: what the log says about it.
+    pub async fn prefill(&self) -> Prefill {
+        if !self.client.is_connected() {
+            return Prefill::Waiting;
+        }
+        let view = self.get().await;
+        match (view.snapshot, view.error) {
+            (Some(s), _) => Prefill::Loaded(s.repos.len()),
+            (None, Some(e)) => Prefill::Failed(e),
+            (None, None) => Prefill::Waiting,
+        }
     }
 
     /// Asks GitHub again now (conditional requests make an unchanged list cheap).
