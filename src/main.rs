@@ -17,6 +17,7 @@ fn main() -> ExitCode {
         Some("check-config") => check_config(),
         Some("run") => run(),
         Some("sandbox-exec") => sandbox_exec(),
+        Some(selftest::PROBE_COMMAND) => net_probe(),
         _ => {
             eprint!("{USAGE}");
             ExitCode::from(2)
@@ -64,6 +65,31 @@ fn check_config() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `ruche net-probe <host> <port> <seconds>`: one TCP connection (used by the start-up check, run
+/// inside the sandbox). Exit code 0 when it connects.
+fn net_probe() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let parsed = match args.as_slice() {
+        [host, port, secs] => port
+            .parse::<u16>()
+            .ok()
+            .zip(secs.parse::<u64>().ok())
+            .map(|(p, s)| (host.clone(), p, std::time::Duration::from_secs(s))),
+        _ => None,
+    };
+    let Some((host, port, timeout)) = parsed else {
+        eprintln!("usage: ruche net-probe <host> <port> <seconds>");
+        return ExitCode::from(2);
+    };
+    match selftest::net_probe(&host, port, timeout) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// `ruche sandbox-exec <command> [args]`: the command runs in the configured sandbox.
 fn sandbox_exec() -> ExitCode {
     let command: Vec<String> = std::env::args().skip(2).collect();
@@ -95,7 +121,7 @@ fn run() -> ExitCode {
         Ok(l) => l,
         Err(code) => return code,
     };
-    let shown = config::describe(&loaded.values);
+    let running_values = loaded.values.clone();
     let config = loaded.config;
     let process_env: std::collections::HashMap<String, String> = std::env::vars().collect();
     if let Err(e) = log::init(
@@ -200,7 +226,7 @@ fn run() -> ExitCode {
             _ => None,
         };
         // SIGHUP and the "Reload" button read the configuration again.
-        let reloader = Arc::new(Reloader::new(process_env, manager.clone(), shown));
+        let reloader = Arc::new(Reloader::new(process_env, manager.clone(), running_values));
         if let Ok(mut hangup) = signal(SignalKind::hangup()) {
             let reloader = reloader.clone();
             tokio::spawn(async move {

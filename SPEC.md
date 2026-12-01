@@ -246,20 +246,29 @@ Rules:
 - Ruche never reaches inside the job's PID namespace; the watchdog works on host PIDs.
 
 Network (`RUCHE_SANDBOX_NET`):
-- `pasta`: `bwrap --unshare-net` plus `pasta` (rootless, `RUCHE_PASTA_PATH`). The job gets Internet
-  through a NAT gateway and a loopback of its own. Services listening on the host loopback, Ruche's
-  UI port included, are not reachable unless explicitly forwarded. **Recommended.**
+- `pasta`: the whole `bwrap` command runs inside a network namespace made by `pasta` (rootless,
+  `RUCHE_PASTA_PATH`). The job gets Internet through a user-space gateway and a loopback of its own.
+  Services listening on the host loopback, Ruche's UI port included, are not reachable. The command
+  line is `pasta --quiet --config-net --no-map-gw -t none -u none -T none -U none -- bwrap ...`:
+  `--config-net` gives the namespace its address and route (without it there is no network at all,
+  found by the review of M4a on a real host), `--no-map-gw` removes the gateway as a way to the host,
+  the four `none` forward no port in either direction. Checked by review on a host with `pasta`
+  (passt 2026-01, Ubuntu 26.04, user namespaces allowed): loopback and public address of the host
+  refused, Internet by address reachable. **To be preferred over `host` once the start-up network
+  check passes on your host.**
+- DNS: `pasta` copies the host's resolver list. On a host whose resolver file points to a local stub
+  (systemd-resolved: a loopback address, not reachable from a namespace of its own) no name resolves
+  inside. Show the real resolver list instead with `RUCHE_SANDBOX_RO_MOUNTS`, for example the file
+  of the real upstream servers shown as the resolver file (see `docs/operations.md`).
+- Start-up network check with `pasta` (after the runner's check command): the Ruche program runs
+  inside the sandbox (`ruche net-probe`) and must connect to the GitHub API host **by its name**
+  (address, route and resolver work), and must NOT connect to a listener that the check itself
+  opens on the host loopback (the isolation holds). If not, Ruche refuses to start and says which
+  one failed. The host's public address is not probed.
 - `host`: the network is shared. Every service listening on the host loopback is reachable from
-  jobs, not only Ruche. Allowed, with a warning at start, when `pasta` is not available.
-- With `pasta`, Ruche starts `pasta ... -- bwrap ...`: the sandbox runs inside a network namespace
-  of its own, the gateway address is not mapped to the host (`--no-map-gw`) and no port is
-  forwarded in either direction. **This command line was written from the documentation and could
-  not be tried where Ruche was developed** (no `pasta`, no user namespaces there): the start-up
-  self-test refuses to start Ruche if it does not work on the host, but it does not prove the
-  isolation. To prove it, run `ruche sandbox-exec` with a program that connects to a listener on the
-  host loopback (it must fail) and to the Internet (it must work) and write the result here.
-- Availability on a given host is not assumed: `pasta` and `slirp4netns` are not installed on the
-  current server, and installing them is outside Ruche's scope (needs the host owner's approval).
+  jobs, not only Ruche. Allowed, with a warning at start.
+- Availability on a given host is not assumed: `pasta` is not installed on the development server,
+  and installing it is outside Ruche's scope (needs the host owner's approval).
 
 Known limitations (documented, as in the prototype):
 - A job sees the **skeleton** of the parent directories of its own slot (empty directories named
@@ -281,9 +290,18 @@ Booleans are `true` or `false`. Lists are comma-separated. Durations are in seco
 `ruche check-config` validates everything and prints the effective config with secrets redacted.
 
 An optional `RUCHE_ENV_FILE` (dotenv syntax) is read at start and on reload. Variables set in the
-real process environment win and cannot be reloaded; the others can. On reload, the whole config is
-re-validated; if invalid, the old one stays and the error is logged. Sandbox changes apply to the
-next runner start, a running job is never interrupted.
+real process environment win and cannot be reloaded; the others can be read again. On reload, the
+whole config is re-validated; if invalid, the running one stays and the problems are shown.
+**A reload applies only what can change while Ruche runs, from the next runner start, never
+interrupting a job:** `RUCHE_RUNNER_LABELS`, `RUCHE_GITHUB_RUNNER_GROUP_ID`, `RUCHE_POLL_INTERVAL_SECS`,
+`RUCHE_IDLE_RUNNERS`, `RUCHE_MAX_CONCURRENT_JOBS`, `RUCHE_SHUTDOWN_GRACE_SECS`,
+`RUCHE_RESTART_BACKOFF_MIN_SECS`/`_MAX_SECS`, `RUCHE_JOB_MAX_SECS`, `RUCHE_NICE`, `RUCHE_IO_PRIORITY`,
+`RUCHE_CPU_CORES`, `RUCHE_RAM_LOW_MB`/`_HIGH_MB` (not switching the guard on or off) and
+`RUCHE_PAUSE_MAX_SECS`. **Every other change** (the GitHub address, token, version or timeout, the
+interface and its password, the log, the mode, the runner program and its arguments, the data
+directory, the runner name prefix, the whole sandbox) **is not applied**: the reload lists it as
+needing a restart, and the configuration page keeps showing the value in force. A sandbox change
+needs a restart on purpose: the start-up self-test and its warnings run again.
 
 ### Core
 
@@ -339,6 +357,7 @@ next runner start, a running job is never interrupted.
 | `RUCHE_SANDBOX_NET` | `bwrap` | `pasta` (own loopback, Internet through NAT) or `host` (shared network, warning). |
 | `RUCHE_PASTA_PATH` | `pasta` | Path of the `pasta` executable. |
 | `RUCHE_SANDBOX_RO_BINDS` | `bwrap` | Host files or dirs mounted read-only at the same path. |
+| `RUCHE_SANDBOX_RO_MOUNTS` | optional | `/host/path:/path/inside` pairs: a host file shown read-only at another path (the real resolver list on a systemd-resolved host). Mounted after the plain read-only binds, so it wins over them. |
 | `RUCHE_SANDBOX_RW_BINDS` | optional | Host files or dirs mounted read-write at the same path. `check-config` refuses any entry that overlaps `RUCHE_RUNNER_DIR`, `RUCHE_DATA_DIR`, the env file or a secret file (`*_FILE`), after path canonicalisation and symlink resolution, in either direction (parent or child). Any `..` component in a bind entry is refused, and a path that cannot be resolved counts as overlapping. |
 | `RUCHE_SANDBOX_SYMLINKS` | optional | `link:target` pairs created in the sandbox root. |
 | `RUCHE_SANDBOX_PATH` | `bwrap` | `PATH` inside the sandbox. |
@@ -427,7 +446,8 @@ Auth and CSRF:
 | `GET /slots/{id}/logs` | Last runner output lines as escaped text (untrusted data). |
 | `GET /events` | SSE stream of slot, repository and memory changes, with a heartbeat. |
 | `GET /config` | Effective config; secrets shown only as `set` or `unset`. |
-| `POST /reload` | Same as `SIGHUP`. Shows validation errors if the new config is invalid. |
+| `POST /reload` | Same as `SIGHUP`. Invalid: 422 with every problem (variable names, never values), nothing changes. Valid: what can change live is applied, every other changed variable is listed as needing a restart (and is not applied). |
+| `GET /config` | The configuration in force (not the file's), secrets shown as `set`/`unset`. |
 
 Errors are a plain page or fragment with the right status (400, 401, 403, 404, 409, 429, 503), never
 a stack trace or a secret. A read-only JSON `GET /api/v1/status` may be added in M5 for monitoring.

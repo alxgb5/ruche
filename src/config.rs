@@ -101,6 +101,8 @@ pub struct Sandbox {
     pub net: Option<SandboxNet>,
     pub pasta_path: Option<PathBuf>,
     pub ro_binds: Vec<PathBuf>,
+    /// Host file shown at another path inside the sandbox (host path, path inside).
+    pub ro_mounts: Vec<(PathBuf, PathBuf)>,
     pub rw_binds: Vec<PathBuf>,
     pub symlinks: Vec<(String, String)>,
     pub path: Option<String>,
@@ -603,6 +605,7 @@ fn build_sandbox(r: &mut Reader) -> Option<Sandbox> {
         ),
     );
     let ro_binds = bind_list(r, vars::SANDBOX_RO_BINDS, Need::When(bwrap, why), true);
+    let ro_mounts = build_mounts(r);
     let rw_binds = bind_list(r, vars::SANDBOX_RW_BINDS, Need::Optional, false);
     let symlinks = build_symlinks(r);
     let path = r.text(vars::SANDBOX_PATH, Need::When(bwrap, why));
@@ -615,6 +618,7 @@ fn build_sandbox(r: &mut Reader) -> Option<Sandbox> {
         net,
         pasta_path,
         ro_binds,
+        ro_mounts,
         rw_binds,
         symlinks,
         path,
@@ -638,6 +642,32 @@ fn bind_list(r: &mut Reader, name: &str, need: Need, must_exist: bool) -> Vec<Pa
             } else {
                 out.push(p);
             }
+        }
+    }
+    out
+}
+
+fn build_mounts(r: &mut Reader) -> Vec<(PathBuf, PathBuf)> {
+    let Some(items) = r.list(vars::SANDBOX_RO_MOUNTS, Need::Optional) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let parsed = item.split_once(':').and_then(|(host, inside)| {
+            let (host, inside) = (PathBuf::from(host), PathBuf::from(inside));
+            let ok = host.is_absolute()
+                && inside.is_absolute()
+                && !paths::has_parent_component(&host)
+                && !paths::has_parent_component(&inside)
+                && host.exists();
+            ok.then_some((host, inside))
+        });
+        match parsed {
+            Some(pair) => out.push(pair),
+            None => r.error(
+                vars::SANDBOX_RO_MOUNTS,
+                "each item must look like /host/path:/path/inside, both absolute without '..', the host path must exist",
+            ),
         }
     }
     out

@@ -36,11 +36,34 @@ must be unique per instance, because Ruche deletes the runners with its prefix t
 ## Reload
 
 `kill -HUP <pid>`, or the *Reload* button of the configuration page, reads the env file again
-(variables of the process environment cannot change while it runs). A valid change applies from the
-next runner start: a job that runs is never interrupted. An invalid change is refused, the running
-configuration is kept, and the problems are logged and shown (variable names, never values).
-Some settings need a restart (data directory, runner name prefix, `RUCHE_PROC_DIR`, the job process
-name, the watchdog period, switching the memory guard on or off); Ruche says which.
+(variables of the process environment cannot change while it runs). An invalid change is refused:
+the running configuration is kept and the problems are shown (variable names, never values).
+
+A valid reload applies **only** what can change while Ruche runs, from the next runner start (a job
+that runs is never interrupted): runner labels and group, polling period, idle runners, cap,
+shutdown grace, restart backoff, job time limit, niceness, I/O priority, CPU cores, memory
+thresholds and pause limit. **Everything else is not applied** and is listed as needing a restart:
+the GitHub address and token (a token that is about to expire needs a restart after it is
+changed), the interface and its password, the log, the mode, the runner program, the data directory,
+the name prefix, the whole sandbox (it is checked again at start). The configuration page shows the
+values in force, not the file's.
+
+## Network with `pasta`
+
+`RUCHE_SANDBOX_NET=pasta` gives each job a network of its own: Internet works, the host's loopback
+(and so Ruche's own port and every local service) does not. At start Ruche checks it from inside the
+sandbox: the GitHub API host must be reachable by its name, a listener on the host loopback must not.
+
+On a host where the resolver file points to a local stub (systemd-resolved: a loopback address),
+names do not resolve inside a namespace of its own. Show the real resolver list instead:
+
+```
+RUCHE_SANDBOX_RO_MOUNTS=/run/systemd/resolve/resolv.conf:/etc/resolv.conf
+```
+
+(the first path is the file of real upstream servers on such hosts, the second the resolver file
+inside the sandbox; do not list the second path in `RUCHE_SANDBOX_RO_BINDS` as well). If the check
+fails, Ruche refuses to start and says whether the network or the isolation failed.
 
 ## Limits and memory guard
 

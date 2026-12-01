@@ -87,6 +87,8 @@ pub struct Spec<'a> {
     pub entrypoint: &'a Path,
     pub args: &'a [String],
     pub slot: &'a SlotDirs,
+    /// More read-only paths shown at the same path (the self-test shows the Ruche program).
+    pub extra_ro_binds: &'a [PathBuf],
 }
 
 /// A command to run: program, arguments and working directory. The environment is separate.
@@ -161,6 +163,12 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
     for p in &cfg.ro_binds {
         pair("--ro-bind", p, p, &mut a);
     }
+    for p in spec.extra_ro_binds {
+        pair("--ro-bind", p, p, &mut a);
+    }
+    for (host, inside) in &cfg.ro_mounts {
+        pair("--ro-bind", host, inside, &mut a);
+    }
     for (link, target) in &cfg.symlinks {
         a.push("--symlink".into());
         a.push(target.into());
@@ -209,8 +217,9 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
     // `pasta` starts the command in new user and network namespaces, with Internet access through
     // a user-space gateway and a loopback of its own. Its options turn off every shortcut to the
     // host (the gateway address is not mapped to the host, no port is forwarded either way).
-    // NOT TESTED where Ruche was written (no pasta, no user namespaces): the start-up self-test
-    // refuses to start Ruche if this command line does not work on the host.
+    // Checked by review on a host with pasta and user namespaces: with `--config-net` the loopback
+    // and the public address of the host are refused and the Internet works. The start-up
+    // self-test checks it again on every start.
     let pasta = cfg
         .pasta_path
         .clone()
@@ -226,10 +235,12 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
     })
 }
 
-/// Options of `pasta` (passt): quiet, no mapping of the gateway to the host, no forwarded port in
-/// any direction.
+/// Options of `pasta` (passt): quiet, network configured in the namespace (without it the
+/// namespace has no address and no route), no mapping of the gateway to the host, no forwarded
+/// port in any direction.
 const PASTA_OPTIONS: &[&str] = &[
     "--quiet",
+    "--config-net",
     "--no-map-gw",
     "-t",
     "none",
