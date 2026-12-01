@@ -717,7 +717,10 @@ pub fn client_from_config(github: &crate::config::Github) -> Option<Result<Clien
     let settings = Settings {
         api_url: github.api_url.clone()?,
         api_version: github.api_version.clone()?,
-        token: github.token.clone()?,
+        token: match github.auth {
+            Some(crate::config::GithubAuth::App) => Secret::new(String::new()),
+            _ => github.token.clone()?,
+        },
         timeout: github.http_timeout?,
         user_agent: format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
     };

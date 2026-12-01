@@ -1,20 +1,24 @@
-use ruche::config::{self, Config, Loaded, SandboxKind, SandboxNet};
+use ruche::config::{self, Config, GithubAuth, Loaded, SandboxKind, SandboxNet};
+use ruche::ghauth;
 use ruche::reload::Reloader;
 use ruche::repos::RepoCache;
 use ruche::runners::{self, Manager};
 use ruche::selftest;
+use ruche::vault::{self, AppIdentity, Key, Vault};
 use ruche::web::{self, AppState, Settings};
 use ruche::{log, log_debug, log_error, log_info, log_warn};
 use std::os::unix::fs::DirBuilderExt;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "usage: ruche <command>\n\ncommands:\n  check-config  validate the RUCHE_* variables and print them (secrets hidden)\n  run           start Ruche\n  sandbox-exec  run a command in the configured sandbox (to check by hand what a job can do)\n";
+const USAGE: &str = "usage: ruche <command>\n\ncommands:\n  check-config  validate the RUCHE_* variables and print them (secrets hidden)\n  generate-key  print a new key for the encrypted store (save it in the file RUCHE_TOKEN_STORE_KEY_FILE names, mode 0600)\n  run           start Ruche\n  sandbox-exec  run a command in the configured sandbox (to check by hand what a job can do)\n";
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("check-config") => check_config(),
+        Some("generate-key") => generate_key(),
         Some("run") => run(),
         Some("sandbox-exec") => sandbox_exec(),
         Some(selftest::PROBE_COMMAND) => net_probe(),
@@ -50,6 +54,22 @@ fn warnings(config: &Config) -> Vec<String> {
         ));
     }
     out
+}
+
+fn generate_key() -> ExitCode {
+    match Key::generate_hex() {
+        Ok(hex) => {
+            println!("{hex}");
+            eprintln!(
+                "Save it in a file of mode 0600 and give its path in RUCHE_TOKEN_STORE_KEY_FILE."
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("ruche: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn check_config() -> ExitCode {
@@ -181,6 +201,54 @@ fn run() -> ExitCode {
             config.github.repo_list_ttl.unwrap_or_default(),
         ))
     });
+    // The connection made from the UI: the store and its key.
+    let auth_parts = match (&config.github.auth, &config.github.app) {
+        (Some(GithubAuth::App), Some(app)) => {
+            let key = match &app.key_file {
+                Some(path) => Key::load(path).map_err(|e| e.to_string()),
+                None => {
+                    let path = config.core.data_dir.join(vault::KEY_FILE);
+                    Key::load_or_create(&path).map(|(k, created)| {
+                        if created {
+                            log_warn!(
+                                "created the key of the encrypted store next to the data (set RUCHE_TOKEN_STORE_KEY_FILE to keep it elsewhere): it protects against a copy of the store file, not against someone who can read this directory"
+                            );
+                        }
+                        k
+                    })
+                    .map_err(|e| e.to_string())
+                }
+            };
+            let key = match key {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("ruche: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let env_app = app.env_app.as_ref().map(|a| AppIdentity {
+                client_id: a.client_id.clone(),
+                client_secret: a.client_secret.clone(),
+                slug: a.slug.clone(),
+            });
+            if let Some(c) = &client {
+                c.use_installations();
+            }
+            Some((
+                ghauth::Settings {
+                    web_url: config.github.web_url.clone().unwrap_or_default(),
+                    api_url: config.github.api_url.clone().unwrap_or_default(),
+                    public_url: app.public_url.clone(),
+                    flow_ttl: config.ui.as_ref().map_or(Duration::ZERO, |u| u.session_ttl),
+                    timeout: config.github.http_timeout.unwrap_or_default(),
+                    user_agent: format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+                    env_app,
+                },
+                Vault::new(config.core.data_dir.join(vault::STORE_FILE), key),
+            ))
+        }
+        _ => None,
+    };
     let seeds: Vec<String> = config
         .github
         .repos
@@ -207,6 +275,15 @@ fn run() -> ExitCode {
                 .map_err(|e| std::io::Error::other(format!("the sandbox self-test failed: {e}")))?;
             log_info!("sandbox self-test passed");
         }
+        let auth = match auth_parts {
+            Some((settings, vault)) => {
+                let a = ghauth::Auth::open(settings, vault, client.clone())
+                    .map_err(std::io::Error::other)?;
+                a.start();
+                Some(a)
+            }
+            None => None,
+        };
         let manager = match runner_settings {
             Some(settings) => {
                 let m = Manager::start(settings, client.clone(), repos.clone())
@@ -229,11 +306,12 @@ fn run() -> ExitCode {
         }
         let served = match ui {
             Some(ui) => {
-                let state = AppState::with_reloader(
+                let state = AppState::with_auth(
                     Settings::from_config(&ui, &core),
                     repos.clone(),
                     manager.clone(),
                     Some(reloader.clone()),
+                    auth.clone(),
                 );
                 let listener = web::bind(ui.bind).await?;
                 log_info!("web UI listening on {}", listener.local_addr()?);
