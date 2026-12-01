@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form"] }
+futures-util = { version = "0.3.34", default-features = false }
 getrandom = "0.4.3"
 libc = "0.2.191"
 maud = { version = "0.27.0", features = ["axum"] }
