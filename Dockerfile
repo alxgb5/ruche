@@ -42,9 +42,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean
 ARG RUCHE_UID=10001
 RUN useradd --uid "$RUCHE_UID" --create-home --shell /usr/sbin/nologin ruche \
-    && mkdir -p /data /runner && chown ruche:ruche /data /runner
+    && mkdir -p /data /opt/ruche && chown ruche:ruche /data /opt/ruche
 COPY --from=build /src/target/release/ruche /usr/local/bin/ruche
-COPY --from=runner --chown=ruche:ruche /runner /runner
+# The runner sits under a directory that Ruche owns: the updater exchanges directories next to it.
+COPY --from=runner --chown=ruche:ruche /runner /opt/ruche/runner
 USER ruche
 # Everything else (addresses, limits, the sandbox) comes from RUCHE_* variables: see .env.example.
 ENTRYPOINT ["/usr/local/bin/ruche"]
