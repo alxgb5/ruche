@@ -38,6 +38,7 @@ fn with_ui(t: &TempDir, e: &mut Env) {
     set(e, vars::GITHUB_API_VERSION, "2022-11-28");
     set(e, vars::GITHUB_TOKEN, "tok-for-tests");
     set(e, vars::GITHUB_HTTP_TIMEOUT_SECS, "20");
+    set(e, vars::GITHUB_REPO_LIST_TTL_SECS, "300");
     let _ = t;
 }
 
@@ -167,6 +168,7 @@ fn jit_mode_requires_its_variables() {
         vars::GITHUB_API_VERSION,
         vars::GITHUB_TOKEN,
         vars::GITHUB_HTTP_TIMEOUT_SECS,
+        vars::GITHUB_REPO_LIST_TTL_SECS,
         vars::GITHUB_RUNNER_GROUP_ID,
         vars::POLL_INTERVAL_SECS,
         vars::IDLE_RUNNERS,
@@ -448,6 +450,7 @@ fn writable_bind_cannot_cover_runner_data_env_file_or_secret_file() {
         set(&mut e, vars::GITHUB_API_URL, "https://api.example.test");
         set(&mut e, vars::GITHUB_API_VERSION, "2022-11-28");
         set(&mut e, vars::GITHUB_HTTP_TIMEOUT_SECS, "20");
+        set(&mut e, vars::GITHUB_REPO_LIST_TTL_SECS, "300");
         e.remove(vars::GITHUB_TOKEN);
         set(&mut e, vars::GITHUB_TOKEN_FILE, secret.to_str().unwrap());
         set(&mut e, vars::SANDBOX_RW_BINDS, bind.to_str().unwrap());
@@ -638,4 +641,35 @@ fn trusted_proxies_are_parsed_and_validated() {
         vars_in(&Config::load(&e).unwrap_err()),
         vec![vars::UI_TRUSTED_PROXY]
     );
+}
+
+#[test]
+fn api_url_must_be_https_except_for_a_loopback_address() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    for ok in [
+        "https://api.example.test",
+        "https://api.example.test/api/v3",
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080/x",
+    ] {
+        set(&mut e, vars::GITHUB_API_URL, ok);
+        assert!(Config::load(&e).is_ok(), "{ok} should be accepted");
+    }
+    for bad in [
+        "http://api.example.test",
+        "http://192.0.2.5",
+        "http://localhost:8080",
+        "ftp://127.0.0.1",
+        "api.example.test",
+    ] {
+        set(&mut e, vars::GITHUB_API_URL, bad);
+        let errors = Config::load(&e).unwrap_err();
+        assert_eq!(
+            vars_in(&errors),
+            vec![vars::GITHUB_API_URL],
+            "{bad} should be refused"
+        );
+    }
 }
