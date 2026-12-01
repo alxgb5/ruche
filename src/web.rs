@@ -9,7 +9,7 @@ pub use auth::{Sessions, Throttle, constant_time_eq};
 use crate::config::{Core, Mode, Ui};
 use crate::reload::{Outcome, Reloader};
 use crate::repos::RepoCache;
-use crate::runners::{ConnectError, Manager};
+use crate::runners::{ConnectError, Manager, RestartError};
 use crate::secret::Secret;
 use axum::Router;
 use axum::extract::{ConnectInfo, Form, Path, State};
@@ -19,14 +19,18 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 
 /// Name of the session cookie (fixed internal name).
 const SESSION_COOKIE: &str = "ruche_session";
@@ -34,8 +38,10 @@ const SESSION_COOKIE: &str = "ruche_session";
 /// Policy sent with every response: nothing from outside, no framing, no inline script or style.
 const CSP: &str = "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
-/// Embedded stylesheet.
+/// Embedded files (vendored htmx, see `assets/README.md`).
 const STYLESHEET: &str = include_str!("../assets/app.css");
+const HTMX: &str = include_str!("../assets/htmx.min.js");
+const APP_SCRIPT: &str = include_str!("../assets/app.js");
 
 /// What the web part needs from the configuration.
 #[derive(Clone)]
@@ -47,6 +53,8 @@ pub struct Settings {
     pub login_max_failures: u32,
     pub login_lock: Duration,
     pub refresh: Option<Duration>,
+    pub sse_keepalive: Duration,
+    pub sse_max_streams: usize,
     pub mode: Mode,
 }
 
@@ -60,6 +68,8 @@ impl Settings {
             login_max_failures: ui.login_max_failures,
             login_lock: ui.login_lock,
             refresh: ui.refresh,
+            sse_keepalive: ui.sse_keepalive,
+            sse_max_streams: ui.sse_max_streams,
             mode: core.mode,
         }
     }
@@ -72,6 +82,10 @@ pub struct AppState {
     reloader: Option<Arc<Reloader>>,
     sessions: Mutex<Sessions>,
     throttle: Mutex<Throttle>,
+    /// Live streams open now.
+    streams: Arc<AtomicUsize>,
+    /// Turns true when the server is asked to stop: the streams end (they would keep it up).
+    closing: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -97,6 +111,8 @@ impl AppState {
             reloader,
             sessions: Mutex::new(Sessions::default()),
             throttle: Mutex::new(throttle),
+            streams: Arc::new(AtomicUsize::new(0)),
+            closing: watch::channel(false).0,
         })
     }
 }
@@ -138,6 +154,8 @@ pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/static/app.css", get(stylesheet))
+        .route("/static/htmx.min.js", get(htmx_script))
+        .route("/static/app.js", get(app_script))
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
         .route("/config", get(config_page))
@@ -145,6 +163,11 @@ pub fn router(state: Shared) -> Router {
         .route("/repos/refresh", post(refresh_repos))
         .route("/repos/{owner}/{name}/connect", post(connect_repo))
         .route("/repos/{owner}/{name}/disconnect", post(disconnect_repo))
+        .route("/live", get(live_fragment))
+        .route("/events", get(events))
+        .route("/slots/{id}/logs", get(slot_logs))
+        .route("/slots/{id}/restart", post(restart_slot))
+        .route("/api/v1/status", get(status_json))
         .route("/", get(index))
         .layer(middleware::from_fn(guard))
         .with_state(state)
@@ -161,11 +184,16 @@ pub async fn serve(
     state: Shared,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let closing = state.closing.clone();
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        // The live streams never end by themselves: tell them, or the server waits for them.
+        closing.send_replace(true);
+    })
     .await
 }
 
@@ -244,6 +272,17 @@ async fn health() -> impl IntoResponse {
 
 async fn stylesheet() -> impl IntoResponse {
     ([(CONTENT_TYPE, "text/css; charset=utf-8")], STYLESHEET)
+}
+
+async fn htmx_script() -> impl IntoResponse {
+    ([(CONTENT_TYPE, "text/javascript; charset=utf-8")], HTMX)
+}
+
+async fn app_script() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        APP_SCRIPT,
+    )
 }
 
 async fn login_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
@@ -327,10 +366,8 @@ async fn logout(
     ([(SET_COOKIE, cookie)], Redirect::to("/login")).into_response()
 }
 
-async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
-    let Some((_, csrf)) = current_session(&state, &headers) else {
-        return Redirect::to("/login").into_response();
-    };
+/// The part of the dashboard that changes, built from the current state.
+async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
     let view = match &state.repos {
         Some(cache) => Some(cache.get().await),
         None => None,
@@ -343,16 +380,185 @@ async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
         .map(|m| m.overview());
     let persistent = state.runners.as_ref().and_then(|m| m.persistent_view());
     let watch = state.runners.as_ref().and_then(|m| m.watch_view());
-    pages::dashboard(
-        &csrf,
-        state.settings.mode,
-        state.settings.refresh,
+    pages::live(
+        csrf,
         view.as_ref(),
         runners.as_deref(),
         persistent.as_ref(),
         watch.as_ref(),
     )
-    .into_response()
+}
+
+async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let Some((_, csrf)) = current_session(&state, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let part = live_part(&state, &csrf).await;
+    pages::dashboard(&csrf, state.settings.mode, state.settings.refresh, part).into_response()
+}
+
+/// A fragment is never answered with the login page (the browser script would put it in the
+/// page): without a session the answer is a plain 401.
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, "sign in again").into_response()
+}
+
+/// The live part of the dashboard, asked again by the browser when something changed.
+async fn live_fragment(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let Some((_, csrf)) = current_session(&state, &headers) else {
+        return unauthorized();
+    };
+    live_part(&state, &csrf).await.into_response()
+}
+
+/// Output of one slot: a fragment for the page script, a page otherwise.
+async fn slot_logs(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if current_session(&state, &headers).is_none() {
+        return unauthorized();
+    }
+    let lines = state.runners.as_ref().and_then(|m| m.slot_lines(&id));
+    let Some(lines) = lines else {
+        return (
+            StatusCode::NOT_FOUND,
+            pages::message("Not found", "There is no such runner."),
+        )
+            .into_response();
+    };
+    if headers.contains_key("hx-request") {
+        pages::logs_fragment(&id, &lines).into_response()
+    } else {
+        pages::logs_page(&id, &lines).into_response()
+    }
+}
+
+#[derive(Deserialize)]
+struct RestartForm {
+    csrf: String,
+    force: Option<String>,
+}
+
+/// Restarts one runner. A running job is stopped only when the form says so.
+async fn restart_slot(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<RestartForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let Some(manager) = &state.runners else {
+        return (
+            StatusCode::CONFLICT,
+            pages::message("Not available", "No runner is managed here."),
+        )
+            .into_response();
+    };
+    match manager.restart_slot(&id, form.force.is_some()) {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err(e) => {
+            let status = match e {
+                RestartError::Unknown => StatusCode::NOT_FOUND,
+                RestartError::Closing => StatusCode::SERVICE_UNAVAILABLE,
+                RestartError::JobRunning | RestartError::Stopping => StatusCode::CONFLICT,
+            };
+            (status, pages::message("Cannot restart", &e.to_string())).into_response()
+        }
+    }
+}
+
+/// Counts one live stream; the slot is given back when the stream is dropped.
+struct StreamSlot(Arc<AtomicUsize>);
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Server-sent events: `changed` whenever a runner or a repository changed, a comment as
+/// heartbeat. The stream ends when the session ends or Ruche stops.
+async fn events(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let Some((session, _)) = current_session(&state, &headers) else {
+        return unauthorized();
+    };
+    let Some(manager) = state.runners.clone() else {
+        return (StatusCode::NOT_FOUND, "no runner is managed here").into_response();
+    };
+    let open = state.streams.fetch_add(1, Ordering::SeqCst);
+    let slot = StreamSlot(state.streams.clone());
+    if open >= state.settings.sse_max_streams {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many live streams").into_response();
+    }
+    let keepalive = state.settings.sse_keepalive;
+    let closing = state.closing.subscribe();
+    let seen = manager.version();
+    let stream = futures_util::stream::unfold(
+        (state, manager, session, seen, closing, slot),
+        move |(state, manager, session, seen, mut closing, slot)| async move {
+            if *closing.borrow() {
+                return None;
+            }
+            let now = tokio::select! {
+                v = manager.wait_version(seen, keepalive) => v,
+                _ = closing.changed() => return None,
+            };
+            // The session may have ended (sign-out, time): the stream ends with it.
+            let alive = lock(&state.sessions)
+                .get(&session, Instant::now())
+                .is_some();
+            if !alive || manager.is_closing() {
+                return None;
+            }
+            let event = if now != seen {
+                Event::default().event("changed").data("1")
+            } else {
+                Event::default().comment("keepalive")
+            };
+            Some((
+                Ok::<Event, Infallible>(event),
+                (state, manager, session, now, closing, slot),
+            ))
+        },
+    );
+    Sse::new(stream).into_response()
+}
+
+/// Counts for monitoring (read only, same session as the pages).
+async fn status_json(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if current_session(&state, &headers).is_none() {
+        return unauthorized();
+    }
+    let mode = match state.settings.mode {
+        Mode::Persistent => "persistent",
+        Mode::Jit => "jit",
+    };
+    let runners = state.runners.as_ref().map(|m| m.status());
+    let body = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "mode": mode,
+        "runners": runners.as_ref().map(|r| serde_json::json!({
+            "repositories": r.repos,
+            "starting": r.starting,
+            "idle": r.idle,
+            "busy": r.busy,
+            "stopping": r.stopping,
+        })),
+        "memory": runners.as_ref().and_then(|r| r.watch.as_ref()).map(|w| serde_json::json!({
+            "paused": w.paused,
+            "available_mb": w.available_mb,
+            "low_mb": w.low_mb,
+        })),
+    });
+    (
+        [(CONTENT_TYPE, "application/json; charset=utf-8")],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
