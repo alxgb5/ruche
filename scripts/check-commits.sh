@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fails when a commit of this branch (compared with the base branch) has an author or committer
 # other than the allowed identity, or carries the name of an agent or an internal id in its
-# identity or its message.
+# identity or its message. A `Co-authored-by:` trailer may only name an allowed identity.
 #
 # Environment:
 #   CHECK_COMMIT_IDENTITY  the identity (or identities, one per line or separated by `;`) allowed for
@@ -11,7 +11,8 @@
 #   CHECK_COMMIT_BASE      branch to compare with (default origin/main; when it does not exist the
 #                          check is skipped and says so)
 # The names that must not appear are in scripts/agent-names.regex (also used by the privacy check).
-# The allowed identity, and `Co-authored-by:` lines, are not searched for those names.
+# Only the allowed identity itself is not searched for those names, so a `Co-authored-by:` trailer
+# for an agent fails twice: it is not an allowed identity and it carries a forbidden name.
 # Usage: scripts/check-commits.sh      scripts/check-commits.sh --self-test
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -32,7 +33,14 @@ check_range() { # repo-dir base
       printf '%s\n' "$allowed" | grep -qxF "$an <$ae>" || { echo "commit $hash: author '$an <$ae>' is not the allowed identity" >&2; status=1; }
       printf '%s\n' "$allowed" | grep -qxF "$cn <$ce>" || { echo "commit $hash: committer '$cn <$ce>' is not the allowed identity" >&2; status=1; }
     fi
-    msg=$(git -C "$dir" log -1 --format=%B "$hash" | grep -v '^Co-authored-by:' || true)
+    msg=$(git -C "$dir" log -1 --format=%B "$hash")
+    # A co-author is a contributor too: with an allowed identity set, only that identity may be named.
+    if [ -n "$allowed" ]; then
+      while IFS= read -r line; do
+        who=$(printf '%s' "${line#*:}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+        printf '%s\n' "$allowed" | grep -qxF "$who" || { echo "commit $hash: co-author '$who' is not the allowed identity" >&2; status=1; }
+      done < <(printf '%s\n' "$msg" | grep -iE '^co-authored-by:' || true)
+    fi
     scrub="$an <$ae>
 $cn <$ce>
 $msg"
@@ -65,10 +73,21 @@ self_test() {
   }
   commit "Test Bot" "bot@users.noreply.example.test" "fine"
   expect "the allowed identity passes" 0 "$ok"
-  commit "Test Bot" "bot@users.noreply.example.test" "fine too
+  commit "Test Bot" "bot@users.noreply.example.test" "with a trailer
+
+Co-authored-by: Test Bot <bot@users.noreply.example.test>"
+  expect "a co-author that is the allowed identity passes" 0 "$ok"
+  commit "Test Bot" "bot@users.noreply.example.test" "with a bad trailer
 
 Co-authored-by: Someone Named Openbot <x@users.noreply.example.test>"
-  expect "a Co-authored-by line is not searched" 0 "$ok"
+  expect "a co-author that is not the allowed identity fails" 1 "$ok"
+  expect "a co-author naming an agent fails without an identity too" 1 ""
+  git -C "$tmp" reset -q --hard HEAD~1
+  commit "Test Bot" "bot@users.noreply.example.test" "with a human trailer
+
+Co-authored-by: Some Person <p@users.noreply.example.test>"
+  expect "any other co-author fails when an identity is required" 1 "$ok"
+  git -C "$tmp" reset -q --hard HEAD~2
   expect "no identity set: only the name rule" 0 ""
   expect "several identities, one matches" 0 "Other <o@users.noreply.example.test>;$ok"
   expect "spaces around the separator are ignored" 0 "Other <o@users.noreply.example.test> ;  $ok  "
