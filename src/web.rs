@@ -6,12 +6,15 @@ mod pages;
 
 pub use auth::{Sessions, Throttle, constant_time_eq};
 
+use crate::admin::{Admin, Source};
 use crate::config::{Core, Mode, Ui};
 use crate::ghauth::Auth;
+use crate::github::Client;
 use crate::reload::{Outcome, Reloader};
 use crate::repos::RepoCache;
 use crate::runners::{ConnectError, Manager, RestartError};
 use crate::secret::Secret;
+use crate::vault::Shared as Store;
 use axum::Router;
 use axum::extract::{ConnectInfo, Form, Path, State};
 use axum::http::header::{
@@ -47,8 +50,11 @@ const APP_SCRIPT: &str = include_str!("../assets/app.js");
 /// What the web part needs from the configuration.
 #[derive(Clone)]
 pub struct Settings {
-    pub password: Secret,
+    /// The password given by the environment (`None`: it is set in the UI).
+    pub password: Option<Secret>,
     pub cookie_secure: bool,
+    /// The UI listens on a loopback address (a plain-HTTP warning is shown otherwise).
+    pub bind_loopback: bool,
     pub trusted_proxies: Vec<IpAddr>,
     pub session_ttl: Duration,
     pub login_max_failures: u32,
@@ -64,6 +70,7 @@ impl Settings {
         Settings {
             password: ui.password.clone(),
             cookie_secure: ui.cookie_secure,
+            bind_loopback: ui.bind.ip().is_loopback(),
             trusted_proxies: ui.trusted_proxies.clone(),
             session_ttl: ui.session_ttl,
             login_max_failures: ui.login_max_failures,
@@ -83,6 +90,16 @@ pub struct AppState {
     reloader: Option<Arc<Reloader>>,
     /// The GitHub connection made from the UI (`RUCHE_GITHUB_AUTH=app`).
     auth: Option<Arc<Auth>>,
+    /// The administrator's password (environment or stored) and the first setup.
+    admin: Arc<Admin>,
+    /// The encrypted store, when settings can be kept there.
+    store: Option<Arc<Store>>,
+    /// The GitHub client, for a token typed in the settings screen.
+    client: Option<Arc<Client>>,
+    /// The GitHub token comes from the environment: the settings screen cannot change it.
+    token_from_env: bool,
+    /// One password check at a time: the slow hash cannot be used to flood the process.
+    gate: tokio::sync::Mutex<()>,
     sessions: Mutex<Sessions>,
     throttle: Mutex<Throttle>,
     /// Live streams open now.
@@ -116,6 +133,36 @@ impl AppState {
         reloader: Option<Arc<Reloader>>,
         auth: Option<Arc<Auth>>,
     ) -> Arc<AppState> {
+        let admin = Admin::new(crate::admin::Settings {
+            env: settings.password.clone(),
+            store: None,
+            iterations: None,
+            min_chars: None,
+        })
+        .expect("a password is set by the environment");
+        AppState::with_parts(
+            settings,
+            repos,
+            runners,
+            reloader,
+            auth,
+            Parts {
+                admin,
+                store: None,
+                client: None,
+                token_from_env: true,
+            },
+        )
+    }
+
+    pub fn with_parts(
+        settings: Settings,
+        repos: Option<Arc<RepoCache>>,
+        runners: Option<Arc<Manager>>,
+        reloader: Option<Arc<Reloader>>,
+        auth: Option<Arc<Auth>>,
+        parts: Parts,
+    ) -> Arc<AppState> {
         let throttle = Throttle::new(settings.login_max_failures, settings.login_lock);
         Arc::new(AppState {
             settings,
@@ -123,12 +170,25 @@ impl AppState {
             runners,
             reloader,
             auth,
+            admin: parts.admin,
+            store: parts.store,
+            client: parts.client,
+            token_from_env: parts.token_from_env,
+            gate: tokio::sync::Mutex::new(()),
             sessions: Mutex::new(Sessions::default()),
             throttle: Mutex::new(throttle),
             streams: Arc::new(AtomicUsize::new(0)),
             closing: watch::channel(false).0,
         })
     }
+}
+
+/// What the settings and the password need besides the rest.
+pub struct Parts {
+    pub admin: Arc<Admin>,
+    pub store: Option<Arc<Store>>,
+    pub client: Option<Arc<Client>>,
+    pub token_from_env: bool,
 }
 
 type Shared = Arc<AppState>;
@@ -173,7 +233,13 @@ pub fn router(state: Shared) -> Router {
         .route("/static/app.css", get(stylesheet))
         .route("/static/htmx.min.js", get(htmx_script))
         .route("/static/app.js", get(app_script))
+        .route("/setup", get(setup_page).post(setup_submit))
         .route("/login", get(login_page).post(login_submit))
+        .route("/settings", get(settings_page))
+        .route("/settings/password", post(settings_password))
+        .route("/settings/github-token", post(settings_token_set))
+        .route("/settings/github-token/clear", post(settings_token_clear))
+        .route("/settings/app", post(settings_app))
         .route("/logout", post(logout))
         .route("/config", get(config_page))
         .route("/reload", post(reload_config))
@@ -192,7 +258,7 @@ pub fn router(state: Shared) -> Router {
         .route("/slots/{id}/restart", post(restart_slot))
         .route("/api/v1/status", get(status_json))
         .route("/", get(index))
-        .layer(middleware::from_fn(guard))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
 }
 
@@ -221,7 +287,11 @@ pub async fn serve(
 }
 
 /// Security headers on every response, and Origin check on every request that changes state.
-async fn guard(request: Request<axum::body::Body>, next: Next) -> Response {
+async fn guard(
+    State(state): State<Shared>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
     let unsafe_method = !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -234,6 +304,16 @@ async fn guard(request: Request<axum::body::Body>, next: Next) -> Response {
             .into_response();
         add_security_headers(resp.headers_mut());
         return resp;
+    }
+    // The first setup: until a password exists nothing but the setup page is served.
+    if state.admin.setup_needed() {
+        let path = request.uri().path();
+        let open = path == "/health" || path.starts_with("/static/") || path == "/setup";
+        if !open {
+            let mut resp = Redirect::to("/setup").into_response();
+            add_security_headers(resp.headers_mut());
+            return resp;
+        }
     }
     let mut resp = next.run(request).await;
     add_security_headers(resp.headers_mut());
@@ -334,32 +414,29 @@ async fn login_submit(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    let now = Instant::now();
     let source = source_ip(peer.ip(), &headers, &state.settings.trusted_proxies);
-    // One lock for the whole decision (check, comparison, record): the result does not depend on
-    // the runtime being single threaded, and there is no await in this function.
-    let ok = {
+    // One check at a time: the decision (throttle, comparison, record) is one step, and a slow hash
+    // cannot be used to pile up work.
+    let _one_at_a_time = state.gate.lock().await;
+    let now = Instant::now();
+    if let Err(wait) = lock(&state.throttle).check(source, now) {
+        let secs = wait.as_secs().max(1).to_string();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, secs)],
+            pages::login(Some("Too many failed attempts. Try again later.")),
+        )
+            .into_response();
+    }
+    let ok = state.admin.verify(&form.password).await;
+    {
         let mut throttle = lock(&state.throttle);
-        if let Err(wait) = throttle.check(source, now) {
-            let secs = wait.as_secs().max(1).to_string();
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(RETRY_AFTER, secs)],
-                pages::login(Some("Too many failed attempts. Try again later.")),
-            )
-                .into_response();
-        }
-        let ok = constant_time_eq(
-            form.password.as_bytes(),
-            state.settings.password.expose().as_bytes(),
-        );
         if ok {
             throttle.record_success(source);
         } else {
-            throttle.record_failure(source, now);
+            throttle.record_failure(source, Instant::now());
         }
-        ok
-    };
+    }
     if !ok {
         return (
             StatusCode::UNAUTHORIZED,
@@ -367,6 +444,7 @@ async fn login_submit(
         )
             .into_response();
     }
+    let now = Instant::now();
     let id = lock(&state.sessions).create(now, state.settings.session_ttl);
     let cookie = session_cookie(&state, &id, state.settings.session_ttl);
     ([(SET_COOKIE, cookie)], Redirect::to("/")).into_response()
@@ -574,6 +652,264 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Response {
         },
     );
     Sse::new(stream).into_response()
+}
+
+// ------------------------------------------------------------------ first setup and settings
+
+fn insecure_transport(state: &Shared) -> bool {
+    !state.settings.cookie_secure && !state.settings.bind_loopback
+}
+
+async fn setup_page(State(state): State<Shared>) -> Response {
+    if !state.admin.setup_needed() {
+        return Redirect::to("/login").into_response();
+    }
+    pages::setup(None, state.admin.min_chars(), insecure_transport(&state)).into_response()
+}
+
+#[derive(Deserialize)]
+struct SetupForm {
+    code: String,
+    password: String,
+    again: String,
+}
+
+/// The first setup: the code shown on the console, then the new password (twice).
+async fn setup_submit(
+    State(state): State<Shared>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<SetupForm>,
+) -> Response {
+    if !state.admin.setup_needed() {
+        return Redirect::to("/login").into_response();
+    }
+    let source = source_ip(peer.ip(), &headers, &state.settings.trusted_proxies);
+    let _one_at_a_time = state.gate.lock().await;
+    if let Err(wait) = lock(&state.throttle).check(source, Instant::now()) {
+        let secs = wait.as_secs().max(1).to_string();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(RETRY_AFTER, secs)],
+            pages::setup(
+                Some("Too many wrong codes. Try again later."),
+                state.admin.min_chars(),
+                insecure_transport(&state),
+            ),
+        )
+            .into_response();
+    }
+    match state
+        .admin
+        .complete_setup(&form.code, &form.password, &form.again)
+        .await
+    {
+        Ok(()) => {
+            lock(&state.throttle).record_success(source);
+            let id = lock(&state.sessions).create(Instant::now(), state.settings.session_ttl);
+            let cookie = session_cookie(&state, &id, state.settings.session_ttl);
+            ([(SET_COOKIE, cookie)], Redirect::to("/")).into_response()
+        }
+        Err(e) => {
+            let wrong_code = e.0.contains("code is wrong");
+            if wrong_code {
+                lock(&state.throttle).record_failure(source, Instant::now());
+            }
+            let status = if wrong_code {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            (
+                status,
+                pages::setup(
+                    Some(&e.0),
+                    state.admin.min_chars(),
+                    insecure_transport(&state),
+                ),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// What the settings screen shows about each credential.
+fn settings_view(state: &Shared) -> pages::SettingsView {
+    let token = if state.auth.is_some() {
+        pages::TokenState::NotUsed
+    } else if state.token_from_env {
+        pages::TokenState::Environment
+    } else if state.store.is_some()
+        && state
+            .store
+            .as_ref()
+            .and_then(|s| s.read().ok())
+            .is_some_and(|d| d.github_token.is_some())
+    {
+        pages::TokenState::Stored
+    } else if state.store.is_some() {
+        pages::TokenState::Unset
+    } else {
+        pages::TokenState::NotUsed
+    };
+    pages::SettingsView {
+        password_from_env: state.admin.source() == Source::Environment,
+        password_changeable: state.admin.changeable(),
+        min_chars: state.admin.min_chars(),
+        token,
+        app: state.auth.as_ref().map(|a| a.view()),
+        insecure: insecure_transport(state),
+    }
+}
+
+async fn settings_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let Some((_, csrf)) = current_session(&state, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    pages::settings(&csrf, &settings_view(&state), None).into_response()
+}
+
+fn settings_result(state: &Shared, csrf: &str, result: Result<&str, String>) -> Response {
+    match result {
+        Ok(done) => {
+            pages::settings(csrf, &settings_view(state), Some((done, true))).into_response()
+        }
+        Err(e) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            pages::settings(csrf, &settings_view(state), Some((&e, false))),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PasswordForm {
+    csrf: String,
+    current: String,
+    new: String,
+    again: String,
+}
+
+async fn settings_password(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<PasswordForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let _one_at_a_time = state.gate.lock().await;
+    let result = state
+        .admin
+        .change(&form.current, &form.new, &form.again)
+        .await
+        .map_err(|e| e.0);
+    if result.is_ok()
+        && let Some((id, _)) = current_session(&state, &headers)
+    {
+        // The other sign-ins end with the old password.
+        lock(&state.sessions).retain_only(&id);
+    }
+    settings_result(
+        &state,
+        &form.csrf,
+        result.map(|()| "The password was changed."),
+    )
+}
+
+#[derive(Deserialize)]
+struct TokenForm {
+    csrf: String,
+    token: String,
+}
+
+async fn settings_token_set(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<TokenForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let result = set_github_token(&state, &form.token).await;
+    settings_result(
+        &state,
+        &form.csrf,
+        result.map(|()| "The GitHub token was saved."),
+    )
+}
+
+async fn set_github_token(state: &Shared, token: &str) -> Result<(), String> {
+    let (Some(store), Some(client)) = (&state.store, &state.client) else {
+        return Err("a token cannot be kept here".to_string());
+    };
+    if state.auth.is_some() || state.token_from_env {
+        return Err("the GitHub token is not set here (environment or App connection)".to_string());
+    }
+    let token = token.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("the token is empty or holds invalid characters".to_string());
+    }
+    let secret = Secret::new(token.to_string());
+    crate::log::register_secret(&secret);
+    store
+        .update(|doc| doc.github_token = Some(secret.clone()))
+        .map_err(|e| e.0)?;
+    client.set_token(Some(secret));
+    if let Some(cache) = &state.repos {
+        cache.refresh().await;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct CsrfOnly {
+    csrf: String,
+}
+
+async fn settings_token_clear(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnly>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let result = match (&state.store, &state.client) {
+        (Some(store), Some(client)) if state.auth.is_none() && !state.token_from_env => store
+            .update(|doc| doc.github_token = None)
+            .map(|()| client.set_token(None))
+            .map(|()| "The stored GitHub token was removed.")
+            .map_err(|e| e.0),
+        _ => Err("there is no stored token to remove".to_string()),
+    };
+    settings_result(&state, &form.csrf, result)
+}
+
+#[derive(Deserialize)]
+struct AppByHandForm {
+    csrf: String,
+    client_id: String,
+    slug: String,
+    client_secret: String,
+}
+
+async fn settings_app(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<AppByHandForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let result = match &state.auth {
+        Some(auth) => auth
+            .set_app_identity(&form.client_id, &form.slug, &form.client_secret)
+            .map(|()| "The App was saved.")
+            .map_err(|e| e.0),
+        None => Err("GitHub is not connected through an App here".to_string()),
+    };
+    settings_result(&state, &form.csrf, result)
 }
 
 // ------------------------------------------------------------------ GitHub connection
