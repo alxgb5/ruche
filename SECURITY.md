@@ -4,8 +4,7 @@
 
 **Please do not open a public issue.** Report it privately through GitHub: the repository's *Security*
 tab, then *Report a vulnerability* (private vulnerability reporting). That form is read only by the
-maintainers. If the button is missing, the feature is not switched on yet: open a public issue that
-says only "I need a private security contact", without any detail, and we will give you one.
+maintainers.
 
 Please include: what you found, how to reproduce it (a configuration, a request, a workflow), the
 version or commit, and what you think the impact is. We will answer, say whether we agree it is a
