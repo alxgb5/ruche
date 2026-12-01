@@ -71,6 +71,7 @@ pub const UI_SESSION_TTL_SECS: &str = "RUCHE_UI_SESSION_TTL_SECS";
 pub const UI_LOGIN_MAX_FAILURES: &str = "RUCHE_UI_LOGIN_MAX_FAILURES";
 pub const UI_LOGIN_LOCK_SECS: &str = "RUCHE_UI_LOGIN_LOCK_SECS";
 pub const UI_SSE_KEEPALIVE_SECS: &str = "RUCHE_UI_SSE_KEEPALIVE_SECS";
+pub const UI_SSE_MAX_STREAMS: &str = "RUCHE_UI_SSE_MAX_STREAMS";
 pub const LOG_BUFFER_LINES: &str = "RUCHE_LOG_BUFFER_LINES";
 
 /// Every variable the binary reads, in documentation order.
@@ -141,6 +142,7 @@ pub const ALL: &[&str] = &[
     UI_LOGIN_MAX_FAILURES,
     UI_LOGIN_LOCK_SECS,
     UI_SSE_KEEPALIVE_SECS,
+    UI_SSE_MAX_STREAMS,
     LOG_BUFFER_LINES,
 ];
 

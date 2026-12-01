@@ -34,6 +34,7 @@ fn with_ui(t: &TempDir, e: &mut Env) {
     set(e, vars::UI_LOGIN_MAX_FAILURES, "5");
     set(e, vars::UI_LOGIN_LOCK_SECS, "60");
     set(e, vars::UI_SSE_KEEPALIVE_SECS, "15");
+    set(e, vars::UI_SSE_MAX_STREAMS, "8");
     set(e, vars::LOG_BUFFER_LINES, "200");
     set(e, vars::GITHUB_API_URL, "https://api.example.test");
     set(e, vars::GITHUB_API_VERSION, "2022-11-28");
@@ -355,6 +356,7 @@ fn ui_requires_its_variables_and_a_loopback_address() {
         vars::UI_LOGIN_MAX_FAILURES,
         vars::UI_LOGIN_LOCK_SECS,
         vars::UI_SSE_KEEPALIVE_SECS,
+        vars::UI_SSE_MAX_STREAMS,
         vars::LOG_BUFFER_LINES,
         vars::GITHUB_API_URL,
         vars::GITHUB_TOKEN,
