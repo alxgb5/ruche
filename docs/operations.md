@@ -119,6 +119,26 @@ Use this to move an existing runner under Ruche without registering it again.
 `.credentials_rsaparams` (the runner's private key) included, and could act as this runner. Use this
 mode only for repositories whose workflows you trust. The `jit` mode has no such file.
 
+## Keeping the runner up to date (`RUCHE_RUNNER_AUTO_UPDATE=true`)
+
+Off by default. When on, Ruche looks at the latest official runner release every
+`RUCHE_RUNNER_UPDATE_INTERVAL_SECS` and replaces the runner when a newer one exists (SPEC section 4.4
+describes every check). What to know:
+
+- Set `RUCHE_RUNNER_RELEASES_API_URL` (the "latest release" address of the runner repository),
+  `RUCHE_RUNNER_ASSET_PATTERN` (the archive name with `{version}`, for your platform),
+  `RUCHE_RUNNER_CHECK_ARGS` (the arguments that make the program print its version) and the three
+  limits (download size, unpacked size, time). Nothing is sent to that address but a plain request.
+- The archive is accepted only with the SHA-256 written in the release notes. A release without it
+  is refused, and the dashboard and the log say why. Ruche keeps the old runner and tries again later.
+- The parent directory of `RUCHE_RUNNER_DIR` must be writable by Ruche: the new runner is unpacked
+  next to it and the two directories are exchanged. If Ruche is killed exactly between the two
+  renames, the old runner is the hidden directory `.<name>.ruche-old-<pid>` next to it: rename it back.
+- `persistent` mode: waits while a job runs (the log says so), then stops the runner, keeps its
+  registration files and starts it again. `jit` mode: running jobs are never interrupted.
+- With the updater off, a runner that wants to update itself (exit code 3 or 4) is reported, and you
+  replace the directory yourself.
+
 ## Checking the sandbox
 
 At start Ruche runs `RUCHE_RUNNER_CHECK_ARGS` in the sandbox and refuses to start if that fails, with
