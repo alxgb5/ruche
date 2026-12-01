@@ -104,8 +104,6 @@ pub struct EnvApp {
 pub struct AppAuth {
     /// Address at which the administrator's browser reaches this Ruche.
     pub public_url: String,
-    /// Key of the encrypted store; when unset Ruche creates one in the data directory.
-    pub key_file: Option<PathBuf>,
     pub env_app: Option<EnvApp>,
 }
 
@@ -113,6 +111,8 @@ pub struct AppAuth {
 pub struct Github {
     pub auth: Option<GithubAuth>,
     pub app: Option<AppAuth>,
+    /// Key of the encrypted store; when unset Ruche creates one in the data directory.
+    pub key_file: Option<PathBuf>,
     pub api_url: Option<String>,
     pub web_url: Option<String>,
     pub api_version: Option<String>,
@@ -167,8 +167,13 @@ pub struct Limits {
 #[derive(Clone, Debug)]
 pub struct Ui {
     pub bind: SocketAddr,
-    pub password: Secret,
+    /// The password given by the environment. `None`: it is set in the UI (first setup).
+    pub password: Option<Secret>,
     pub password_file: Option<PathBuf>,
+    /// Iterations of the slow hash of a password set in the UI (when `password` is `None`).
+    pub password_hash_iterations: Option<u32>,
+    /// Shortest password accepted when one is set in the UI.
+    pub password_min_chars: Option<usize>,
     pub cookie_secure: bool,
     pub trusted_proxies: Vec<IpAddr>,
     pub refresh: Option<Duration>,
@@ -207,8 +212,8 @@ impl Config {
         if let Some(app) = self.github.app.as_ref().and_then(|a| a.env_app.as_ref()) {
             r.add(&app.client_secret);
         }
-        if let Some(ui) = &self.ui {
-            r.add(&ui.password);
+        if let Some(p) = self.ui.as_ref().and_then(|u| u.password.as_ref()) {
+            r.add(p);
         }
         r
     }
@@ -457,17 +462,16 @@ fn build(r: &mut Reader) -> Option<Config> {
         if let Some(p) = ui.as_ref().and_then(|u| u.password_file.clone()) {
             secret.push((vars::UI_PASSWORD_FILE, p));
         }
-        if let Some(app) = &github.app {
-            if let Some(p) = &app.key_file {
-                secret.push((vars::TOKEN_STORE_KEY_FILE, p.clone()));
-            }
-            if let Some(p) = app
-                .env_app
-                .as_ref()
-                .and_then(|a| a.client_secret_file.clone())
-            {
-                secret.push((vars::GITHUB_APP_CLIENT_SECRET_FILE, p));
-            }
+        if let Some(p) = &github.key_file {
+            secret.push((vars::TOKEN_STORE_KEY_FILE, p.clone()));
+        }
+        if let Some(p) = github
+            .app
+            .as_ref()
+            .and_then(|a| a.env_app.as_ref())
+            .and_then(|a| a.client_secret_file.clone())
+        {
+            secret.push((vars::GITHUB_APP_CLIENT_SECRET_FILE, p));
         }
         let mut writable = secret.clone();
         if let Some(p) = &runner_dir {
@@ -645,6 +649,7 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool, ui_on: bool) -> Github
         }
     }
     let app = if app_mode { build_app_auth(r) } else { None };
+    let key_file = r.existing_file(vars::TOKEN_STORE_KEY_FILE, Need::Optional);
     let api_version = r.text(vars::GITHUB_API_VERSION, Need::When(api_use, why_api));
     if app_mode && (r.is_set(vars::GITHUB_TOKEN) || r.is_set(vars::GITHUB_TOKEN_FILE)) {
         r.error(
@@ -655,7 +660,10 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool, ui_on: bool) -> Github
     let (token, token_file) = match r.secret(
         vars::GITHUB_TOKEN,
         vars::GITHUB_TOKEN_FILE,
-        Need::When(token_mode, "when RUCHE_GITHUB_AUTH is token"),
+        Need::When(
+            token_mode && !ui_on,
+            "when RUCHE_GITHUB_AUTH is token and there is no web UI to type it in",
+        ),
     ) {
         Some((s, f)) => (Some(s), f),
         None => (None, None),
@@ -678,6 +686,7 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool, ui_on: bool) -> Github
     Github {
         auth,
         app,
+        key_file,
         api_url,
         web_url,
         api_version,
@@ -729,7 +738,6 @@ fn build_app_auth(r: &mut Reader) -> Option<AppAuth> {
     if let Some(u) = &public_url {
         check_public_url(r, vars::PUBLIC_URL, u);
     }
-    let key_file = r.existing_file(vars::TOKEN_STORE_KEY_FILE, Need::Optional);
     // An App made by hand: its identity is given whole or not at all.
     let id = r.text(vars::GITHUB_APP_CLIENT_ID, Need::Optional);
     let slug = r.text(vars::GITHUB_APP_SLUG, Need::Optional);
@@ -758,7 +766,6 @@ fn build_app_auth(r: &mut Reader) -> Option<AppAuth> {
     };
     Some(AppAuth {
         public_url: public_url?,
-        key_file,
         env_app,
     })
 }
@@ -1080,11 +1087,23 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
             ),
         );
     }
-    let secret = r.secret(
-        vars::UI_PASSWORD,
-        vars::UI_PASSWORD_FILE,
-        Need::When(true, why),
-    );
+    // The password comes from the environment, or is set in the UI at the first start.
+    let secret = r.secret(vars::UI_PASSWORD, vars::UI_PASSWORD_FILE, Need::Optional);
+    let stored_password =
+        secret.is_none() && !r.is_set(vars::UI_PASSWORD) && !r.is_set(vars::UI_PASSWORD_FILE);
+    let password_hash_iterations = r
+        .uint(
+            vars::PASSWORD_HASH_ITERATIONS,
+            Need::When(
+                stored_password,
+                "when the password is set in the UI (no RUCHE_UI_PASSWORD)",
+            ),
+            1,
+        )
+        .and_then(|n| u32::try_from(n).ok());
+    let password_min_chars = r
+        .uint(vars::UI_PASSWORD_MIN_CHARS, Need::Optional, 1)
+        .and_then(|n| usize::try_from(n).ok());
     let cookie_secure = r.boolean(vars::UI_COOKIE_SECURE).unwrap_or(false);
     let trusted_proxies = build_trusted_proxies(r);
     let refresh = r.seconds(vars::UI_REFRESH_SECS, Need::Optional);
@@ -1100,11 +1119,16 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
     let log_buffer_lines = r
         .uint(vars::LOG_BUFFER_LINES, Need::When(true, why), 1)
         .and_then(|n| usize::try_from(n).ok());
-    let (password, password_file) = secret?;
+    let (password, password_file) = match secret {
+        Some((p, f)) => (Some(p), f),
+        None => (None, None),
+    };
     Some(Ui {
         bind: bind?,
         password,
         password_file,
+        password_hash_iterations,
+        password_min_chars,
         cookie_secure,
         trusted_proxies,
         refresh,

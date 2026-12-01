@@ -201,14 +201,21 @@ fn run() -> ExitCode {
             config.github.repo_list_ttl.unwrap_or_default(),
         ))
     });
-    // The connection made from the UI: the store and its key.
-    let auth_parts = match (&config.github.auth, &config.github.app) {
-        (Some(GithubAuth::App), Some(app)) => {
-            let key = match &app.key_file {
-                Some(path) => Key::load(path).map_err(|e| e.to_string()),
-                None => {
-                    let path = config.core.data_dir.join(vault::KEY_FILE);
-                    Key::load_or_create(&path).map(|(k, created)| {
+    // The encrypted store, when something can be kept in it: the GitHub connection made from the UI,
+    // a token typed in the settings, the password set at the first setup.
+    let ui_cfg = config.ui.as_ref();
+    let app_mode = config.github.auth == Some(GithubAuth::App);
+    let token_typed = config.github.auth == Some(GithubAuth::Token)
+        && config.github.token.is_none()
+        && ui_cfg.is_some();
+    let password_stored = ui_cfg.is_some_and(|u| u.password.is_none());
+    let store: Option<Arc<Shared>> = if app_mode || token_typed || password_stored {
+        let key = match &config.github.key_file {
+            Some(path) => Key::load(path).map_err(|e| e.to_string()),
+            None => {
+                let path = config.core.data_dir.join(vault::KEY_FILE);
+                Key::load_or_create(&path)
+                    .map(|(k, created)| {
                         if created {
                             log_warn!(
                                 "created the key of the encrypted store next to the data (set RUCHE_TOKEN_STORE_KEY_FILE to keep it elsewhere): it protects against a copy of the store file, not against someone who can read this directory"
@@ -217,15 +224,67 @@ fn run() -> ExitCode {
                         k
                     })
                     .map_err(|e| e.to_string())
+            }
+        };
+        match key {
+            Ok(k) => Some(Arc::new(Shared::new(Vault::new(
+                config.core.data_dir.join(vault::STORE_FILE),
+                k,
+            )))),
+            Err(e) => {
+                eprintln!("ruche: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    // A token typed in the settings screen is used from the start.
+    if token_typed && let (Some(store), Some(c)) = (&store, &client) {
+        match store.read() {
+            Ok(doc) => {
+                if let Some(t) = doc.github_token {
+                    ruche::log::register_secret(&t);
+                    c.set_token(Some(t));
                 }
-            };
-            let key = match key {
-                Ok(k) => k,
+            }
+            Err(e) => {
+                eprintln!("ruche: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    // The administrator's password: the environment, or the store (with a first-setup code).
+    let admin = match ui_cfg {
+        Some(u) => {
+            match ruche::admin::Admin::new(ruche::admin::Settings {
+                env: u.password.clone(),
+                store: if u.password.is_none() {
+                    store.clone()
+                } else {
+                    None
+                },
+                iterations: u
+                    .password_hash_iterations
+                    .and_then(std::num::NonZeroU32::new),
+                min_chars: u.password_min_chars,
+            }) {
+                Ok(a) => Some(a),
                 Err(e) => {
                     eprintln!("ruche: {e}");
                     return ExitCode::FAILURE;
                 }
-            };
+            }
+        }
+        None => None,
+    };
+    if let Some(code) = admin.as_ref().and_then(|a| a.setup_code()) {
+        // On the console only (never in the log file, never redacted away): it is how the
+        // person who started Ruche proves it.
+        eprintln!("ruche: FIRST SETUP. Open the web UI and enter this setup code: {code}");
+    }
+    let auth_parts = match (&config.github.auth, &config.github.app, &store) {
+        (Some(GithubAuth::App), Some(app), Some(store)) => {
             let env_app = app.env_app.as_ref().map(|a| AppIdentity {
                 client_id: a.client_id.clone(),
                 client_secret: a.client_secret.clone(),
@@ -244,14 +303,13 @@ fn run() -> ExitCode {
                     user_agent: format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
                     env_app,
                 },
-                Arc::new(Shared::new(Vault::new(
-                    config.core.data_dir.join(vault::STORE_FILE),
-                    key,
-                ))),
+                store.clone(),
             ))
         }
         _ => None,
     };
+    let token_from_env = config.github.token.is_some();
+    let ui_client = client.clone();
     let seeds: Vec<String> = config
         .github
         .repos
@@ -279,8 +337,8 @@ fn run() -> ExitCode {
             log_info!("sandbox self-test passed");
         }
         let auth = match auth_parts {
-            Some((settings, vault)) => {
-                let a = ghauth::Auth::open(settings, vault, client.clone())
+            Some((settings, store)) => {
+                let a = ghauth::Auth::open(settings, store, client.clone())
                     .map_err(std::io::Error::other)?;
                 a.start();
                 Some(a)
@@ -309,12 +367,21 @@ fn run() -> ExitCode {
         }
         let served = match ui {
             Some(ui) => {
-                let state = AppState::with_auth(
+                let Some(admin) = admin else {
+                    return Err(std::io::Error::other("no administrator password setup"));
+                };
+                let state = AppState::with_parts(
                     Settings::from_config(&ui, &core),
                     repos.clone(),
                     manager.clone(),
                     Some(reloader.clone()),
                     auth.clone(),
+                    web::Parts {
+                        admin,
+                        store: store.clone(),
+                        client: ui_client,
+                        token_from_env,
+                    },
                 );
                 let listener = web::bind(ui.bind).await?;
                 log_info!("web UI listening on {}", listener.local_addr()?);

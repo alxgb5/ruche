@@ -301,6 +301,38 @@ alone, **not against someone who can read the data directory**; keep the key els
 A wrong key or a damaged file stops Ruche with a clear message and nothing is reset. `ruche
 generate-key` prints a new key.
 
+### 4.6 First setup and the settings screen (M5e2)
+
+**Rule.** Ruche is configured with environment variables. Everything that decides what Ruche runs,
+mounts or limits (paths, runner, sandbox, network, limits) comes from the environment only. Credentials
+and identity (the UI password, the GitHub token, the GitHub App's id, slug and secret) can also be
+entered in the web UI; Ruche writes them only to the encrypted store (section 4.5), never shows them
+again, and an environment variable always takes priority and is shown as such. A web form that could
+change what Ruche executes or mounts would turn a stolen UI session into code execution on the host:
+that is why the list is closed.
+
+**First setup.** With no password anywhere (`RUCHE_UI_PASSWORD` unset, nothing stored) Ruche prints
+`FIRST SETUP ... <code>` on its console (standard error: never in the log file, never redacted away)
+at each start. The code is random (8 characters, about 40 bits, no look-alikes), lives in memory
+only and is single use. Until a password exists the only pages served are `GET /health`,
+`/static/*` and `/setup`; every other request is redirected to `/setup`, which asks for the code and
+the new password twice (and the minimum length if `RUCHE_UI_PASSWORD_MIN_CHARS` is set). A wrong code
+counts against the same per-source throttle as logins. Success stores the password and signs the
+administrator in. Honest limit: anyone who can read the console or the container log can finish the
+setup first: on a shared host set the password by variable, or keep the UI on loopback.
+
+**The password** is kept as a salted PBKDF2-HMAC-SHA256 hash (random 16-byte salt, cost
+`RUCHE_PASSWORD_HASH_ITERATIONS` recorded with the hash) in the encrypted store. A login check runs on
+a blocking thread and one check at a time, so the slow hash cannot be used to pile up work. Changing it
+(settings screen) asks for the current one and ends every other session.
+
+**The settings screen** (`GET /settings`; every change needs the session, the CSRF token and the
+`Origin` check): the administrator password, the GitHub token (when `RUCHE_GITHUB_AUTH` is `token`
+and the variable is unset), and the GitHub App identity typed by hand (when `app` and none is set).
+Each shows "set by the environment (read only)", "set here" with replace/remove, or "not set". A
+page reached over plain HTTP on a non-loopback address (no secure cookie) shows a warning: what is
+typed there can be read on the way.
+
 ## 5. Sandbox model
 
 Goal: a workflow job (possibly from an outside contributor) must not read or alter the host user's
@@ -486,7 +518,9 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | Variable | Required when | Meaning |
 |---|---|---|
 | `RUCHE_BIND_ADDR` | optional | `host:port`. Unset means no UI and no API. |
-| `RUCHE_UI_PASSWORD` or `RUCHE_UI_PASSWORD_FILE` | UI on | Single shared password (secret). |
+| `RUCHE_UI_PASSWORD` or `RUCHE_UI_PASSWORD_FILE` | optional | Single shared password (secret). Unset: it is set in the UI at the first start (section 4.6). Wins over a stored one and cannot be changed from the UI. |
+| `RUCHE_PASSWORD_HASH_ITERATIONS` | UI on, no password variable | Iterations of the PBKDF2-HMAC-SHA256 hash of a password set in the UI. |
+| `RUCHE_UI_PASSWORD_MIN_CHARS` | optional | Shortest password accepted when it is set in the UI. |
 | `RUCHE_UI_ALLOW_NON_LOOPBACK` | optional | Must be `true` to bind a non-loopback address. TLS is expected from a reverse proxy. |
 | `RUCHE_UI_COOKIE_SECURE` | optional | `true` adds the `Secure` flag to the session cookie. |
 | `RUCHE_UI_TRUSTED_PROXY` | optional | IP addresses of reverse proxies whose `X-Forwarded-For` is believed (the last address, appended by the proxy). Unset: the peer address is used. |
@@ -551,6 +585,8 @@ Auth and CSRF:
 | `GET /config` | Effective config; secrets shown only as `set` or `unset`. |
 | `POST /reload` | Same as `SIGHUP`. Invalid: 422 with every problem (variable names, never values), nothing changes. Valid: what can change live is applied, every other changed variable is listed as needing a restart (and is not applied). |
 | `GET /config` | The configuration in force (not the file's), secrets shown as `set`/`unset`. |
+| `GET /setup`, `POST /setup` | M5e2. First setup (section 4.6): the console code and the new password. Served only while no password exists, and then it is the only page. |
+| `GET /settings`, `POST /settings/password`, `POST /settings/github-token`, `POST /settings/github-token/clear`, `POST /settings/app` | M5e2. Credentials and identity only (section 4.6). Session, CSRF token and Origin needed. |
 
 Errors are a plain page or fragment with the right status (400, 401, 403, 404, 409, 429, 503), never
 a stack trace or a secret. A read-only JSON `GET /api/v1/status` may be added in M5 for monitoring.
@@ -578,6 +614,9 @@ secrets visible to jobs, the repository settings reachable through the token.
 | Stolen store file | ChaCha20-Poly1305 under a key kept in another file; with the generated key next to the data this covers a copy of the file only (stated in the log, the docs and here). |
 | Lost refresh token (crash while renewing) | The new pair is written before it is used; a refusal from GitHub ends the connection with a message asking to connect again, never silently. |
 | Private key or webhook secret of a created App | Never decoded, stored or logged: only the client id, slug and client secret are read from the answer. |
+| Someone finishes the first setup before the owner | The setup code is printed on the console only; single use, memory only, throttled per source; documented limit for a shared host (set the password by variable). |
+| Secret typed in a page read on the way | Warning when the UI is reached over plain HTTP on a non-loopback address; HTTPS through a proxy advised; fields never refilled, answers `no-store`. |
+| Settings form turned into code execution | The list of editable settings is closed to credentials and identity; paths, sandbox, binds and limits are environment-only. |
 | Orphan runners on GitHub after a crash | Pending-cleanup list in `state.json`, reconciliation at start. |
 
 Out of scope: kernel or `bwrap` vulnerabilities, a hostile host owner, organisation-level runners.
