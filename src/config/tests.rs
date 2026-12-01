@@ -1222,3 +1222,33 @@ fn a_runner_directory_with_something_else_in_it_keeps_the_entrypoint_check() {
         vec![vars::RUNNER_ENTRYPOINT]
     );
 }
+
+// ---------------------------------------------------------------- the resolver of a pasta sandbox
+
+#[test]
+fn the_forwarded_resolver_is_an_address_and_optional() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_bwrap(&t, &mut e);
+    set(&mut e, vars::SANDBOX_NET, "pasta");
+    let pasta = t.file("bin/pasta", "");
+    set(&mut e, vars::PASTA_PATH, pasta.to_str().unwrap());
+    assert_eq!(Config::load(&e).unwrap().config.sandbox.dns_forward, None);
+    set(&mut e, vars::SANDBOX_DNS_FORWARD, "169.254.1.1");
+    assert_eq!(
+        Config::load(&e).unwrap().config.sandbox.dns_forward,
+        Some("169.254.1.1".parse().unwrap())
+    );
+    set(&mut e, vars::SANDBOX_DNS_FORWARD, "not-an-address");
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::SANDBOX_DNS_FORWARD]
+    );
+    // The message does not echo the value.
+    let text: String = Config::load(&e)
+        .unwrap_err()
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    assert!(!text.contains("not-an-address"));
+}

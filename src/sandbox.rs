@@ -59,6 +59,9 @@ pub struct SlotDirs {
     pub tmp: PathBuf,
     pub work: PathBuf,
     pub diag: PathBuf,
+    /// The resolver file Ruche writes for this slot when `RUCHE_SANDBOX_DNS_FORWARD` is set (not
+    /// shown to the job as a path: only mounted over the resolver file).
+    pub resolv: PathBuf,
     /// Root of the runner for a run without sandbox (tests only): a copy of the runner made of
     /// hard links.
     pub root: PathBuf,
@@ -71,6 +74,7 @@ impl SlotDirs {
             tmp: slot_dir.join("tmp"),
             work: slot_dir.join("work"),
             diag: slot_dir.join("diag"),
+            resolv: slot_dir.join("resolv.conf"),
             root: slot_dir.join("root"),
         }
     }
@@ -189,6 +193,22 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
     for (host, inside) in &cfg.ro_mounts {
         pair("--ro-bind", host, inside, &mut a);
     }
+    // With pasta and a forwarded resolver address: the job's resolver file names that address (pasta
+    // answers there and asks the host's resolver, whatever it is: a loopback stub, Docker's embedded
+    // resolver). Mounted last, so it wins over a bind of the whole etc directory.
+    let dns = (net == SandboxNet::Pasta)
+        .then_some(cfg.dns_forward)
+        .flatten();
+    if let Some(addr) = dns {
+        fs::write(&spec.slot.resolv, format!("nameserver {addr}\n"))
+            .map_err(|e| Error::Io(format!("cannot write the resolver file of the slot: {e}")))?;
+        pair(
+            "--ro-bind",
+            &spec.slot.resolv,
+            &mount_point_of(Path::new(RESOLVER_FILE)),
+            &mut a,
+        );
+    }
     for (link, target) in &cfg.symlinks {
         a.push("--symlink".into());
         a.push(target.into());
@@ -245,6 +265,10 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
         .clone()
         .ok_or_else(|| Error::Missing("the pasta path is not configured".to_string()))?;
     let mut wrapped: Vec<OsString> = PASTA_OPTIONS.iter().map(OsString::from).collect();
+    if let Some(addr) = dns {
+        wrapped.push("--dns-forward".into());
+        wrapped.push(addr.to_string().into());
+    }
     wrapped.push("--".into());
     wrapped.push(bwrap.into_os_string());
     wrapped.extend(a);
@@ -253,6 +277,19 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
         args: wrapped,
         cwd: spec.runner_dir.to_path_buf(),
     })
+}
+
+/// The resolver file of every Linux system: where the job reads its name servers (structural, like
+/// the mount points above).
+const RESOLVER_FILE: &str = "/etc/resolv.conf"; // hardcode-ok: structural sandbox mount point
+
+/// Where to mount over `file`: its real path. On a host where the resolver file is a link into a
+/// directory that the sandbox does not have (systemd-resolved: a link to a file under the run
+/// directory), `bwrap` cannot mount over the link itself ("Can't create file"), but can mount on
+/// the link's target, which is what the job then reads. A regular file, or one that does not
+/// exist, is its own mount point.
+pub fn mount_point_of(file: &Path) -> PathBuf {
+    fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf())
 }
 
 /// Options of `pasta` (passt): quiet, network configured in the namespace (without it the

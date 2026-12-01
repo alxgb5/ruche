@@ -133,6 +133,9 @@ pub struct Sandbox {
     pub bwrap_path: Option<PathBuf>,
     pub net: Option<SandboxNet>,
     pub pasta_path: Option<PathBuf>,
+    /// With pasta: the address inside the sandbox that pasta turns into the host's resolver (the
+    /// sandbox's resolver file then names it). `None`: the resolver file of the host is used.
+    pub dns_forward: Option<IpAddr>,
     pub ro_binds: Vec<PathBuf>,
     /// Host file shown at another path inside the sandbox (host path, path inside).
     pub ro_mounts: Vec<(PathBuf, PathBuf)>,
@@ -821,6 +824,16 @@ fn build_sandbox(r: &mut Reader) -> Option<Sandbox> {
             "when the sandbox network is pasta",
         ),
     );
+    // Read whatever the network, so that a wrong value is always reported; it only matters with pasta.
+    let dns_forward = r
+        .text(vars::SANDBOX_DNS_FORWARD, Need::Optional)
+        .and_then(|t| match t.parse::<IpAddr>() {
+            Ok(ip) => Some(ip),
+            Err(_) => {
+                r.error(vars::SANDBOX_DNS_FORWARD, "must be an IP address");
+                None
+            }
+        });
     let ro_binds = bind_list(r, vars::SANDBOX_RO_BINDS, Need::When(bwrap, why), true);
     let ro_mounts = build_mounts(r);
     let rw_binds = bind_list(r, vars::SANDBOX_RW_BINDS, Need::Optional, false);
@@ -834,6 +847,7 @@ fn build_sandbox(r: &mut Reader) -> Option<Sandbox> {
         bwrap_path,
         net,
         pasta_path,
+        dns_forward,
         ro_binds,
         ro_mounts,
         rw_binds,
