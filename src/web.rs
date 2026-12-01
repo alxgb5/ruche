@@ -389,12 +389,14 @@ async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
         .map(|m| m.overview());
     let persistent = state.runners.as_ref().and_then(|m| m.persistent_view());
     let watch = state.runners.as_ref().and_then(|m| m.watch_view());
+    let update = state.runners.as_ref().and_then(|m| m.update_view());
     pages::live(
         csrf,
         view.as_ref(),
         runners.as_deref(),
         persistent.as_ref(),
         watch.as_ref(),
+        update.as_ref(),
     )
 }
 
@@ -561,6 +563,11 @@ async fn status_json(State(state): State<Shared>, headers: HeaderMap) -> Respons
             "idle": r.idle,
             "busy": r.busy,
             "stopping": r.stopping,
+        })),
+        "runner_update": state.runners.as_ref().and_then(|m| m.update_view()).map(|u| serde_json::json!({
+            "text": u.text,
+            "failed": u.failed,
+            "checked_secs_ago": u.age.as_secs(),
         })),
         "memory": runners.as_ref().and_then(|r| r.watch.as_ref()).map(|w| serde_json::json!({
             "paused": w.paused,

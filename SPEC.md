@@ -1,6 +1,6 @@
 # Ruche specification
 
-Status: M0 to M3 approved and merged. M4a (instance lock, limits, memory guard, reload, start-up sandbox self-test, `pasta` command line) is implemented, and so is M4b (`persistent` mode: supervising a runner prepared by hand). Registration with a token, the runner updater and everything after them described here are not yet.
+Status: M0 to M3 approved and merged. M4a (instance lock, limits, memory guard, reload, start-up sandbox self-test, `pasta` command line) is implemented, and so is M4b (`persistent` mode: supervising a runner prepared by hand). The runner updater (M5b), the live dashboard (M5a), the GitHub connection from the UI (M5e), the redesign (M5f) and the final review (M5d) are not all merged yet; see section 11.
 
 Ruche is one small Rust binary that supervises **self-hosted GitHub Actions runners**. It keeps the
 official runner binary, registers runners through the GitHub API, runs each runner in a
@@ -128,16 +128,10 @@ it stops: the registration is the operator's). Its working directory (`data/pers
 between restarts, so caches survive. Credential files written by `config.sh` stay readable by the
 sandboxed job (known limitation, see section 5).
 
-The runner is never updated by Ruche in M4b: when it asks for it (exit code 3 or 4) Ruche says so
-in the dashboard and the log, and the operator replaces the runner directory. The updater is M5.
-
-Registration with a token (not in M4b, M5 at the earliest):
-
-1. `POST {api}/repos/{owner}/{repo}/actions/runners/registration-token` returns a token valid one hour.
-2. Ruche runs the official `config.sh` unattended with the web URL of the repository, the token,
-   the name (`RUCHE_RUNNER_NAME_PREFIX`) and the labels. The token is passed on stdin or in the
-   child environment, never on a command line and never logged.
-3. To remove a runner, the same flow with a `remove-token` (or `DELETE .../runners/{id}`).
+The runner is replaced by the updater (section 4.4) when it is on; otherwise, when it asks for an
+update (exit code 3 or 4) Ruche says so in the dashboard and the log, and the operator replaces
+the runner directory. Registration with a token (`config.sh` driven by Ruche) is not planned: the
+operator configures the runner by hand, or uses `jit` mode.
 
 ### 4.2 `jit` (preferred): one disposable runner per job
 
@@ -215,6 +209,37 @@ directories, then start the pool. Nothing depends on a previous process being al
 starts `ruche run`; the instance lock makes extra starts exit at once. Ruche documents the lines
 but does not install them by itself. A session that is killed at logout is a host setting to check
 (lingering is not available without root), see the open questions.
+
+### 4.4 Runner updater (M5b, opt-in)
+
+`RUCHE_RUNNER_AUTO_UPDATE=true` replaces the official runner by a newer official release. Only the
+runner Ruche supervises is touched; any doubt fails closed (the old runner stays, the reason is in
+the log and the dashboard, the next try comes at the next interval).
+
+1. Every `RUCHE_RUNNER_UPDATE_INTERVAL_SECS` (and at start) Ruche reads `RUCHE_RUNNER_RELEASES_API_URL`
+   (no credential is sent there) and the installed version (`RUCHE_RUNNER_CHECK_ARGS`, the version
+   the program prints). Pre-releases and drafts are ignored; only a strictly newer version counts.
+2. The archive named by `RUCHE_RUNNER_ASSET_PATTERN` is downloaded into `RUCHE_DATA_DIR/updates`
+   (at most `RUCHE_RUNNER_UPDATE_MAX_DOWNLOAD_MB`, exactly the size announced, over the same
+   protocol as the release, within `RUCHE_RUNNER_UPDATE_TIMEOUT_SECS`). Its SHA-256 must equal the
+   one in the release notes on the line that names the archive (none, or two different ones: refused).
+3. It is unpacked next to the runner directory (same file system), entry by entry: no absolute path,
+   no `..`, no link leaving the directory, no hard link, device or fifo, at most
+   `RUCHE_RUNNER_UPDATE_MAX_UNPACKED_MB`. Every link is then resolved for real and must end inside the
+   new directory (chains of links that climb out are refused). The installed and the new program are
+   asked for their version like a job is run (in the configured sandbox, cleared environment), never
+   as Ruche itself; the new one must report the expected version. A release or download redirected
+   to another protocol is refused, and the release answer is read only up to the download limit.
+4. `persistent` mode: nothing is downloaded while a job runs; the runner must be idle, it is stopped,
+   its registration files are copied into the new directory, the two directories are exchanged by two
+   renames (the old one is put back if the second fails), the runner starts again; registration files
+   are re-created exclusively without following links. `jit` mode: new runners wait for the exchange;
+   running slots mount files of the old directory (`bwrap` binds them from the host), so **the old
+   directory is kept until no slot started before the exchange is left**, then removed; idle ones are
+   replaced so that they use the new program.
+5. The parent of the runner directory must be writable (the new directory is a hidden sibling). If
+   Ruche is killed between the two renames, the old directory is the hidden sibling named
+   `.<name>.ruche-old-<pid>`: rename it back.
 
 ## 5. Sandbox model
 
@@ -333,21 +358,24 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_RUNNER_DIR` | always | Official runner distribution (configured runner in `persistent` mode, read-only template in `jit` mode). |
 | `RUCHE_RUNNER_ENTRYPOINT` | always | Program to start, relative to the runner dir: `bin/Runner.Listener` for the official runner. |
 | `RUCHE_RUNNER_ARGS` | optional | Arguments given to the entry point, for example `run` for the official listener (`bin/Runner.Listener`). Never put secrets here. |
-| `RUCHE_RUNNER_CHECK_ARGS` | `bwrap` sandbox | Arguments that make the runner start, print and exit with 0 (`--version` for the official listener). Run in the sandbox at start: Ruche refuses to start if it fails. |
-| `RUCHE_RUNNER_NAME_PREFIX` | `jit`, token registration | Prefix of runner names. Unique per instance. |
+| `RUCHE_RUNNER_CHECK_ARGS` | `bwrap` sandbox, auto update | Arguments that make the runner start, print and exit with 0 (`--version` for the official listener). Run in the sandbox at start: Ruche refuses to start if it fails. |
+| `RUCHE_RUNNER_NAME_PREFIX` | `jit` | Prefix of runner names. Unique per instance. |
 | `RUCHE_RUNNER_LABELS` | `jit` | Labels sent to GitHub, including the default ones you want (to verify, see section 12). Optional otherwise. |
 | `RUCHE_RUNNER_WORKER_NAME` | watchdog on | Exact process name (`comm`, at most 15 characters) of the job process. Matched only among descendants of the supervised process. |
 | `RUCHE_RUNNER_AUTO_UPDATE` | optional | `true` enables the updater. Unset means off. |
 | `RUCHE_RUNNER_RELEASES_API_URL` | auto update | API URL of the latest runner release. |
 | `RUCHE_RUNNER_ASSET_PATTERN` | auto update | Release asset name with a `{version}` placeholder, for the host architecture. |
 | `RUCHE_RUNNER_UPDATE_INTERVAL_SECS` | auto update | Delay between release checks. |
+| `RUCHE_RUNNER_UPDATE_MAX_DOWNLOAD_MB` | auto update | Largest archive accepted (also bounds the release answer). |
+| `RUCHE_RUNNER_UPDATE_MAX_UNPACKED_MB` | auto update | Largest size once unpacked. |
+| `RUCHE_RUNNER_UPDATE_TIMEOUT_SECS` | auto update | Time allowed to each request, to the whole download, and to the new program's version check. |
 
 ### GitHub
 
 | Variable | Required when | Meaning |
 |---|---|---|
-| `RUCHE_GITHUB_API_URL` | `jit`, UI repo list, token registration | API base URL (change for GitHub Enterprise). Must be `https`; `http` is only accepted for a loopback address (the token is sent there). |
-| `RUCHE_GITHUB_WEB_URL` | token registration | Web base URL used for `config.sh --url`. |
+| `RUCHE_GITHUB_API_URL` | `jit`, UI repo list | API base URL (change for GitHub Enterprise). Must be `https`; `http` is only accepted for a loopback address (the token is sent there). |
+| `RUCHE_GITHUB_WEB_URL` | GitHub connection from the UI (M5e) | Web base URL of GitHub (device flow endpoints). |
 | `RUCHE_GITHUB_API_VERSION` | any API use | Value of the `X-GitHub-Api-Version` header. |
 | `RUCHE_GITHUB_TOKEN` or `RUCHE_GITHUB_TOKEN_FILE` | any API use | Fine-grained token (one of the two, secret). |
 | `RUCHE_GITHUB_HTTP_TIMEOUT_SECS` | any API use | Per-request timeout. |
@@ -507,8 +535,7 @@ relative to `RUCHE_GITHUB_API_URL`.
 | List runners, find stale ones (M3) | `GET /repos/{o}/{r}/actions/runners` | Administration: read |
 | Delete a runner (M3) | `DELETE /repos/{o}/{r}/actions/runners/{id}` | Administration: write |
 | See queued jobs (M3) | `GET /repos/{o}/{r}/actions/runs?status=queued`, then `GET .../runs/{id}/jobs` | Actions: read |
-| Registration token, `persistent` mode only (M4b) | `POST /repos/{o}/{r}/actions/runners/registration-token` | Administration: write |
-| Runner release, auto update only (M5) | `GET RUCHE_RUNNER_RELEASES_API_URL` | none |
+| Runner release, auto update only (M5b) | `GET RUCHE_RUNNER_RELEASES_API_URL`, then the archive address it names | none (no credential is sent) |
 
 To verify with the real API: exact JIT body (`labels`, `runner_group_id`, `work_folder`), whether
 default labels are added, and the behaviour of repositories that belong to an organisation.
@@ -564,8 +591,12 @@ the maintainer's order (UI first); inside each one, steps are small commits.
 | M2 | `github` client (auth, ETag, rate limits, error scrubbing) and the repository list page. | With a real read-only token (approved): your repositories appear on the first page in under 1 s from cache; mock-server tests. |
 | M3 | Connect / disconnect: JIT config, `pool`, `store`, one runner per job, cleanup of GitHub and disk, pending-cleanup retry, sandbox argument builder (pure function), JIT config readability test (real run). `RUCHE_SANDBOX=none` is only for the tests of this milestone. | On a throwaway repository (approved): click *Connect*, runner online in under 1 min, a workflow runs, *Disconnect* leaves nothing on GitHub or disk. |
 | M4a | Instance lock (one Ruche per data directory), `limits` (niceness, I/O priority, CPU cores, applied before the runner starts and inherited by its jobs), `watchdog` (pause and resume of the job processes with hysteresis, only below the slots Ruche started), job time limit, reload (`SIGHUP`, `POST /reload`, `/config`), start-up sandbox self-test, `ruche sandbox-exec`, `RUCHE_SANDBOX_NET=pasta` command line (unproven, see section 5), reboot lines documented (`docs/operations.md`). | Real run with the official runner: the runner and its job carry the configured limits; lock, reload and self-test checked on the release binary; the guard pauses only the job process below our slots (tests with a fake job process). |
-| M4b | `persistent` mode: supervise a runner prepared by hand (restart with backoff, same sandbox and limits), replacing the shell prototype. Runner updater and registration by token move to M5. | The prototype's runner can be moved under Ruche without changing its registration. |
-| M5 | Hardening, docs, optional runner updater, SSE polish, security review of section 8, memory and speed checks. Release only with the maintainer's approval. | Checklist ticked, acceptance criteria of section 0 each proven. |
+| M4b | `persistent` mode: supervise a runner prepared by hand (restart with backoff, same sandbox and limits), replacing the shell prototype. | The prototype's runner can be moved under Ruche without changing its registration. |
+| M5a | Live dashboard: vendored htmx, event stream (`GET /events`), `GET /live`, runner output, restart, `GET /api/v1/status`. | Reviewed in a real browser: a change appears without reload, no CSP violation. |
+| M5b | Opt-in runner updater (section 4.4). | A real run against the real runner releases: an older runner is replaced by the latest, same registration, online again. |
+| M5e | Connect GitHub from the UI (GitHub App, device flow, encrypted token store) instead of a token in a variable. | Real run with a test App; the connection survives a restart; no token in any log or page. |
+| M5f | Redesign in the spirit of GitHub's interface (sober, repository list, badges, states; light and dark from the browser; mobile; no external resource, no GitHub asset). | Screenshots reviewed, size and memory checks unchanged, CSP unchanged. |
+| M5d | Security review of section 8, Docker packaging (Dockerfile and compose, for example Coolify), README, acceptance recap. Release only with the maintainer's approval. | Checklist ticked, acceptance criteria of section 0 each proven. |
 
 Note on order: M3 includes the sandbox argument builder (small) so that the first real end-to-end
 run is already sandboxed; M4 adds the rest of the supervision.

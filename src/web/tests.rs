@@ -787,6 +787,7 @@ mod runner_routes {
                 extra_env: vec![],
             },
             host_env: HashMap::new(),
+            auto_update: None,
         };
         let manager = Manager::start(settings_for_runners, Some(client), Some(repos.clone()))
             .await
@@ -859,6 +860,32 @@ mod runner_routes {
         let after = text(send(&e.app, Req::get("/live").cookie(&cookie)).await).await;
         assert!(after.contains("connected, no runner yet"), "{after}");
         assert_eq!(csrf_in(&after), csrf);
+    }
+
+    #[tokio::test]
+    async fn what_the_runner_updater_did_is_shown_and_reported() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let none = text(send(&e.app, Req::get("/live").cookie(&cookie)).await).await;
+        assert!(
+            !none.contains("Runner program"),
+            "nothing before the first check"
+        );
+        e.manager
+            .set_update("update failed: <b>boom</b>".to_string(), true);
+        let html = text(send(&e.app, Req::get("/live").cookie(&cookie)).await).await;
+        assert!(
+            html.contains("Runner program: update failed: &lt;b&gt;boom&lt;/b&gt;"),
+            "{html}"
+        );
+        assert!(html.contains("class=\"notice\"") && html.contains("role=\"alert\""));
+        e.manager
+            .set_update("runner 2.9.0 is the latest".to_string(), false);
+        let html = text(send(&e.app, Req::get("/live").cookie(&cookie)).await).await;
+        assert!(html.contains("is the latest") && html.contains("class=\"muted\""));
+        let resp = send(&e.app, Req::get("/api/v1/status").cookie(&cookie)).await;
+        let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert_eq!(v["runner_update"]["failed"], false);
     }
 
     #[tokio::test]
