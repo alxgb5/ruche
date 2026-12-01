@@ -39,7 +39,9 @@ What bounds the load is set **on the settings page** instead (`docs/first-setup.
 many runners wait and how many jobs run together, the poll interval, the limits (longest job, CPU
 cores, niceness, disk priority), the delays, the runner updates, the log level. The compose file gives
 the **memory guard** what it needs to read (`RUCHE_PROC_DIR`, `RUCHE_WATCHDOG_INTERVAL_SECS`), so
-"Pause jobs under" and "Resume jobs above" there switch it on. **It reads the free memory the
+"Pause jobs under" and "Resume jobs above" there switch it on (**switching it on or off takes
+effect at the next start of Ruche**: save, then restart the container; changing the values of a guard
+that already runs applies to the runners started afterwards). **It reads the free memory the
 kernel shows in `/proc`, which inside a container is the host's, not the limit of the container**
 (a memory limit set on the container is enforced by Docker, not seen by the guard): set the
 thresholds for the host. Values you set on the page live in the `ruche-data` volume; a variable set
