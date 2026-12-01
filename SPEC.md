@@ -30,8 +30,10 @@ Acceptance criteria (each one is checked by a test or a documented manual proof)
 2. **No hidden default.** A variable is either *required* (Ruche refuses to start with a clear
    message naming it) or *optional* (when unset, the feature is off or the limit does not apply).
    Suggested values live only in `.env.example`, never in code.
-3. **No secret at rest.** Tokens and passwords are never committed, logged, written to disk or put
-   in error messages. They are held in memory in a `Secret` type that prints as `[redacted]`.
+3. **No secret in clear at rest.** Tokens and passwords are never committed, logged, written to disk
+   in clear or put in error messages. They are held in memory in a `Secret` type that prints as
+   `[redacted]`. The only secrets on disk are the ones of the GitHub connection made from the UI
+   (section 4.5), in the encrypted store, and the key of that store (mode 0600).
 4. **Official runner kept.** Ruche never reimplements the runner protocol. It starts and stops the
    official runner and gives it a registration.
 5. **Only touch what Ruche started.** Ruche signals processes by PID or process group of its own
@@ -241,6 +243,59 @@ the log and the dashboard, the next try comes at the next interval).
    Ruche is killed between the two renames, the old directory is the hidden sibling named
    `.<name>.ruche-old-<pid>`: rename it back.
 
+### 4.5 GitHub connection from the UI (M5e)
+
+`RUCHE_GITHUB_AUTH` chooses how Ruche gets its GitHub credential: `token` (a fine-grained token in a
+variable, as before) or `app` (a GitHub App of the operator's own, connected from the web UI). There
+is no App of the project and no identifier of one anywhere: each instance creates its own, or is
+given one by hand.
+
+**Why a browser round trip works without an inbound port.** GitHub never connects to Ruche: it sends
+the administrator's *browser* back to Ruche. `RUCHE_PUBLIC_URL` is the address that browser uses
+(`https`, or `http` for a loopback IP address, no path). Behind a reverse proxy or in a container
+it is the public address; on one machine it is `http://127.0.0.1:<port>`.
+
+**Creating the App (manifest flow).** The *Create my GitHub App* form (name, optional organization)
+posts a manifest from the administrator's browser to `{web}/settings/apps/new` (personal account) or
+`{web}/organizations/{org}/settings/apps/new`. The manifest asks for the repository permissions
+Metadata (read), Actions (read) and Administration (read and write), no webhook, no event, a private
+App, and the two return addresses below. GitHub shows its own confirmation page; then it sends the
+browser to `GET /github/app/callback?code&state`. Ruche exchanges the one-time code
+(`POST {api}/app-manifests/{code}/conversions`, no credential) and keeps the App's client id, slug
+and client secret in the encrypted store. **The private key and the webhook secret in the same answer
+are never decoded, kept or logged.** An App made by hand is given by `RUCHE_GITHUB_APP_CLIENT_ID`,
+`RUCHE_GITHUB_APP_SLUG` and `RUCHE_GITHUB_APP_CLIENT_SECRET(_FILE)` and must list
+`{RUCHE_PUBLIC_URL}/github/callback` as its callback address.
+
+**Connecting (web flow with `state` and PKCE).** *Connect GitHub* sends the browser to
+`{web}/login/oauth/authorize` with a random `state` and an S256 code challenge; GitHub returns it to
+`GET /github/callback?code&state`; Ruche exchanges the code (with the verifier and the client secret)
+for a user access token and a refresh token. The token only reaches what both the user and the App
+can reach: the repositories listed are those of the App's installations
+(`GET /user/installations`, `GET /user/installations/{id}/repositories`), and the user chooses them
+by installing the App on selected repositories.
+
+**The callbacks need no session cookie.** The session cookie is `SameSite=Strict` and the return from
+GitHub is a cross-site navigation, so the cookie is not sent. A callback is trusted only through its
+`state`: random (256 bits), created by the signed-in administrator, single use, valid for
+`RUCHE_UI_SESSION_TTL_SECS`; without a valid state nothing is asked of GitHub. The page that posts the
+manifest is the only page whose policy allows a form to GitHub's web address (`form-action`).
+
+**Tokens.** In memory as `Secret`, added to the redaction of every log line and error. User tokens
+expire (8 hours by default) and come with a single-use refresh token: Ruche renews at half of the
+life, writes the new pair to the store *before* using it, and retries a temporary failure; a refresh
+token GitHub refuses ends the connection with a message asking to connect again (the App stays).
+After a restart the stored connection is used again without anyone present.
+
+**The encrypted store** (`vault.bin` in the data directory): ChaCha20-Poly1305, a random nonce for
+each write, the file name and format bound as associated data, mode 0600, written atomically and
+flushed. The key is 32 random bytes as 64 hexadecimal digits in a mode-0600 file:
+`RUCHE_TOKEN_STORE_KEY_FILE`, or, when unset, `vault.key` created next to the data at the first start
+(Ruche says so in its log). A key next to the data protects against a copy or leak of the store file
+alone, **not against someone who can read the data directory**; keep the key elsewhere in production.
+A wrong key or a damaged file stops Ruche with a clear message and nothing is reset. `ruche
+generate-key` prints a new key.
+
 ## 5. Sandbox model
 
 Goal: a workflow job (possibly from an outside contributor) must not read or alter the host user's
@@ -375,9 +430,13 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | Variable | Required when | Meaning |
 |---|---|---|
 | `RUCHE_GITHUB_API_URL` | `jit`, UI repo list | API base URL (change for GitHub Enterprise). Must be `https`; `http` is only accepted for a loopback address (the token is sent there). |
-| `RUCHE_GITHUB_WEB_URL` | GitHub connection from the UI (M5e) | Web base URL of GitHub (device flow endpoints). |
+| `RUCHE_GITHUB_AUTH` | any GitHub use | `token` or `app` (section 4.5). |
+| `RUCHE_GITHUB_WEB_URL` | `app` | Web base URL of GitHub (`https`, or `http` for a loopback IP address). |
+| `RUCHE_PUBLIC_URL` | `app` | Address at which the administrator's browser reaches Ruche (`https`, or `http` for a loopback IP address; no path). |
+| `RUCHE_TOKEN_STORE_KEY_FILE` | optional | Key of the encrypted store (64 hexadecimal digits, mode 0600). Unset: created next to the data at the first start. Refused as a sandbox bind like the other secret files. |
+| `RUCHE_GITHUB_APP_CLIENT_ID`, `RUCHE_GITHUB_APP_SLUG`, `RUCHE_GITHUB_APP_CLIENT_SECRET` or `RUCHE_GITHUB_APP_CLIENT_SECRET_FILE` | optional, `app` | An App made by hand, all three together. Unset: the App is created from the UI. |
 | `RUCHE_GITHUB_API_VERSION` | any API use | Value of the `X-GitHub-Api-Version` header. |
-| `RUCHE_GITHUB_TOKEN` or `RUCHE_GITHUB_TOKEN_FILE` | any API use | Fine-grained token (one of the two, secret). |
+| `RUCHE_GITHUB_TOKEN` or `RUCHE_GITHUB_TOKEN_FILE` | `token` | Fine-grained token (one of the two, secret). Refused when `RUCHE_GITHUB_AUTH` is `app`. |
 | `RUCHE_GITHUB_HTTP_TIMEOUT_SECS` | any API use | Per-request timeout. |
 | `RUCHE_GITHUB_REPO_LIST_TTL_SECS` | any API use | How long the repository list is served from memory before GitHub is asked again. |
 | `RUCHE_GITHUB_REPOS` | optional | `owner/name` list seeded into `state.json` at start. |
@@ -509,7 +568,11 @@ secrets visible to jobs, the repository settings reachable through the token.
 | XSS through runner logs or repository names | maud escapes by default; logs shown as text; no inline script. |
 | Secret leaks in logs, errors or git | `Secret` type, redaction, error scrubbing, local scan (section 10), no secret on disk. |
 | Compromised runner release | The SHA-256 comes from the same source as the archive (release notes): it detects corruption, **not a compromised release**. Updates are opt-in and the limit is documented. |
-| Over-wide token | Fine-grained token limited to managed repositories, `_FILE` in production, documented. |
+| Over-wide token | Fine-grained token limited to managed repositories, `_FILE` in production, documented. With an App: three repository permissions only, the user picks the repositories at installation. |
+| Forged or replayed return from GitHub (login CSRF) | `state` random, created by the signed-in administrator, single use, expires; PKCE; nothing is asked of GitHub without a valid state. |
+| Stolen store file | ChaCha20-Poly1305 under a key kept in another file; with the generated key next to the data this covers a copy of the file only (stated in the log, the docs and here). |
+| Lost refresh token (crash while renewing) | The new pair is written before it is used; a refusal from GitHub ends the connection with a message asking to connect again, never silently. |
+| Private key or webhook secret of a created App | Never decoded, stored or logged: only the client id, slug and client secret are read from the answer. |
 | Orphan runners on GitHub after a crash | Pending-cleanup list in `state.json`, reconciliation at start. |
 
 Out of scope: kernel or `bwrap` vulnerabilities, a hostile host owner, organisation-level runners.
@@ -530,11 +593,13 @@ relative to `RUCHE_GITHUB_API_URL`.
 
 | Purpose | Call | Permission (fine-grained token) |
 |---|---|---|
-| List repositories the token can see (M2) | `GET /user/repos` (paginated) | Metadata: read |
+| List repositories the token can see (M2) | `GET /user/repos` (paginated); in `app` mode `GET /user/installations` and `GET /user/installations/{id}/repositories` | Metadata: read |
 | Create a JIT runner config (M3) | `POST /repos/{o}/{r}/actions/runners/generate-jitconfig` | Administration: write |
 | List runners, find stale ones (M3) | `GET /repos/{o}/{r}/actions/runners` | Administration: read |
 | Delete a runner (M3) | `DELETE /repos/{o}/{r}/actions/runners/{id}` | Administration: write |
 | See queued jobs (M3) | `GET /repos/{o}/{r}/actions/runs?status=queued`, then `GET .../runs/{id}/jobs` | Actions: read |
+| Create the App (M5e, `app` mode) | `POST /app-manifests/{code}/conversions`, no credential | none |
+| User access token (M5e, `app` mode) | `POST {web}/login/oauth/access_token` (code, then refresh), `GET /user` (account name) | the App's |
 | Runner release, auto update only (M5b) | `GET RUCHE_RUNNER_RELEASES_API_URL`, then the archive address it names | none (no credential is sent) |
 
 To verify with the real API: exact JIT body (`labels`, `runner_group_id`, `work_folder`), whether

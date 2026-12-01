@@ -123,5 +123,48 @@ grep -q 'RUCHE_SANDBOX_RO_BINDS: an entry overlaps RUCHE_GITHUB_TOKEN_FILE' "$wo
   && echo "4. ... and names the protected variables" || bad "4. the message does not name them: $(head -c 400 "$work/err4")"
 grep -q 'not-a-real-token' "$work/err4" "$work/out4" && bad "4. the token value was printed"
 
+# 5. GitHub connection from the UI (app mode): no token variable, the encrypted store and its key.
+key=$("$bin" generate-key 2>/dev/null)
+[ "${#key}" -eq 64 ] && printf '%s' "$key" | grep -qE '^[0-9a-f]{64}$' && echo "5. generate-key prints 64 hexadecimal digits" || bad "5. generate-key: '$key'"
+port5=$((20000 + RANDOM % 40000))
+mkdir -p "$work/data5"
+app_env=(
+  RUCHE_MODE=persistent RUCHE_SANDBOX=none RUCHE_DATA_DIR="$work/data5" RUCHE_LOG_LEVEL=info RUCHE_LOG_FILE="$work/ruche5.log"
+  RUCHE_SHUTDOWN_GRACE_SECS=5 RUCHE_RESTART_BACKOFF_MIN_SECS=1 RUCHE_RESTART_BACKOFF_MAX_SECS=5
+  RUCHE_RUNNER_DIR="$work/runner" RUCHE_RUNNER_ENTRYPOINT=bin/runner
+  RUCHE_GITHUB_AUTH=app RUCHE_PUBLIC_URL="http://127.0.0.1:$port5" RUCHE_GITHUB_WEB_URL=https://github.example.test
+  RUCHE_GITHUB_API_URL=https://api.example.test RUCHE_GITHUB_API_VERSION=2022-11-28
+  RUCHE_GITHUB_HTTP_TIMEOUT_SECS=5 RUCHE_GITHUB_REPO_LIST_TTL_SECS=300
+  RUCHE_BIND_ADDR="127.0.0.1:$port5" RUCHE_UI_PASSWORD_FILE="$work/ui-password"
+  RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60
+  RUCHE_UI_SSE_KEEPALIVE_SECS=1 RUCHE_UI_SSE_MAX_STREAMS=8 RUCHE_LOG_BUFFER_LINES=50
+)
+env "${app_env[@]}" "$bin" run >"$work/out5" 2>&1 &
+pid=$!
+base5="http://127.0.0.1:$port5"
+for _ in $(seq 1 100); do curl -fsS -o /dev/null "$base5/health" 2>/dev/null && break; sleep 0.1; done
+curl -fsS -o /dev/null "$base5/health" && echo "5. app mode starts without any token variable" || { bad "5. app mode did not start: $(head -c 300 "$work/out5")"; }
+mode=$(stat -c '%a' "$work/data5/vault.key" 2>/dev/null || echo none)
+[ "$mode" = 600 ] && echo "5. the store key was created next to the data with mode 600" || bad "5. store key mode: $mode"
+grep -q 'created the key of the encrypted store' "$work/ruche5.log" && echo "5. ... and the log says where it protects and where it does not" || bad "5. no key warning in the log"
+cookie5=$(curl -fsS -o /dev/null -D - -H "Origin: $base5" --data-urlencode 'password=password-for-the-check' "$base5/login" \
+  | tr -d '\r' | awk -F': ' 'tolower($1)=="set-cookie"{split($2,a,";"); print a[1]}')
+page5=$(curl -fsS -H "Cookie: $cookie5" "$base5/")
+echo "$page5" | grep -q 'Create my GitHub App' && echo "5. the dashboard offers to create the GitHub App" || bad "5. no App creation form"
+csrf5=$(echo "$page5" | grep -o 'name="csrf" value="[0-9a-f]*"' | head -1 | sed 's/.*value="//; s/"//')
+curl -sS -D "$work/h5" -o "$work/p5" -H "Origin: $base5" -H "Cookie: $cookie5" --data-urlencode "csrf=$csrf5" --data-urlencode "name=Check App" --data-urlencode "org=" "$base5/github/app/new"
+grep -qi "^content-security-policy:.*form-action 'self' https://github.example.test" "$work/h5" && grep -q 'name="manifest"' "$work/p5" \
+  && echo "5. the manifest page may post to GitHub's address only" || bad "5. manifest page: $(head -c 300 "$work/h5")"
+code5=$(curl -sS -o /dev/null -w '%{http_code}' "$base5/github/app/callback?code=abc&state=forged")
+[ "$code5" = 400 ] && echo "5. a return with a forged state is refused (400), no cookie needed" || bad "5. forged return answered $code5"
+grep -q 'password-for-the-check' "$work/ruche5.log" && bad "5. the password is in the log"
+kill -TERM "$pid"; c=0; wait "$pid" || c=$?; pid=""
+[ "$c" -eq 0 ] && echo "5. stop: exit code 0" || bad "5. unclean stop ($c)"
+# A key file that others can read is refused with the reason, and the data is untouched.
+chmod 644 "$work/data5/vault.key"
+code=0
+env "${app_env[@]}" timeout 10 "$bin" run >"$work/out5b" 2>&1 || code=$?
+[ "$code" -ne 0 ] && grep -q 'must not be readable by others' "$work/out5b" && echo "5. a key file readable by others stops Ruche with the reason" || bad "5. loose key mode: exit $code, $(head -c 200 "$work/out5b")"
+
 [ $fail -eq 0 ] && echo "supervision check: ok"
 exit $fail

@@ -697,13 +697,16 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool, ui_on: bool) -> Github
 /// no path (the return addresses are added to it).
 fn check_public_url(r: &mut Reader, name: &str, value: &str) {
     let Some((scheme, rest)) = value.split_once("://") else {
-        r.error(name, "must look like https://host[:port]");
+        r.error(
+            name,
+            "must be a web address: the scheme, then ://, then the host and an optional port",
+        );
         return;
     };
     if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
         r.error(
             name,
-            "must be an address with no path, like https://host[:port]",
+            "must be an address without a path (scheme, host, optional port)",
         );
         return;
     }
@@ -711,11 +714,11 @@ fn check_public_url(r: &mut Reader, name: &str, value: &str) {
         Some(inner) => inner.split(']').next().unwrap_or(""),
         None => rest.rsplit_once(':').map_or(rest, |(h, _)| h),
     };
-    let loopback = host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let loopback = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     if !(scheme == "https" || (scheme == "http" && loopback)) {
         r.error(
             name,
-            "must be https (http is only accepted for a loopback address): secrets are typed and sent through it",
+            "must be https (http is only accepted for a loopback IP address): secrets are typed and sent through it",
         );
     }
 }
