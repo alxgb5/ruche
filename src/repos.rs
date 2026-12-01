@@ -1,8 +1,7 @@
 //! Cache of the repository list. The page is served from memory; GitHub is asked again only when
 //! the data is older than the configured time or when the user asks for a refresh.
 
-use crate::config;
-use crate::github::{Client, Error, Repo, Settings};
+use crate::github::{Client, Repo};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,7 +18,7 @@ pub struct View {
 }
 
 pub struct RepoCache {
-    client: Client,
+    client: Arc<Client>,
     ttl: Duration,
     snapshot: Mutex<Option<Arc<Snapshot>>>,
     last_error: Mutex<Option<String>>,
@@ -32,7 +31,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl RepoCache {
-    pub fn new(client: Client, ttl: Duration) -> RepoCache {
+    pub fn new(client: Arc<Client>, ttl: Duration) -> RepoCache {
         RepoCache {
             client,
             ttl,
@@ -40,26 +39,6 @@ impl RepoCache {
             last_error: Mutex::new(None),
             gate: tokio::sync::Mutex::new(()),
         }
-    }
-
-    /// Builds the cache from the configuration; `None` when GitHub access is not configured
-    /// (it always is when the UI is on, the configuration requires it).
-    pub fn from_config(github: &config::Github) -> Option<Result<RepoCache, Error>> {
-        let (url, version, token, timeout, ttl) = (
-            github.api_url.clone()?,
-            github.api_version.clone()?,
-            github.token.clone()?,
-            github.http_timeout?,
-            github.repo_list_ttl?,
-        );
-        let client = Client::new(Settings {
-            api_url: url,
-            api_version: version,
-            token,
-            timeout,
-            user_agent: format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
-        });
-        Some(client.map(|c| RepoCache::new(c, ttl)))
     }
 
     fn view(&self) -> View {
@@ -81,6 +60,14 @@ impl RepoCache {
             return self.view();
         }
         self.fetch(false).await
+    }
+
+    /// Every repository of the last good list.
+    pub fn known(&self) -> Vec<Repo> {
+        lock(&self.snapshot)
+            .as_ref()
+            .map(|s| s.repos.clone())
+            .unwrap_or_default()
     }
 
     /// Asks GitHub again now (conditional requests make an unchanged list cheap).

@@ -121,6 +121,31 @@ impl From<WireRepo> for Repo {
     }
 }
 
+/// A just-in-time runner created for a repository.
+pub struct JitRunner {
+    pub id: u64,
+    /// The configuration to give to the runner (a secret, single use).
+    pub config: Secret,
+}
+
+impl fmt::Debug for JitRunner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JitRunner")
+            .field("id", &self.id)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+/// A runner registered on a repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunnerInfo {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    pub busy: bool,
+}
+
 #[derive(Clone)]
 struct CachedPage {
     etag: String,
@@ -279,6 +304,225 @@ impl Client {
         }
     }
 
+    /// Sends a prepared request and returns status, headers and body. Honours an active rate
+    /// limit before sending and records a new one after.
+    async fn call(
+        &self,
+        builder: reqwest::RequestBuilder,
+    ) -> Result<(StatusCode, HeaderMap, Vec<u8>), Error> {
+        if let Some(retry_after) = self.blocked_remaining() {
+            return Err(Error::RateLimited { retry_after });
+        }
+        let mut auth =
+            HeaderValue::from_str(&format!("Bearer {}", self.token.expose())).map_err(|_| {
+                Error::Setup("the token holds characters not allowed in a header".to_string())
+            })?;
+        auth.set_sensitive(true);
+        let response = builder
+            .header(header::AUTHORIZATION, auth)
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header("x-github-api-version", &self.version)
+            .send()
+            .await
+            .map_err(|e| Error::Network(self.redactor.redact(&e.without_url().to_string())))?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        self.note_rate_limit(&headers, status);
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| Error::Network(self.redactor.redact(&e.without_url().to_string())))?
+            .to_vec();
+        Ok((status, headers, body))
+    }
+
+    /// The error that goes with an unexpected status.
+    fn failure(&self, status: StatusCode, body: &[u8]) -> Error {
+        match status {
+            StatusCode::UNAUTHORIZED => Error::Unauthorized,
+            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
+                match self.blocked_remaining() {
+                    Some(retry_after) => Error::RateLimited { retry_after },
+                    None => Error::Forbidden(self.message_of(body)),
+                }
+            }
+            other => Error::Status(other.as_u16(), self.message_of(body)),
+        }
+    }
+
+    fn message_of(&self, body: &[u8]) -> String {
+        #[derive(Deserialize)]
+        struct Body {
+            message: String,
+        }
+        let text = serde_json::from_slice::<Body>(body)
+            .map(|b| b.message)
+            .unwrap_or_default();
+        self.redactor
+            .redact(&text)
+            .chars()
+            .take(MESSAGE_MAX_CHARS)
+            .collect()
+    }
+
+    fn repo_url(&self, repo: &str, tail: &str) -> Result<String, Error> {
+        let valid = repo.split_once('/').is_some_and(|(o, n)| {
+            let ok = |p: &str| {
+                !p.is_empty()
+                    && p != "."
+                    && p != ".."
+                    && p.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            };
+            ok(o) && ok(n) && !n.contains('/')
+        });
+        if !valid {
+            return Err(Error::Setup("invalid repository name".to_string()));
+        }
+        Ok(format!("{}/repos/{repo}/{tail}", self.base))
+    }
+
+    /// Creates a just-in-time runner. GitHub removes it by itself when it has run one job, but
+    /// Ruche also deletes it explicitly. Labels are exactly the ones given (GitHub adds no default
+    /// label to a just-in-time runner).
+    pub async fn generate_jit(
+        &self,
+        repo: &str,
+        name: &str,
+        labels: &[String],
+        runner_group_id: u64,
+    ) -> Result<JitRunner, Error> {
+        #[derive(Deserialize)]
+        struct Created {
+            runner: CreatedRunner,
+            encoded_jit_config: String,
+        }
+        #[derive(Deserialize)]
+        struct CreatedRunner {
+            id: u64,
+        }
+        let url = self.repo_url(repo, "actions/runners/generate-jitconfig")?;
+        let body = serde_json::json!({
+            "name": name,
+            "runner_group_id": runner_group_id,
+            "labels": labels,
+        });
+        let (status, _, bytes) = self.call(self.http.post(url).json(&body)).await?;
+        if status != StatusCode::CREATED {
+            return Err(self.failure(status, &bytes));
+        }
+        let created: Created = serde_json::from_slice(&bytes).map_err(|_| Error::Parse)?;
+        if created.encoded_jit_config.is_empty() {
+            return Err(Error::Parse);
+        }
+        Ok(JitRunner {
+            id: created.runner.id,
+            config: Secret::new(created.encoded_jit_config),
+        })
+    }
+
+    /// The runners registered on a repository.
+    pub async fn list_runners(&self, repo: &str) -> Result<Vec<RunnerInfo>, Error> {
+        #[derive(Deserialize)]
+        struct Page {
+            runners: Vec<Wire>,
+        }
+        #[derive(Deserialize)]
+        struct Wire {
+            id: u64,
+            name: String,
+            status: String,
+            #[serde(default)]
+            busy: bool,
+        }
+        let mut out = Vec::new();
+        let mut page = 1u32;
+        loop {
+            let url = self.repo_url(
+                repo,
+                &format!("actions/runners?per_page={PAGE_SIZE}&page={page}"),
+            )?;
+            let (status, _, bytes) = self.call(self.http.get(url)).await?;
+            if status != StatusCode::OK {
+                return Err(self.failure(status, &bytes));
+            }
+            let parsed: Page = serde_json::from_slice(&bytes).map_err(|_| Error::Parse)?;
+            let count = parsed.runners.len();
+            out.extend(parsed.runners.into_iter().map(|w| RunnerInfo {
+                id: w.id,
+                name: w.name,
+                status: w.status,
+                busy: w.busy,
+            }));
+            if count < PAGE_SIZE as usize {
+                return Ok(out);
+            }
+            page += 1;
+        }
+    }
+
+    /// Deletes a runner. A runner that is already gone (404) counts as deleted.
+    pub async fn delete_runner(&self, repo: &str, id: u64) -> Result<(), Error> {
+        let url = self.repo_url(repo, &format!("actions/runners/{id}"))?;
+        let (status, _, bytes) = self.call(self.http.delete(url)).await?;
+        match status {
+            StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+            other => Err(self.failure(other, &bytes)),
+        }
+    }
+
+    /// Number of queued jobs of the repository that this runner set can take: every label the job
+    /// asks for is one of `labels` (compared without case).
+    pub async fn queued_jobs(&self, repo: &str, labels: &[String]) -> Result<u32, Error> {
+        #[derive(Deserialize)]
+        struct Runs {
+            workflow_runs: Vec<Run>,
+        }
+        #[derive(Deserialize)]
+        struct Run {
+            id: u64,
+        }
+        #[derive(Deserialize)]
+        struct Jobs {
+            jobs: Vec<Job>,
+        }
+        #[derive(Deserialize)]
+        struct Job {
+            status: String,
+            #[serde(default)]
+            labels: Vec<String>,
+        }
+        let url = self.repo_url(
+            repo,
+            &format!("actions/runs?status=queued&per_page={PAGE_SIZE}"),
+        )?;
+        let (status, _, bytes) = self.call(self.http.get(url)).await?;
+        if status != StatusCode::OK {
+            return Err(self.failure(status, &bytes));
+        }
+        let runs: Runs = serde_json::from_slice(&bytes).map_err(|_| Error::Parse)?;
+        let ours: HashSet<String> = labels.iter().map(|l| l.to_lowercase()).collect();
+        let mut count = 0u32;
+        for run in runs.workflow_runs {
+            let url = self.repo_url(
+                repo,
+                &format!("actions/runs/{}/jobs?per_page={PAGE_SIZE}", run.id),
+            )?;
+            let (status, _, bytes) = self.call(self.http.get(url)).await?;
+            if status != StatusCode::OK {
+                return Err(self.failure(status, &bytes));
+            }
+            let jobs: Jobs = serde_json::from_slice(&bytes).map_err(|_| Error::Parse)?;
+            count += jobs
+                .jobs
+                .iter()
+                .filter(|j| j.status == "queued")
+                .filter(|j| j.labels.iter().all(|l| ours.contains(&l.to_lowercase())))
+                .count() as u32;
+        }
+        Ok(count)
+    }
+
     /// Records a rate limit announced by the headers: `Retry-After` on a limit answer, or an
     /// empty budget (`x-ratelimit-remaining: 0`) together with its reset time.
     fn note_rate_limit(&self, headers: &HeaderMap, status: StatusCode) {
@@ -346,6 +590,19 @@ fn next_link(value: &str) -> Option<String> {
         rest = &tail[params_end..];
     }
     None
+}
+
+/// Builds the client from the configuration; `None` when GitHub access is not configured (it
+/// always is when the UI is on or in just-in-time mode, the configuration requires it).
+pub fn client_from_config(github: &crate::config::Github) -> Option<Result<Client, Error>> {
+    let settings = Settings {
+        api_url: github.api_url.clone()?,
+        api_version: github.api_version.clone()?,
+        token: github.token.clone()?,
+        timeout: github.http_timeout?,
+        user_agent: format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
+    };
+    Some(Client::new(settings))
 }
 
 #[cfg(test)]

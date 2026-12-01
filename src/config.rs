@@ -69,6 +69,7 @@ pub struct AutoUpdate {
 pub struct Runner {
     pub dir: PathBuf,
     pub entrypoint: PathBuf,
+    pub args: Vec<String>,
     pub name_prefix: Option<String>,
     pub labels: Vec<String>,
     pub worker_name: Option<String>,
@@ -102,6 +103,8 @@ pub struct Sandbox {
     pub symlinks: Vec<(String, String)>,
     pub path: Option<String>,
     pub lang: Option<String>,
+    /// Names of variables copied from Ruche's own environment to the runner (proxies, CA bundle).
+    pub pass_env: Vec<String>,
     pub extra_env: Vec<(String, String)>,
 }
 
@@ -129,6 +132,7 @@ pub struct Ui {
     pub password_file: Option<PathBuf>,
     pub cookie_secure: bool,
     pub trusted_proxies: Vec<IpAddr>,
+    pub refresh: Option<Duration>,
     pub session_ttl: Duration,
     pub login_max_failures: u32,
     pub login_lock: Duration,
@@ -339,6 +343,9 @@ fn build(r: &mut Reader) -> Option<Config> {
             "must be an existing file inside the runner directory",
         );
     }
+    let args = r
+        .list(vars::RUNNER_ARGS, Need::Optional)
+        .unwrap_or_default();
     let name_prefix = r.text(vars::RUNNER_NAME_PREFIX, Need::When(jit, "in jit mode"));
     let labels = r
         .list(vars::RUNNER_LABELS, Need::When(jit, "in jit mode"))
@@ -410,6 +417,7 @@ fn build(r: &mut Reader) -> Option<Config> {
         runner: Runner {
             dir: runner_dir?,
             entrypoint: entrypoint?,
+            args,
             name_prefix,
             labels,
             worker_name,
@@ -587,6 +595,7 @@ fn build_sandbox(r: &mut Reader) -> Option<Sandbox> {
     let symlinks = build_symlinks(r);
     let path = r.text(vars::SANDBOX_PATH, Need::When(bwrap, why));
     let lang = r.text(vars::SANDBOX_LANG, Need::Optional);
+    let pass_env = build_pass_env(r);
     let extra_env = build_extra_env(r);
     Some(Sandbox {
         kind: kind?,
@@ -598,6 +607,7 @@ fn build_sandbox(r: &mut Reader) -> Option<Sandbox> {
         symlinks,
         path,
         lang,
+        pass_env,
         extra_env,
     })
 }
@@ -635,6 +645,28 @@ fn build_symlinks(r: &mut Reader) -> Vec<(String, String)> {
                 vars::SANDBOX_SYMLINKS,
                 "each item must look like /link:target",
             ),
+        }
+    }
+    out
+}
+
+fn build_pass_env(r: &mut Reader) -> Vec<String> {
+    let Some(items) = r.list(vars::SANDBOX_PASS_ENV, Need::Optional) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let valid = !item.is_empty()
+            && !item.starts_with(|c: char| c.is_ascii_digit())
+            && !item.starts_with(vars::PREFIX)
+            && item.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid {
+            out.push(item);
+        } else {
+            r.error(
+                vars::SANDBOX_PASS_ENV,
+                "each item must be a variable name that does not start with the project prefix",
+            );
         }
     }
     out
@@ -806,6 +838,7 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
     );
     let cookie_secure = r.boolean(vars::UI_COOKIE_SECURE).unwrap_or(false);
     let trusted_proxies = build_trusted_proxies(r);
+    let refresh = r.seconds(vars::UI_REFRESH_SECS, Need::Optional);
     let session_ttl = r.seconds(vars::UI_SESSION_TTL_SECS, Need::When(true, why));
     let login_max_failures = r
         .uint(vars::UI_LOGIN_MAX_FAILURES, Need::When(true, why), 1)
@@ -822,6 +855,7 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
         password_file,
         cookie_secure,
         trusted_proxies,
+        refresh,
         session_ttl: session_ttl?,
         login_max_failures: login_max_failures?,
         login_lock: login_lock?,

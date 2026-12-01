@@ -1,17 +1,22 @@
 //! Server-rendered pages. maud escapes every value by default.
 
 use crate::config::Mode;
+use crate::github::Repo;
 use crate::repos::View;
+use crate::runners::RepoView;
 use maud::{DOCTYPE, Markup, html};
 use std::time::Duration;
 
-fn layout(title: &str, body: Markup) -> Markup {
+fn layout(title: &str, refresh: Option<Duration>, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
+                @if let Some(r) = refresh {
+                    meta http-equiv="refresh" content=(r.as_secs());
+                }
                 title { (title) " - Ruche" }
                 link rel="stylesheet" href="/static/app.css";
             }
@@ -23,6 +28,7 @@ fn layout(title: &str, body: Markup) -> Markup {
 pub fn login(notice: Option<&str>) -> Markup {
     layout(
         "Sign in",
+        None,
         html! {
             main class="narrow" {
                 h1 { "Ruche" }
@@ -39,13 +45,20 @@ pub fn login(notice: Option<&str>) -> Markup {
     )
 }
 
-pub fn dashboard(csrf: &str, mode: Mode, repos: Option<&View>) -> Markup {
+pub fn dashboard(
+    csrf: &str,
+    mode: Mode,
+    refresh: Option<Duration>,
+    repos: Option<&View>,
+    runners: Option<&[RepoView]>,
+) -> Markup {
     let mode_label = match mode {
         Mode::Persistent => "persistent",
         Mode::Jit => "jit",
     };
     layout(
         "Dashboard",
+        refresh,
         html! {
             header {
                 h1 { "Ruche" }
@@ -56,25 +69,25 @@ pub fn dashboard(csrf: &str, mode: Mode, repos: Option<&View>) -> Markup {
             }
             main {
                 p class="muted" { "Version " (env!("CARGO_PKG_VERSION")) ", mode " (mode_label) "." }
-                (repo_section(csrf, repos))
+                (repo_section(csrf, repos, runners))
             }
         },
     )
 }
 
-fn repo_section(csrf: &str, view: Option<&View>) -> Markup {
+fn repo_section(csrf: &str, view: Option<&View>, runners: Option<&[RepoView]>) -> Markup {
     html! {
         section {
             h2 { "Repositories" }
             @match view {
                 None => p class="muted" { "GitHub access is not configured." },
-                Some(view) => (repo_list(csrf, view)),
+                Some(view) => (repo_list(csrf, view, runners)),
             }
         }
     }
 }
 
-fn repo_list(csrf: &str, view: &View) -> Markup {
+fn repo_list(csrf: &str, view: &View, runners: Option<&[RepoView]>) -> Markup {
     html! {
         @if let Some(error) = &view.error {
             p class="notice" role="alert" { "The list may be out of date: " (error) }
@@ -89,6 +102,7 @@ fn repo_list(csrf: &str, view: &View) -> Markup {
                 thead { tr { th { "Repository" } th { "Visibility" } th { "Notes" } th { "Runners" } } }
                 tbody {
                     @for repo in &snapshot.repos {
+                        @let connected = runners.and_then(|rs| rs.iter().find(|r| r.name == repo.full_name));
                         tr {
                             td { (repo.full_name) }
                             td { @if repo.private { "private" } @else { "public" } }
@@ -96,11 +110,7 @@ fn repo_list(csrf: &str, view: &View) -> Markup {
                                 @if repo.archived { "archived " }
                                 @if repo.fork { "fork" }
                             }
-                            td {
-                                @if repo.archived { span class="muted" { "archived" } }
-                                @else if repo.admin { "can be connected" }
-                                @else { span class="muted" { "needs admin rights" } }
-                            }
+                            td { (runner_cell(csrf, repo, connected, runners.is_some())) }
                         }
                     }
                 }
@@ -111,6 +121,42 @@ fn repo_list(csrf: &str, view: &View) -> Markup {
         form method="post" action="/repos/refresh" {
             input type="hidden" name="csrf" value=(csrf);
             button type="submit" { "Refresh" }
+        }
+    }
+}
+
+fn runner_cell(csrf: &str, repo: &Repo, connected: Option<&RepoView>, managed: bool) -> Markup {
+    html! {
+        @if let Some(view) = connected {
+            @if view.slots.is_empty() {
+                "connected, no runner yet"
+            } @else {
+                @for slot in &view.slots {
+                    span class={"slot " (slot.phase.as_str())} { (slot.phase.as_str()) }
+                    " "
+                }
+            }
+            @if let Some(error) = &view.error {
+                p class="notice" role="alert" {
+                    (error)
+                    @if let Some(wait) = view.retry_in { " (next try in " (age(wait)) ")" }
+                }
+            }
+            form method="post" action={"/repos/" (repo.full_name) "/disconnect"} {
+                input type="hidden" name="csrf" value=(csrf);
+                button type="submit" { "Disconnect" }
+            }
+        } @else if repo.archived {
+            span class="muted" { "archived" }
+        } @else if !repo.admin {
+            span class="muted" { "needs admin rights" }
+        } @else if managed {
+            form method="post" action={"/repos/" (repo.full_name) "/connect"} {
+                input type="hidden" name="csrf" value=(csrf);
+                button type="submit" { "Connect" }
+            }
+        } @else {
+            "can be connected"
         }
     }
 }
@@ -128,6 +174,7 @@ fn age(d: Duration) -> String {
 pub fn message(title: &str, text: &str) -> Markup {
     layout(
         title,
+        None,
         html! { main class="narrow" { h1 { (title) } p { (text) } } },
     )
 }
