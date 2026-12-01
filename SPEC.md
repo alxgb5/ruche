@@ -356,8 +356,8 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_BWRAP_PATH` | `bwrap` | Path of the `bwrap` executable. |
 | `RUCHE_SANDBOX_NET` | `bwrap` | `pasta` (own loopback, Internet through NAT) or `host` (shared network, warning). |
 | `RUCHE_PASTA_PATH` | `pasta` | Path of the `pasta` executable. |
-| `RUCHE_SANDBOX_RO_BINDS` | `bwrap` | Host files or dirs mounted read-only at the same path. |
-| `RUCHE_SANDBOX_RO_MOUNTS` | optional | `/host/path:/path/inside` pairs: a host file shown read-only at another path (the real resolver list on a systemd-resolved host). Mounted after the plain read-only binds, so it wins over them. |
+| `RUCHE_SANDBOX_RO_BINDS` | `bwrap` | Host files or dirs mounted read-only at the same path. `check-config` refuses any entry that overlaps `RUCHE_DATA_DIR`, the env file or a secret file (`*_FILE`), in either direction (a parent folder such as a home directory would let every job read the token), with the same canonicalisation as for writable binds. The runner directory itself may be bound read-only. |
+| `RUCHE_SANDBOX_RO_MOUNTS` | optional | `/host/path:/path/inside` pairs: a host file shown read-only at another path (the real resolver list on a systemd-resolved host). Mounted after the plain read-only binds, so it wins over them. The host side gets the same overlap refusal as `RUCHE_SANDBOX_RO_BINDS`. |
 | `RUCHE_SANDBOX_RW_BINDS` | optional | Host files or dirs mounted read-write at the same path. `check-config` refuses any entry that overlaps `RUCHE_RUNNER_DIR`, `RUCHE_DATA_DIR`, the env file or a secret file (`*_FILE`), after path canonicalisation and symlink resolution, in either direction (parent or child). Any `..` component in a bind entry is refused, and a path that cannot be resolved counts as overlapping. |
 | `RUCHE_SANDBOX_SYMLINKS` | optional | `link:target` pairs created in the sandbox root. |
 | `RUCHE_SANDBOX_PATH` | `bwrap` | `PATH` inside the sandbox. |
