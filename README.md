@@ -1,52 +1,140 @@
 # Ruche
 
-Ruche is a small, fast supervisor written in Rust for **self-hosted GitHub Actions runners**.
-The runners are the bees, Ruche is the hive: it registers them on your repositories, runs them
-in a sandbox, keeps them alive and limits the resources they use. A small web UI lets you set up
-new repositories without copying registration tokens by hand.
+Ruche is a small, fast supervisor, written in Rust, for **self-hosted GitHub Actions runners**.
+The runners are the bees, Ruche is the hive: it registers them on your repositories through the GitHub
+API, runs each job in a sandbox, keeps them alive, limits what they use, and offers a small web UI
+to see and drive it all. It keeps the **official runner** (it never reimplements it) and idles at a
+few megabytes of memory.
 
-> Status: early design. Nothing is stable yet.
+> Status: pre-release, nothing published yet. It is built and reviewed milestone by milestone
+> (`SPEC.md` §11). Read "What is and is not proven" below before you rely on it.
 
-## Goals
+## What it does
 
-- Run the official GitHub Actions runner binary (Ruche does not replace it).
-- Create registration tokens or just-in-time (ephemeral) runner configs through the GitHub API.
-- Isolate each job (for example with `bubblewrap` on Linux, no root needed).
-- Keep the host healthy: CPU pinning, low priority, memory watchdog that pauses jobs when RAM is low.
-- Restart runners automatically.
-- Offer a small web UI: list repositories, enable or disable CI, see status and logs.
-- Stay light: one static binary, a few MB of RAM.
+- **Just-in-time runners (`jit`, recommended)**: one disposable runner per job, created through the
+  API, deleted when its job ends, directories wiped. Or **one runner you configured yourself
+  (`persistent`)**, supervised and restarted.
+- **Isolation**: each runner and its jobs run in a `bubblewrap` sandbox (read-only system, cleared
+  environment, only their own directories writable, optional private network with `pasta`).
+- **Resource care**: niceness, I/O priority, CPU cores, a memory guard that pauses jobs when RAM is
+  low, a job time limit, restart with backoff, clean shutdown.
+- **Web UI**: your repositories, connect or disconnect runners, live states, runner output, restart,
+  settings, light and dark. Server-rendered, no external resource, strict CSP.
+- **GitHub connection without a token in a file**: create your own GitHub App from the UI and sign in
+  (`docs/github-connection.md`), or give a fine-grained token.
+- **Runner updates** (opt-in): newer official releases are checked against the SHA-256 in the release
+  notes and installed.
 
-## Configuration: environment variables only
+## What you need
 
-**Every setting comes from an environment variable. Nothing is hardcoded** (no path, URL, name,
-label or limit in the source code). Copy `.env.example` to `.env` for local use, or set the
-variables in your service manager. Variables are documented in `.env.example`.
+- A Linux host (x86-64 or arm64), a normal user, no root needed at run time. 8 GB of RAM is plenty.
+- [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`) with user namespaces allowed, and
+  optionally [`passt`](https://passt.top/) (`pasta`) for a private job network.
+- The **official runner**, extracted in a directory:
+  `https://github.com/actions/runner/releases` (check the archive's SHA-256 against the release notes).
+- A GitHub account that administers the repositories you want runners on.
+- To build: a recent stable Rust toolchain (`rustup`).
 
-Secrets (GitHub tokens, UI password) are **never** committed, logged or written to disk in clear by
-Ruche. Provide them through your secret store or the environment of the process. The one exception
-is the GitHub connection made from the web UI (`RUCHE_GITHUB_AUTH=app`, see
-`docs/github-connection.md`): what it produces is kept only in an encrypted store in the data
-directory.
+## Quick start
 
-## Usage (milestone M4a)
-
+```sh
+git clone https://github.com/alxgb5/ruche && cd ruche
+cargo build --release          # the binary is target/release/ruche
+cp .env.example ruche.env      # every setting is a RUCHE_* variable, documented in this file
+chmod 600 ruche.env
 ```
-ruche check-config   # validate the RUCHE_* variables, print them with secrets hidden
-ruche run            # start the web UI; in jit mode also the runners of the connected repositories
-ruche sandbox-exec   # run a command in the configured sandbox, to check what a job can do
+
+Fill `ruche.env`. A complete example for `jit` mode with a token, the UI on loopback and `bwrap`
+(adapt the paths; this exact set passes `ruche check-config`):
+
+```sh
+RUCHE_MODE=jit
+RUCHE_DATA_DIR=/path/to/ruche/data
+RUCHE_LOG_LEVEL=info
+RUCHE_SHUTDOWN_GRACE_SECS=30
+RUCHE_RESTART_BACKOFF_MIN_SECS=2
+RUCHE_RESTART_BACKOFF_MAX_SECS=300
+RUCHE_RUNNER_DIR=/path/to/actions-runner
+RUCHE_RUNNER_ENTRYPOINT=bin/Runner.Listener
+RUCHE_RUNNER_ARGS=run
+RUCHE_RUNNER_CHECK_ARGS=--version
+RUCHE_RUNNER_NAME_PREFIX=myhive-
+RUCHE_RUNNER_LABELS=self-hosted,linux
+RUCHE_SANDBOX=bwrap
+RUCHE_BWRAP_PATH=/usr/bin/bwrap
+RUCHE_SANDBOX_NET=host
+RUCHE_SANDBOX_RO_BINDS=/usr,/lib,/bin,/etc
+RUCHE_SANDBOX_PATH=/usr/local/bin:/usr/bin:/bin
+RUCHE_GITHUB_AUTH=token
+RUCHE_GITHUB_TOKEN_FILE=/path/to/ruche/token
+RUCHE_GITHUB_API_URL=https://api.github.com
+RUCHE_GITHUB_API_VERSION=2022-11-28
+RUCHE_GITHUB_HTTP_TIMEOUT_SECS=20
+RUCHE_GITHUB_REPO_LIST_TTL_SECS=300
+RUCHE_GITHUB_RUNNER_GROUP_ID=1
+RUCHE_POLL_INTERVAL_SECS=20
+RUCHE_IDLE_RUNNERS=1
+RUCHE_MAX_CONCURRENT_JOBS=2
+RUCHE_BIND_ADDR=127.0.0.1:8080
+RUCHE_UI_SESSION_TTL_SECS=28800
+RUCHE_UI_LOGIN_MAX_FAILURES=5
+RUCHE_UI_LOGIN_LOCK_SECS=300
+RUCHE_UI_SSE_KEEPALIVE_SECS=15
+RUCHE_UI_SSE_MAX_STREAMS=8
+RUCHE_LOG_BUFFER_LINES=200
+RUCHE_PASSWORD_HASH_ITERATIONS=600000
 ```
 
-The UI listens on `RUCHE_BIND_ADDR` and asks for the password set in `RUCHE_UI_PASSWORD` or
-`RUCHE_UI_PASSWORD_FILE`. Run `scripts/check.sh` before opening a pull request. See `SPEC.md` for the
-design, `docs/operations.md` to run it (cron lines, reload, limits) and `docs/measurements.md`
-for the figures.
+Then:
+
+```sh
+RUCHE_ENV_FILE=ruche.env target/release/ruche check-config   # names every problem, never a secret
+RUCHE_ENV_FILE=ruche.env target/release/ruche run
+```
+
+With no `RUCHE_UI_PASSWORD`, Ruche prints a one-time **setup code** on its console; open
+<http://127.0.0.1:8080>, enter the code and choose your password (`docs/first-setup.md`). Then connect
+a repository: a runner is online in seconds and your workflow's `runs-on` labels (`self-hosted`,
+`linux`, ...) select it. Ruche refuses to start with a message naming any variable that is missing.
+
+Next steps: `docs/operations.md` (cron lines to survive a reboot, reload, limits, `pasta`, supervising
+an existing runner, updates), `docs/github-connection.md` (create your own GitHub App instead of a
+token), `docs/docker.md` (Docker, Compose, Coolify).
+
+## Configuration
+
+**Everything is an environment variable (`RUCHE_*`), documented in `.env.example`, and nothing is
+hardcoded** (no path, URL, name, label or limit in the source; a check fails the build if one
+appears). Required variables are required: Ruche does not guess. Everything that decides what Ruche
+runs, mounts or limits comes from the environment only. Credentials and identity (the UI password,
+a GitHub token, a GitHub App's identity) can also be entered in the UI: they are kept only in an
+encrypted store in the data directory, never shown again, and a variable always wins.
 
 ## Security notes
 
 A self-hosted runner executes the code of your workflows. Use it for private repositories, or for
 public ones only with approval for outside contributors. Prefer a dedicated machine and a dedicated
-user. Sandboxing reduces the risk, it does not remove it.
+user. Sandboxing reduces the risk, it does not remove it. The full threat model and what is checked
+is in `SPEC.md` §8 and `docs/security-review.md`. Known limits, stated rather than hidden:
+
+- With `RUCHE_SANDBOX_NET=host` a job can reach services on the host's loopback (use `pasta`).
+- In `persistent` mode a job can read the runner's own credential files (use `jit`, which has none).
+- A key kept next to the data protects the encrypted store against a copy of the file only.
+- Nobody can promise that a sandbox escape does not exist: keep `bwrap` and the kernel updated.
+
+## What is and is not proven
+
+`docs/acceptance.md` lists each acceptance criterion with the test or run that shows it and what was
+not shown (for example: the GitHub App flow has been exercised against a mock, not yet against the
+real GitHub; the Docker files have not been run). Please read it before trusting a claim.
+
+## Developing
+
+`scripts/check.sh` is the gate (no CI yet): format, clippy with warnings as errors, the tests, and
+checks that no value is hardcoded, that every variable is documented, that no personal data or secret
+is in the tree, that idle memory and the first page stay within budget, and a run of the release
+binary through start, reload, lock, shutdown and the setup. Real-GitHub runs are opt-in scripts
+(`scripts/e2e-real-*.sh`) that take a throwaway repository and a token from variables.
 
 ## License
 

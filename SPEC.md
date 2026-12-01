@@ -1,6 +1,6 @@
 # Ruche specification
 
-Status: M0 to M3 approved and merged. M4a (instance lock, limits, memory guard, reload, start-up sandbox self-test, `pasta` command line) is implemented, and so is M4b (`persistent` mode: supervising a runner prepared by hand). The runner updater (M5b), the live dashboard (M5a), the GitHub connection from the UI (M5e), the redesign (M5f) and the final review (M5d) are not all merged yet; see section 11.
+Status: M0 to M5 are implemented and merged except M5d (this review, the packaging files, the README, the acceptance recap), which is in review. Nothing is released or published. What is and is not shown is in `docs/acceptance.md` and `docs/security-review.md`; the Docker files (`Dockerfile`, `docker-compose.yml`, `docs/docker.md`) have not been run.
 
 Ruche is one small Rust binary that supervises **self-hosted GitHub Actions runners**. It keeps the
 official runner binary, registers runners through the GitHub API, runs each runner in a
