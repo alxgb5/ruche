@@ -2,6 +2,8 @@
 name = "ruche"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+repository = "https://github.com/alxgb5/ruche"
 description = "Small supervisor for self-hosted GitHub Actions runners"
 license = "MIT"
 publish = false
