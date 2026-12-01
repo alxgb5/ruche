@@ -205,7 +205,7 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
         pair(
             "--ro-bind",
             &spec.slot.resolv,
-            &mount_point_of(Path::new(RESOLVER_FILE)),
+            &mount_point_of(Path::new(RESOLVER_FILE), &cfg.ro_binds),
             &mut a,
         );
     }
@@ -283,13 +283,18 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
 /// the mount points above).
 const RESOLVER_FILE: &str = "/etc/resolv.conf"; // hardcode-ok: structural sandbox mount point
 
-/// Where to mount over `file`: its real path. On a host where the resolver file is a link into a
-/// directory that the sandbox does not have (systemd-resolved: a link to a file under the run
-/// directory), `bwrap` cannot mount over the link itself ("Can't create file"), but can mount on
-/// the link's target, which is what the job then reads. A regular file, or one that does not
-/// exist, is its own mount point.
-pub fn mount_point_of(file: &Path) -> PathBuf {
-    fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf())
+/// Where to mount over `file`, the resolver file of the host. When the host's is a link (systemd-
+/// resolved: a link to a file under the run directory) **and a read-only bind brings it into the
+/// sandbox**, `bwrap` cannot mount over the link ("Can't create file") because the target does not
+/// exist there, but it can mount on the link's real path, which is what the job then reads through the
+/// link. Without such a bind the sandbox has no link at all: the file is mounted at its own path.
+pub fn mount_point_of(file: &Path, ro_binds: &[PathBuf]) -> PathBuf {
+    let brought_in = ro_binds.iter().any(|bind| file.starts_with(bind));
+    if brought_in {
+        fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf())
+    } else {
+        file.to_path_buf()
+    }
 }
 
 /// Options of `pasta` (passt): quiet, network configured in the namespace (without it the
