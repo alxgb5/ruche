@@ -24,6 +24,11 @@ and `SPEC.md`, that no personal data or secret is in the tree, the memory and sp
 run of the release binary (start, reload, lock, shutdown, first setup). While you work, run only the
 tests of the module you change (`cargo test --lib -- module::`); do not loop the whole suite.
 
+It also checks the commits of your branch against `origin/main` (`scripts/check-commits.sh`): no commit
+may name an agent or carry an internal id. To make it enforce who may author and commit, set
+`CHECK_COMMIT_IDENTITY` to the allowed identities as `Name <email>` (several, separated by `;`); unset,
+only the name rule applies. `CHECK_COMMIT_BASE` changes the branch to compare with.
+
 Tests that need a temporary directory use the one helper in `src/testutil.rs`, which removes it. Tests
 must never pause or kill a process they did not start: use a fake process with an exact name.
 

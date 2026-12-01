@@ -15,7 +15,7 @@ scan_files() { # reads file names on stdin
     }
     check "e-mail address" '[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}' 'users\.noreply\.github\.com'
     check "personal path" '/home/[a-z]|/Users/[A-Za-z]|/var/lib/[a-z]' '^$'
-    check "agent or internal name" '(lucien|natsu|openbot|alexandre|brun-giglio|agent-[0-9a-f]{8})' '^$' i
+    check "agent or internal name" "$(cat "$(dirname "$0")/agent-names.regex")" '^$' i
     check "internal id" '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' '^$'
     check "token or key" 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}' '^$'
     check "IP address" '(^|[^0-9.])[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}($|[^0-9.])' '(^|[^0-9.])(127\.0\.0\.1|0\.0\.0\.0|192\.0\.2\.[0-9]+|198\.51\.100\.[0-9]+|203\.0\.113\.[0-9]+)($|[^0-9.])'
@@ -51,7 +51,7 @@ CASES
 if [ "${1:-}" = "--self-test" ]; then self_test; exit $?; fi
 cd "${1:-.}"
 # The check scripts hold the patterns and their test fixtures, LICENSE holds the copyright holder, the lock file holds hashes.
-if git ls-files -co --exclude-standard | grep -vE '^(LICENSE|Cargo\.lock|scripts/check-[a-z-]+\.sh)$' | scan_files; then
+if git ls-files -co --exclude-standard | grep -vE '^(LICENSE|Cargo\.lock|scripts/(check-[a-z-]+\.sh|agent-names\.regex))$' | scan_files; then
   echo "privacy check: ok"
 else
   exit 1
