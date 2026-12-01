@@ -1543,6 +1543,36 @@ mod github_routes {
         assert_eq!(e.server.count(), 0);
     }
 
+    /// The redirect that "Connect GitHub" answers with is checked by browsers against the policy of the
+    /// dashboard (the page that holds the form): it must allow GitHub's web address as form target.
+    #[tokio::test]
+    async fn the_dashboard_may_lead_a_form_to_github_and_nothing_else_changes() {
+        let e = env().await;
+        let (cookie, _) = with_app(&e).await;
+        let resp = send(&e.app, Req::get("/").cookie(&cookie)).await;
+        let csp = header(&resp, "content-security-policy")
+            .unwrap()
+            .to_string();
+        assert!(
+            csp.contains(&format!("form-action 'self' {}", e.server.url())),
+            "{csp}"
+        );
+        assert!(
+            csp.contains("default-src 'self'") && csp.contains("frame-ancestors 'none'"),
+            "the rest of the policy is kept: {csp}"
+        );
+        // Other pages keep the plain policy.
+        for path in ["/health", "/login", "/settings"] {
+            let other = send(&e.app, Req::get(path).cookie(&cookie)).await;
+            assert!(
+                header(&other, "content-security-policy")
+                    .unwrap()
+                    .contains("form-action 'self';"),
+                "{path}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn the_return_from_github_creates_the_app_without_a_session_cookie() {
         let e = env().await;

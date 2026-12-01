@@ -107,3 +107,55 @@ async fn failure_without_a_previous_list_has_no_snapshot() {
     assert!(v.snapshot.is_none());
     assert!(v.error.unwrap().contains("token"));
 }
+
+#[tokio::test]
+async fn the_list_is_dropped_when_github_is_disconnected() {
+    let server = MockServer::start(|_| MockResponse::json(200, ONE_REPO)).await;
+    let c = cache(&server.url(), Duration::from_secs(3600));
+    assert_eq!(c.get().await.snapshot.unwrap().repos.len(), 1);
+    assert_eq!(c.known().len(), 1);
+    // "Disconnect GitHub": the client loses its credential.
+    c.client.set_token(None);
+    let v = c.get().await;
+    assert!(
+        v.snapshot.is_none() && v.error.is_none(),
+        "no stale list, no error"
+    );
+    assert!(c.known().is_empty(), "the runners see no repository either");
+    assert!(c.refresh().await.snapshot.is_none());
+    assert_eq!(
+        server.count(),
+        1,
+        "nothing is asked of GitHub without a credential"
+    );
+    // Connected again: the list comes back.
+    c.client
+        .set_token(Some(Secret::new("tok-again".to_string())));
+    assert_eq!(c.get().await.snapshot.unwrap().repos.len(), 1);
+    assert_eq!(server.count(), 2);
+}
+
+#[tokio::test]
+async fn the_first_load_waits_quietly_without_a_credential() {
+    let server = MockServer::start(|_| MockResponse::json(200, ONE_REPO)).await;
+    let c = cache(&server.url(), Duration::from_secs(3600));
+    c.client.set_token(None);
+    assert_eq!(c.prefill().await, Prefill::Waiting);
+    assert_eq!(
+        server.count(),
+        0,
+        "nothing is asked, nothing is logged as an error"
+    );
+    assert!(c.get().await.error.is_none());
+    // The stored credential is given to the client: the same call now loads the list.
+    c.client
+        .set_token(Some(Secret::new("tok-stored".to_string())));
+    assert_eq!(c.prefill().await, Prefill::Loaded(1));
+}
+
+#[tokio::test]
+async fn the_first_load_reports_a_real_failure() {
+    let server = MockServer::start(|_| MockResponse::json(500, "{}")).await;
+    let c = cache(&server.url(), Duration::from_secs(3600));
+    assert!(matches!(c.prefill().await, Prefill::Failed(_)));
+}
