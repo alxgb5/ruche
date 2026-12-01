@@ -328,6 +328,65 @@ async fn a_running_job_shows_as_busy() {
 }
 
 #[tokio::test]
+async fn restarting_an_idle_runner_replaces_it_and_deletes_the_old_one_on_github() {
+    let f = fixture("idle", 1, 4).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("an idle slot", || slots_of(&f, Phase::Idle).len() == 1).await;
+    let old = slots_of(&f, Phase::Idle).remove(0);
+    f.manager.restart_slot(&old.id, false).unwrap();
+    wait_for("another idle slot", || {
+        slots_of(&f, Phase::Idle).iter().any(|s| s.id != old.id)
+    })
+    .await;
+    assert!(!proc::is_alive(old.pid.unwrap()), "the old process is gone");
+    wait_for("the old runner to be deleted", || {
+        f.gh.lock().unwrap().runners.len() == 1
+    })
+    .await;
+    assert!(
+        f.manager.overview()[0].error.is_none(),
+        "a restart is not a failure"
+    );
+}
+
+#[tokio::test]
+async fn restarting_a_runner_with_a_job_needs_force() {
+    let f = fixture("busy", 1, 4).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
+    let slot = slots_of(&f, Phase::Busy).remove(0);
+    assert_eq!(
+        f.manager.restart_slot(&slot.id, false),
+        Err(RestartError::JobRunning)
+    );
+    assert!(proc::is_alive(slot.pid.unwrap()), "the job was left alone");
+    f.manager.restart_slot(&slot.id, true).unwrap();
+    wait_for("the process to end", || !proc::is_alive(slot.pid.unwrap())).await;
+    assert_eq!(
+        f.manager.restart_slot("nope", true),
+        Err(RestartError::Unknown)
+    );
+}
+
+#[tokio::test]
+async fn the_version_changes_with_the_state_and_a_waiter_does_not_miss_a_change() {
+    let f = fixture("idle", 0, 4).await;
+    let seen = f.manager.version();
+    // Nothing happens: the wait ends with the limit and the same version.
+    assert_eq!(
+        f.manager
+            .wait_version(seen, Duration::from_millis(100))
+            .await,
+        seen
+    );
+    f.manager.connect("o/r").await.unwrap();
+    // The change happened before the wait: it is seen at once.
+    let t = Instant::now();
+    let now = f.manager.wait_version(seen, Duration::from_secs(5)).await;
+    assert!(now != seen && t.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
 async fn disconnecting_leaves_nothing_on_github_or_on_disk() {
     let f = fixture("idle", 2, 4).await;
     f.manager.connect("o/r").await.unwrap();
@@ -1055,10 +1114,12 @@ async fn a_runner_that_dies_is_started_again_and_its_directories_are_kept() {
 async fn a_runner_that_keeps_ending_quickly_is_not_restarted_in_a_hot_loop() {
     let f = persistent_fixture("quick", |s| s.backoff_min = Duration::from_millis(300)).await;
     wait_for("the first failure", || pview(&f).error.is_some()).await;
+    // Two starts at least, however slow the machine is; then the starts stay spaced.
+    wait_for("a second start", || starts(&f) >= 2).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let n = starts(&f);
     assert!(
-        (2..=6).contains(&n),
+        (2..=8).contains(&n),
         "backoff should space the starts, got {n}"
     );
     assert!(pview(&f).error.unwrap().contains("code 1"));
@@ -1111,6 +1172,21 @@ async fn a_runner_that_refreshed_its_configuration_gets_a_clear_message() {
         e.contains("code 6") && e.contains("read-only") && e.contains("by hand"),
         "{e}"
     );
+}
+
+#[tokio::test]
+async fn restarting_the_persistent_runner_starts_it_again_without_a_penalty() {
+    let f = persistent_fixture("idle", |s| s.backoff_min = Duration::from_secs(30)).await;
+    wait_for("idle", || pview(&f).phase == Some(Phase::Idle)).await;
+    let first = f.manager.persistent_pid().unwrap();
+    f.manager.restart_slot(PERSISTENT_ID, false).unwrap();
+    wait_for("a new runner", || {
+        f.manager.persistent_pid().is_some_and(|p| p != first)
+            && pview(&f).phase == Some(Phase::Idle)
+    })
+    .await;
+    assert!(pview(&f).error.is_none(), "{:?}", pview(&f).error);
+    assert!(!proc::is_alive(first));
 }
 
 #[tokio::test]

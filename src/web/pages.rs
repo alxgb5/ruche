@@ -3,11 +3,17 @@
 use crate::config::Mode;
 use crate::github::Repo;
 use crate::repos::View;
-use crate::runners::{PersistentView, RepoView, WatchView};
+use crate::runners::{
+    PERSISTENT_ID, PersistentView, Phase, RepoView, SlotView, UpdateView, WatchView,
+};
 use maud::{DOCTYPE, Markup, html};
 use std::time::Duration;
 
-fn layout(title: &str, refresh: Option<Duration>, body: Markup) -> Markup {
+/// Settings of the vendored htmx: no `eval`, no script tags in answers, no inline style, no
+/// history cache, requests to this site only.
+const HTMX_CONFIG: &str = r#"{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0,"selfRequestsOnly":true}"#;
+
+fn layout(title: &str, refresh: Option<Duration>, live: bool, body: Markup) -> Markup {
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -16,6 +22,11 @@ fn layout(title: &str, refresh: Option<Duration>, body: Markup) -> Markup {
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 @if let Some(r) = refresh {
                     meta http-equiv="refresh" content=(r.as_secs());
+                }
+                @if live {
+                    meta name="htmx-config" content=(HTMX_CONFIG);
+                    script src="/static/htmx.min.js" defer {}
+                    script src="/static/app.js" defer {}
                 }
                 title { (title) " - Ruche" }
                 link rel="stylesheet" href="/static/app.css";
@@ -29,6 +40,7 @@ pub fn login(notice: Option<&str>) -> Markup {
     layout(
         "Sign in",
         None,
+        false,
         html! {
             main class="narrow" {
                 h1 { "Ruche" }
@@ -45,15 +57,9 @@ pub fn login(notice: Option<&str>) -> Markup {
     )
 }
 
-pub fn dashboard(
-    csrf: &str,
-    mode: Mode,
-    refresh: Option<Duration>,
-    repos: Option<&View>,
-    runners: Option<&[RepoView]>,
-    persistent: Option<&PersistentView>,
-    watch: Option<&WatchView>,
-) -> Markup {
+/// The dashboard page: a header and the live part, which the server sends again whenever
+/// something changes (`GET /live`, triggered by the event stream).
+pub fn dashboard(csrf: &str, mode: Mode, refresh: Option<Duration>, live_part: Markup) -> Markup {
     let mode_label = match mode {
         Mode::Persistent => "persistent",
         Mode::Jit => "jit",
@@ -61,6 +67,7 @@ pub fn dashboard(
     layout(
         "Dashboard",
         refresh,
+        true,
         html! {
             header {
                 h1 { "Ruche" }
@@ -72,31 +79,79 @@ pub fn dashboard(
             }
             main {
                 p class="muted" { "Version " (env!("CARGO_PKG_VERSION")) ", mode " (mode_label) "." }
-                @if let Some(w) = watch.filter(|w| w.paused) {
-                    p class="notice" role="alert" {
-                        "Jobs are paused: low free memory"
-                        @if let (Some(now), Some(low)) = (w.available_mb, w.low_mb) {
-                            " (" (now) " MB free, under " (low) " MB)"
-                        }
-                        "."
-                    }
+                div id="live" hx-get="/live" hx-trigger="ruche:changed from:body" hx-swap="innerHTML" {
+                    (live_part)
                 }
-                @if let Some(p) = persistent {
-                    (persistent_section(p))
-                }
-                (repo_section(csrf, repos, runners, persistent.is_some()))
+                section id="logs" {}
             }
         },
     )
 }
 
+/// What changes while Ruche runs: memory notice, the runner(s), the repositories.
+pub fn live(
+    csrf: &str,
+    repos: Option<&View>,
+    runners: Option<&[RepoView]>,
+    persistent: Option<&PersistentView>,
+    watch: Option<&WatchView>,
+    update: Option<&UpdateView>,
+) -> Markup {
+    html! {
+        @if let Some(w) = watch.filter(|w| w.paused) {
+            p class="notice" role="alert" {
+                "Jobs are paused: low free memory"
+                @if let (Some(now), Some(low)) = (w.available_mb, w.low_mb) {
+                    " (" (now) " MB free, under " (low) " MB)"
+                }
+                "."
+            }
+        }
+        @if let Some(p) = persistent {
+            (persistent_section(csrf, p))
+        }
+        @if let Some(u) = update {
+            p class={@if u.failed { "notice" } @else { "muted" }} role=[u.failed.then_some("alert")] {
+                "Runner program: " (u.text) ", checked " (age(u.age)) " ago."
+            }
+        }
+        (repo_section(csrf, repos, runners, persistent.is_some()))
+    }
+}
+
+/// Links to the output of a slot and the restart button.
+fn slot_tools(csrf: &str, slot: &SlotView) -> Markup {
+    let busy = slot.phase == Phase::Busy;
+    html! {
+        a href={"/slots/" (slot.id) "/logs"} hx-get={"/slots/" (slot.id) "/logs"} hx-target="#logs" hx-swap="innerHTML" { "log" }
+        @if slot.phase != Phase::Stopping {
+            form method="post" action={"/slots/" (slot.id) "/restart"} {
+                input type="hidden" name="csrf" value=(csrf);
+                @if busy { input type="hidden" name="force" value="1"; }
+                button type="submit" class="small" {
+                    @if busy { "Stop the job and restart" } @else { "Restart" }
+                }
+            }
+        }
+    }
+}
+
 /// The one runner of `persistent` mode.
-fn persistent_section(p: &PersistentView) -> Markup {
+fn persistent_section(csrf: &str, p: &PersistentView) -> Markup {
+    let tools = p.phase.map(|phase| SlotView {
+        id: PERSISTENT_ID.to_string(),
+        phase,
+        age: p.age,
+        pid: None,
+    });
     html! {
         section {
             h2 { "Runner" }
             @match p.phase {
-                Some(phase) => p { span class={"slot " (phase.as_str())} { (phase.as_str()) } " for " (age(p.age)) "." },
+                Some(phase) => div class="slotrow" {
+                    span class={"slot " (phase.as_str())} { (phase.as_str()) } " for " (age(p.age)) "."
+                    @if let Some(t) = &tools { (slot_tools(csrf, t)) }
+                },
                 None => p class="muted" { "Not running." },
             }
             @if let Some(error) = &p.error {
@@ -177,8 +232,10 @@ fn runner_cell(
                 "connected, no runner yet"
             } @else {
                 @for slot in &view.slots {
-                    span class={"slot " (slot.phase.as_str())} { (slot.phase.as_str()) }
-                    " "
+                    div class="slotrow" {
+                        span class={"slot " (slot.phase.as_str())} { (slot.phase.as_str()) }
+                        (slot_tools(csrf, slot))
+                    }
                 }
             }
             @if let Some(error) = &view.error {
@@ -223,6 +280,7 @@ pub fn config(csrf: &str, text: &str) -> Markup {
     layout(
         "Configuration",
         None,
+        false,
         html! {
             header {
                 h1 { "Configuration" }
@@ -245,6 +303,7 @@ pub fn problems(title: &str, intro: &str, lines: &[String]) -> Markup {
     layout(
         title,
         None,
+        false,
         html! {
             main {
                 h1 { (title) }
@@ -260,6 +319,44 @@ pub fn message(title: &str, text: &str) -> Markup {
     layout(
         title,
         None,
+        false,
         html! { main class="narrow" { h1 { (title) } p { (text) } } },
+    )
+}
+
+/// Last lines of the output of a slot (runner output is untrusted: escaped like any text). It
+/// asks for itself again when something changes.
+pub fn logs_fragment(id: &str, lines: &[String]) -> Markup {
+    html! {
+        div class="log" hx-get={"/slots/" (id) "/logs"} hx-trigger="ruche:changed from:body" hx-swap="outerHTML" {
+            h3 { "Output of " (id) }
+            @if lines.is_empty() {
+                p class="muted" { "Nothing yet." }
+            } @else {
+                pre { @for l in lines { (l) "\n" } }
+            }
+        }
+    }
+}
+
+/// The panel of a runner that is gone: no refresh trigger, so the browser stops asking.
+pub fn logs_gone(id: &str) -> Markup {
+    html! {
+        div class="log" {
+            h3 { "Output of " (id) }
+            p class="muted" { "This runner has ended." }
+        }
+    }
+}
+
+pub fn logs_page(id: &str, lines: &[String]) -> Markup {
+    layout(
+        "Output",
+        None,
+        false,
+        html! {
+            header { h1 { "Output" } a href="/" { "Back" } }
+            main { (logs_fragment(id, lines)) }
+        },
     )
 }

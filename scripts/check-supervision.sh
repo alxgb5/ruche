@@ -32,7 +32,7 @@ common=(
 ui=(
   RUCHE_BIND_ADDR="127.0.0.1:$port" RUCHE_UI_PASSWORD_FILE="$work/ui-password"
   RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60
-  RUCHE_UI_SSE_KEEPALIVE_SECS=15 RUCHE_LOG_BUFFER_LINES=50
+  RUCHE_UI_SSE_KEEPALIVE_SECS=1 RUCHE_UI_SSE_MAX_STREAMS=8 RUCHE_LOG_BUFFER_LINES=50
 )
 
 # 1. One instance per data directory.
@@ -47,7 +47,7 @@ code=0
 env "${common[@]}" RUCHE_MODE=persistent RUCHE_SANDBOX=none RUCHE_DATA_DIR="$work/data" RUCHE_LOG_LEVEL=info \
   RUCHE_BIND_ADDR="127.0.0.1:$((port + 1))" RUCHE_UI_PASSWORD_FILE="$work/ui-password" \
   RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60 \
-  RUCHE_UI_SSE_KEEPALIVE_SECS=15 RUCHE_LOG_BUFFER_LINES=50 \
+  RUCHE_UI_SSE_KEEPALIVE_SECS=15 RUCHE_UI_SSE_MAX_STREAMS=8 RUCHE_LOG_BUFFER_LINES=50 \
   timeout 10 "$bin" run >"$work/out2" 2>"$work/err2" || code=$?
 [ "$code" -eq 0 ] && echo "1. a second instance on the same data directory leaves with exit code 0" || bad "1. second instance exit code $code"
 [ ! -s "$work/err2" ] && echo "1. ... and says nothing on its error output (safe in a cron line)" || bad "1. second instance wrote on stderr: $(head -c 200 "$work/err2")"
@@ -76,8 +76,22 @@ grep -q 'reload refused' "$work/ruche.log" && echo "2. SIGHUP with an invalid ch
 grep -q 'not-a-level-at-all' "$work/ruche.log" "$work/out1" && bad "2. the invalid value was echoed"
 curl -fsS -o /dev/null "http://127.0.0.1:$port/health" && echo "2. still serving after the refused reload" || bad "2. the program died on a bad reload"
 
+# 2b. Live updates: the scripts are served by the binary, the event stream is open, and an open
+# stream does not keep Ruche from stopping.
+code_js=$(curl -sS -o "$work/htmx.js" -w '%{http_code}' -H "Cookie: $cookie" "$base/static/htmx.min.js")
+[ "$code_js" = 200 ] && head -c 9 "$work/htmx.js" | grep -q 'var htmx=' && echo "2. the vendored script is served by the binary" || bad "2. htmx not served ($code_js)"
+curl -sS -N -D "$work/sse.head" -H "Cookie: $cookie" "$base/events" > "$work/sse.body" 2>/dev/null &
+sse=$!
+for _ in $(seq 1 50); do grep -q 'keepalive\|event:' "$work/sse.body" 2>/dev/null && break; sleep 0.2; done
+grep -qi '^content-type: text/event-stream' "$work/sse.head" && grep -q 'keepalive' "$work/sse.body" \
+  && echo "2. the event stream is open and sends its heartbeat" || bad "2. no event stream: $(head -c 200 "$work/sse.head")"
+curl -sS -o /dev/null -w '%{http_code}' "$base/events" | grep -q 401 && echo "2. the stream needs a session" || bad "2. /events without session"
+t0=$(date +%s)
 kill -TERM "$pid"; c=0; wait "$pid" || c=$?; pid=""
-[ "$c" -eq 0 ] && echo "   stop: exit code 0" || bad "unclean stop ($c)"
+dt=$(( $(date +%s) - t0 ))
+kill "$sse" 2>/dev/null || true; wait "$sse" 2>/dev/null || true
+[ "$c" -eq 0 ] && echo "   stop: exit code 0 after ${dt} s with a stream open" || bad "unclean stop ($c)"
+[ "$dt" -le 5 ] || bad "2. the stop took ${dt} s with a stream open"
 
 # 3. Start-up sandbox self-test: a sandbox program that refuses to run makes Ruche stop.
 cat > "$work/fake-bwrap" <<'FAKE'

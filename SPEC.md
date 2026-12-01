@@ -420,11 +420,12 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_UI_ALLOW_NON_LOOPBACK` | optional | Must be `true` to bind a non-loopback address. TLS is expected from a reverse proxy. |
 | `RUCHE_UI_COOKIE_SECURE` | optional | `true` adds the `Secure` flag to the session cookie. |
 | `RUCHE_UI_TRUSTED_PROXY` | optional | IP addresses of reverse proxies whose `X-Forwarded-For` is believed (the last address, appended by the proxy). Unset: the peer address is used. |
-| `RUCHE_UI_REFRESH_SECS` | optional | Automatic reload period of the dashboard, until live updates (SSE) replace it. |
+| `RUCHE_UI_REFRESH_SECS` | optional | Reload period of the whole dashboard page, for a browser without scripts. Leave it unset when live updates work. |
 | `RUCHE_UI_SESSION_TTL_SECS` | UI on | Session lifetime. |
 | `RUCHE_UI_LOGIN_MAX_FAILURES` | UI on | Failed logins before a lock. |
 | `RUCHE_UI_LOGIN_LOCK_SECS` | UI on | Lock duration. |
 | `RUCHE_UI_SSE_KEEPALIVE_SECS` | UI on | Heartbeat period of the live update stream. |
+| `RUCHE_UI_SSE_MAX_STREAMS` | UI on | Live update streams open at the same time (one per open dashboard); more get 503. |
 | `RUCHE_LOG_BUFFER_LINES` | UI on | Runner log lines kept in memory per slot for the UI. |
 
 ### Test only (never read by the binary)
@@ -453,6 +454,7 @@ Auth and CSRF:
 - Every state-changing request needs the per-session CSRF token (header sent by htmx, or hidden
   form field) and a matching `Origin`; otherwise 403. `GET` never changes state.
 - The `Origin` check compares with the `Host` header: behind a reverse proxy, forward `Host` unchanged.
+- The referrer policy is `same-origin`: with `no-referrer` browsers send `Origin: null` with form posts and the check above would refuse every sign-in. A request with no usable `Origin` (absent or `null`) is accepted only when the browser says `Sec-Fetch-Site: same-origin` (a header scripts cannot set); an explicit foreign `Origin` is always refused.
 - The "source" of a login attempt is the **client address**: the peer address, or, when the peer is listed in
   `RUCHE_UI_TRUSTED_PROXY`, the last address of `X-Forwarded-For` (the one the proxy appended; earlier
   entries are client input and ignored). Without `RUCHE_UI_TRUSTED_PROXY` behind a proxy, everybody
@@ -470,13 +472,12 @@ Auth and CSRF:
 | `POST /repos/{owner}/{name}/connect` | M3. Connects a repository (session, CSRF token, Origin; 404 unknown, 409 archived or not administrator). |
 | `POST /repos/{owner}/{name}/disconnect` | M3. Stops its runners, deletes them on GitHub, wipes their directories, removes it from the state. |
 | `POST /repos/refresh` | M2. Asks GitHub for the repository list again now (CSRF token needed), then redirects to `/`. |
-| `GET /repos` | Fragment (M3): repository list with *Connect* / *Disconnect*. In M2 the list is part of `GET /`. |
-| `POST /repos/{owner}/{name}/connect` | Connect a repository (section 4.3). Returns the updated row. |
-| `POST /repos/{owner}/{name}/disconnect` | Disconnect and clean GitHub and disk. Returns the updated row. |
-| `GET /slots` | Fragment: slots with state (`starting`, `idle`, `busy`, `paused`, `stopping`, `failed`), start time, restart count, last exit code. |
-| `POST /slots/{id}/restart` | Restart a slot (409 while a job runs unless forced). |
-| `GET /slots/{id}/logs` | Last runner output lines as escaped text (untrusted data). |
-| `GET /events` | SSE stream of slot, repository and memory changes, with a heartbeat. |
+| `GET /live` | M5a. Fragment: the part of the dashboard that changes (memory notice, the runner or the runners with their state, repository list). The page asks for it again on each event. Without a session: 401 (never the login page). |
+| `POST /slots/{id}/restart` | M5a. Restart a runner (form with the CSRF token; 404 unknown, 409 while a job runs unless `force` is sent, 409 already stopping). In `jit` mode the pool replaces it, in `persistent` mode it is started again at once, no penalty. |
+| `GET /slots/{id}/logs` | M5a. Last runner output lines as escaped text (untrusted data): a fragment for the page script, a page without it. 404 unknown. |
+| `GET /events` | M5a. SSE stream: `event: changed` when a runner, a phase or a repository changed, a comment as heartbeat every `RUCHE_UI_SSE_KEEPALIVE_SECS`. Limited to `RUCHE_UI_SSE_MAX_STREAMS` at once (503 beyond). Ends with the session and when Ruche stops. The page script (`/static/app.js`) turns each event into a request for `/live`. |
+| `GET /api/v1/status` | M5a. Read-only JSON for monitoring: version, mode, counts of runners by phase, connected repositories, memory guard. Same session as the pages. |
+| `GET /static/htmx.min.js`, `/static/app.js`, `/static/app.css` | Vendored htmx (see `assets/README.md`), a 10-line script, the stylesheet. No external load. |
 | `GET /config` | Effective config; secrets shown only as `set` or `unset`. |
 | `POST /reload` | Same as `SIGHUP`. Invalid: 422 with every problem (variable names, never values), nothing changes. Valid: what can change live is applied, every other changed variable is listed as needing a restart (and is not applied). |
 | `GET /config` | The configuration in force (not the file's), secrets shown as `set`/`unset`. |
