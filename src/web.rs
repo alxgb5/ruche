@@ -7,6 +7,7 @@ mod pages;
 pub use auth::{Sessions, Throttle, constant_time_eq};
 
 use crate::config::{Core, Mode, Ui};
+use crate::reload::{Outcome, Reloader};
 use crate::repos::RepoCache;
 use crate::runners::{ConnectError, Manager};
 use crate::secret::Secret;
@@ -68,6 +69,7 @@ pub struct AppState {
     settings: Settings,
     repos: Option<Arc<RepoCache>>,
     runners: Option<Arc<Manager>>,
+    reloader: Option<Arc<Reloader>>,
     sessions: Mutex<Sessions>,
     throttle: Mutex<Throttle>,
 }
@@ -78,11 +80,21 @@ impl AppState {
         repos: Option<Arc<RepoCache>>,
         runners: Option<Arc<Manager>>,
     ) -> Arc<AppState> {
+        AppState::with_reloader(settings, repos, runners, None)
+    }
+
+    pub fn with_reloader(
+        settings: Settings,
+        repos: Option<Arc<RepoCache>>,
+        runners: Option<Arc<Manager>>,
+        reloader: Option<Arc<Reloader>>,
+    ) -> Arc<AppState> {
         let throttle = Throttle::new(settings.login_max_failures, settings.login_lock);
         Arc::new(AppState {
             settings,
             repos,
             runners,
+            reloader,
             sessions: Mutex::new(Sessions::default()),
             throttle: Mutex::new(throttle),
         })
@@ -128,6 +140,8 @@ pub fn router(state: Shared) -> Router {
         .route("/static/app.css", get(stylesheet))
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
+        .route("/config", get(config_page))
+        .route("/reload", post(reload_config))
         .route("/repos/refresh", post(refresh_repos))
         .route("/repos/{owner}/{name}/connect", post(connect_repo))
         .route("/repos/{owner}/{name}/disconnect", post(disconnect_repo))
@@ -322,12 +336,14 @@ async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
         None => None,
     };
     let runners = state.runners.as_ref().map(|m| m.overview());
+    let watch = state.runners.as_ref().and_then(|m| m.watch_view());
     pages::dashboard(
         &csrf,
         state.settings.mode,
         state.settings.refresh,
         view.as_ref(),
         runners.as_deref(),
+        watch.as_ref(),
     )
     .into_response()
 }
@@ -357,6 +373,60 @@ async fn refresh_repos(
         cache.refresh().await;
     }
     Redirect::to("/").into_response()
+}
+
+/// The effective configuration (secrets hidden) and a button to read it again.
+async fn config_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let Some((_, csrf)) = current_session(&state, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let text = state
+        .reloader
+        .as_ref()
+        .map(|r| r.config_text())
+        .unwrap_or_default();
+    pages::config(&csrf, &text).into_response()
+}
+
+/// Reads the configuration again. Invalid: nothing changes and the problems are shown.
+async fn reload_config(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<RefreshForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let Some(reloader) = &state.reloader else {
+        return (
+            StatusCode::CONFLICT,
+            pages::message("Not available", "Nothing can be reloaded here."),
+        )
+            .into_response();
+    };
+    match reloader.reload() {
+        Outcome::Applied { restart_needed } if restart_needed.is_empty() => {
+            Redirect::to("/config").into_response()
+        }
+        Outcome::Applied { restart_needed } => (
+            StatusCode::OK,
+            pages::problems(
+                "Reload: a restart is needed",
+                "These settings changed in the configuration but are NOT applied, they need a restart of Ruche (the configuration page shows what is in force):",
+                &restart_needed,
+            ),
+        )
+            .into_response(),
+        Outcome::Rejected(lines) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            pages::problems(
+                "Configuration refused",
+                "Nothing was changed. The running configuration is kept. Problems:",
+                &lines,
+            ),
+        )
+            .into_response(),
+    }
 }
 
 /// Session and CSRF checks shared by the routes that change something.

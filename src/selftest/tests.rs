@@ -1,0 +1,265 @@
+use super::*;
+use crate::config::{Sandbox, SandboxNet};
+use crate::testutil::TempDir;
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// A stand-in for `bwrap`: skips its own options up to `--chdir <dir>` and runs the rest. It
+/// stands for a sandbox that starts; the check is about what Ruche asks of it.
+const FAKE_BWRAP: &str =
+    "#!/bin/bash\nwhile [ \"$1\" != \"--chdir\" ]; do shift; done; shift 2; exec \"$@\"\n";
+
+fn exe(t: &TempDir, name: &str, body: &str) -> PathBuf {
+    let p = t.file(name, body);
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    p
+}
+
+fn settings(t: &TempDir, runner_script: &str, bwrap: PathBuf, check: &[&str]) -> Settings {
+    exe(t, "runner/bin/Runner.Listener", runner_script);
+    let ro = t.dir("ro");
+    Settings {
+        data_dir: t.dir("data"),
+        runner_dir: t.path().join("runner"),
+        entrypoint: PathBuf::from("bin/Runner.Listener"),
+        args: vec![],
+        check_args: check.iter().map(|s| s.to_string()).collect(),
+        api_url: None,
+        name_prefix: "x-".to_string(),
+        labels: vec![],
+        group_id: 1,
+        idle: 0,
+        max_jobs: 1,
+        poll_interval: Duration::from_secs(1),
+        grace: Duration::from_millis(1500),
+        backoff_min: Duration::from_secs(1),
+        backoff_max: Duration::from_secs(2),
+        http_timeout: Duration::from_secs(1),
+        log_lines: 0,
+        limits: proc::Limits::default(),
+        worker_name: None,
+        proc_dir: None,
+        ram: None,
+        watchdog_interval: None,
+        pause_max: None,
+        job_max: None,
+        sandbox: Sandbox {
+            kind: SandboxKind::Bwrap,
+            bwrap_path: Some(bwrap),
+            net: Some(SandboxNet::Host),
+            pasta_path: None,
+            ro_binds: vec![ro],
+            ro_mounts: vec![],
+            rw_binds: vec![],
+            symlinks: vec![],
+            path: Some("/usr/bin:/bin".to_string()),
+            lang: None,
+            pass_env: vec![],
+            extra_env: vec![],
+        },
+        host_env: HashMap::new(),
+    }
+}
+
+const RUNNER: &str = "#!/bin/bash\nif [ \"$1\" = \"--version\" ]; then echo 1.2.3; exit 0; fi\necho \"unexpected argument\" >&2; exit 4\n";
+
+#[tokio::test]
+async fn a_sandbox_that_runs_the_check_command_passes_and_leaves_nothing_behind() {
+    let t = TempDir::new();
+    let bwrap = exe(&t, "bin/bwrap", FAKE_BWRAP);
+    let s = settings(&t, RUNNER, bwrap, &["--version"]);
+    run(&s).await.unwrap();
+    assert!(
+        !s.data_dir.join(DIR_NAME).exists(),
+        "the throwaway slot is removed"
+    );
+}
+
+#[tokio::test]
+async fn a_check_command_that_fails_is_reported_with_its_output() {
+    let t = TempDir::new();
+    let bwrap = exe(&t, "bin/bwrap", FAKE_BWRAP);
+    let s = settings(&t, RUNNER, bwrap, &["--bogus"]);
+    let err = run(&s).await.unwrap_err();
+    assert!(
+        err.contains("exit code 4") && err.contains("unexpected argument"),
+        "{err}"
+    );
+    assert!(!s.data_dir.join(DIR_NAME).exists());
+}
+
+#[tokio::test]
+async fn a_sandbox_program_that_cannot_start_is_reported() {
+    let t = TempDir::new();
+    let s = settings(&t, RUNNER, t.path().join("no-such-bwrap"), &["--version"]);
+    let err = run(&s).await.unwrap_err();
+    assert!(err.contains("cannot start the sandbox program"), "{err}");
+}
+
+#[tokio::test]
+async fn a_sandbox_that_refuses_to_start_is_reported_with_its_message() {
+    let t = TempDir::new();
+    let bwrap = exe(
+        &t,
+        "bin/bwrap",
+        "#!/bin/bash\necho \"bwrap: No permissions to create a new namespace\" >&2\nexit 1\n",
+    );
+    let s = settings(&t, RUNNER, bwrap, &["--version"]);
+    let err = run(&s).await.unwrap_err();
+    assert!(
+        err.contains("No permissions to create a new namespace"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_hangs_is_stopped_after_the_time_limit() {
+    let t = TempDir::new();
+    let bwrap = exe(&t, "bin/bwrap", FAKE_BWRAP);
+    let mut s = settings(&t, "#!/bin/bash\nsleep 30\n", bwrap, &["--version"]);
+    s.grace = Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    let err = run(&s).await.unwrap_err();
+    assert!(err.contains("did not finish"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn without_a_sandbox_there_is_nothing_to_test_and_without_check_arguments_it_is_an_error() {
+    let t = TempDir::new();
+    let bwrap = exe(&t, "bin/bwrap", FAKE_BWRAP);
+    let mut s = settings(&t, RUNNER, bwrap.clone(), &["--version"]);
+    s.sandbox.kind = SandboxKind::None;
+    run(&s).await.unwrap();
+    let s = settings(&t, RUNNER, bwrap, &[]);
+    assert!(
+        run(&s)
+            .await
+            .unwrap_err()
+            .contains("RUCHE_RUNNER_CHECK_ARGS")
+    );
+}
+
+/// A stand-in for `pasta`: skips its options up to `--`, answers the network probes the way a
+/// real host would (given as the three cases below) and runs everything else.
+fn fake_pasta(internet: bool, loopback_refused: bool) -> String {
+    format!(
+        "#!/bin/bash\nwhile [ \"$1\" != \"--\" ]; do shift; done; shift\n\
+         case \"$*\" in\n\
+           *\"net-probe 127.0.0.1\"*) {loop_case} ;;\n\
+           *\"net-probe \"*) {net_case} ;;\n\
+         esac\nexec \"$@\"\n",
+        loop_case = if loopback_refused {
+            "echo \"cannot connect: Connection refused\" >&2; exit 1"
+        } else {
+            "exit 0"
+        },
+        net_case = if internet {
+            "exit 0"
+        } else {
+            "echo \"cannot resolve: Temporary failure in name resolution\" >&2; exit 1"
+        },
+    )
+}
+
+fn pasta_settings(t: &TempDir, internet: bool, loopback_refused: bool) -> Settings {
+    let bwrap = exe(t, "bin/bwrap", FAKE_BWRAP);
+    let pasta = exe(t, "bin/pasta", &fake_pasta(internet, loopback_refused));
+    let mut s = settings(t, RUNNER, bwrap, &["--version"]);
+    s.sandbox.net = Some(SandboxNet::Pasta);
+    s.sandbox.pasta_path = Some(pasta);
+    s.api_url = Some("https://api.example.test".to_string());
+    s
+}
+
+#[tokio::test]
+async fn with_pasta_a_working_and_isolated_network_passes() {
+    let t = TempDir::new();
+    run(&pasta_settings(&t, true, true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn with_pasta_a_sandbox_without_network_is_refused_with_the_reason_and_the_fix() {
+    let t = TempDir::new();
+    let err = run(&pasta_settings(&t, false, true)).await.unwrap_err();
+    assert!(
+        err.contains("no working network") && err.contains("api.example.test:443"),
+        "{err}"
+    );
+    assert!(
+        err.contains("Temporary failure in name resolution"),
+        "{err}"
+    );
+    assert!(
+        err.contains("RUCHE_SANDBOX_RO_MOUNTS"),
+        "the hint names the setting: {err}"
+    );
+}
+
+#[tokio::test]
+async fn with_pasta_a_reachable_host_loopback_is_refused() {
+    let t = TempDir::new();
+    let err = run(&pasta_settings(&t, true, false)).await.unwrap_err();
+    assert!(
+        err.contains("reach a service on the host loopback"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn the_network_is_not_checked_when_the_network_is_shared() {
+    let t = TempDir::new();
+    // `host` mode: the fake pasta would fail every probe, but it is not even started.
+    let mut s = pasta_settings(&t, false, false);
+    s.sandbox.net = Some(SandboxNet::Host);
+    run(&s).await.unwrap();
+}
+
+#[test]
+fn net_probe_connects_or_says_why_not() {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let host = std::net::Ipv4Addr::LOCALHOST.to_string();
+    assert!(net_probe(&host, port, Duration::from_secs(2)).is_ok());
+    drop(listener);
+    assert!(
+        net_probe(&host, port, Duration::from_secs(2))
+            .unwrap_err()
+            .contains("cannot connect")
+    );
+    assert!(
+        net_probe("not a host name", 443, Duration::from_secs(2))
+            .unwrap_err()
+            .contains("cannot resolve")
+    );
+}
+
+#[test]
+fn url_targets() {
+    assert_eq!(
+        url_target("https://api.example.test"),
+        Some(("api.example.test".into(), 443))
+    );
+    assert_eq!(
+        url_target("https://api.example.test/api/v3"),
+        Some(("api.example.test".into(), 443))
+    );
+    assert_eq!(
+        url_target("http://host.test:8080/x"),
+        Some(("host.test".into(), 8080))
+    );
+    assert_eq!(
+        url_target("http://host.test"),
+        Some(("host.test".into(), 80))
+    );
+    assert_eq!(
+        url_target("https://[::1]:9000/p"),
+        Some(("::1".into(), 9000))
+    );
+    assert_eq!(url_target("ftp://host.test"), None);
+    assert_eq!(url_target("not a url"), None);
+    assert_eq!(url_target("https:///path"), None);
+}

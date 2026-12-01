@@ -5,11 +5,15 @@ pub mod config;
 pub mod github;
 pub mod log;
 pub mod proc;
+pub mod procfs;
+pub mod reload;
 pub mod repos;
 pub mod runners;
 pub mod sandbox;
 pub mod secret;
+pub mod selftest;
 pub mod store;
+pub mod watchdog;
 pub mod web;
 
 #[cfg(test)]

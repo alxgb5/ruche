@@ -8,6 +8,7 @@ fn config(kind: SandboxKind) -> Sandbox {
         net: Some(SandboxNet::Host),
         pasta_path: None,
         ro_binds: vec![PathBuf::from("/s/usr"), PathBuf::from("/s/etc-ssl")],
+        ro_mounts: vec![],
         rw_binds: vec![PathBuf::from("/s/cache")],
         symlinks: vec![("/s/bin".to_string(), "usr/bin".to_string())],
         path: Some("/s/usr/bin".to_string()),
@@ -37,6 +38,7 @@ fn spec<'a>(
         entrypoint: Path::new("bin/Runner.Listener"),
         args,
         slot,
+        extra_ro_binds: &[],
     }
 }
 
@@ -131,12 +133,45 @@ fn no_secret_and_no_environment_on_the_command_line() {
 }
 
 #[test]
-fn pasta_is_refused_until_m4() {
+fn pasta_wraps_the_whole_bwrap_command_and_turns_off_every_shortcut_to_the_host() {
     let mut cfg = config(SandboxKind::Bwrap);
     cfg.net = Some(SandboxNet::Pasta);
+    cfg.pasta_path = Some(PathBuf::from("/x/pasta"));
     let slot = SlotDirs::under(Path::new("/d/slots/s1"));
-    let err = build(&spec(&cfg, &slot, &["bin".to_string()], &[])).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(_)));
+    let entries = vec!["bin".to_string()];
+    let host = {
+        let mut c = cfg.clone();
+        c.net = Some(SandboxNet::Host);
+        build(&spec(&c, &slot, &entries, &[])).unwrap()
+    };
+    let plan = build(&spec(&cfg, &slot, &entries, &[])).unwrap();
+    assert_eq!(plan.program, PathBuf::from("/x/pasta"));
+    let a = text(&plan);
+    let dash = a.iter().position(|x| x == "--").unwrap();
+    // Options before the separator, then bwrap and exactly the arguments of the host mode.
+    assert_eq!(&a[..dash], PASTA_OPTIONS);
+    assert_eq!(a[dash + 1], "/x/bwrap");
+    assert_eq!(a[dash + 2..], text(&host)[..]);
+    assert!(
+        a.contains(&"--no-map-gw".to_string()),
+        "the gateway is not a way to the host loopback"
+    );
+    for flag in ["-t", "-u", "-T", "-U"] {
+        let i = a.iter().position(|x| x == flag).unwrap();
+        assert_eq!(a[i + 1], "none", "{flag}: no forwarded port");
+    }
+}
+
+#[test]
+fn pasta_without_its_path_is_reported() {
+    let mut cfg = config(SandboxKind::Bwrap);
+    cfg.net = Some(SandboxNet::Pasta);
+    cfg.pasta_path = None;
+    let slot = SlotDirs::under(Path::new("/d/slots/s1"));
+    assert!(matches!(
+        build(&spec(&cfg, &slot, &["bin".to_string()], &[])),
+        Err(Error::Missing(_))
+    ));
 }
 
 #[test]
@@ -272,4 +307,49 @@ fn slot_dirs_are_private() {
     for d in [&slot.home, &slot.tmp, &slot.work, &slot.diag] {
         assert_eq!(fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700);
     }
+}
+
+#[test]
+fn pasta_always_configures_the_network_of_its_namespace() {
+    assert!(
+        PASTA_OPTIONS.contains(&"--config-net"),
+        "without it the namespace has no address and no route"
+    );
+}
+
+#[test]
+fn a_host_file_can_be_shown_at_another_path_after_the_plain_read_only_binds() {
+    let mut cfg = config(SandboxKind::Bwrap);
+    cfg.ro_mounts = vec![(
+        PathBuf::from("/real/resolv"),
+        PathBuf::from("/s/etc-ssl/resolv"),
+    )];
+    let slot = SlotDirs::under(Path::new("/d/slots/s1"));
+    let a = text(&build(&spec(&cfg, &slot, &["bin".to_string()], &[])).unwrap());
+    let plain = a.iter().position(|x| x == "/s/etc-ssl").unwrap();
+    let mount = a
+        .windows(3)
+        .position(|w| w[0] == "--ro-bind" && w[1] == "/real/resolv" && w[2] == "/s/etc-ssl/resolv")
+        .unwrap();
+    assert!(
+        mount > plain,
+        "a mount placed after the binds wins over them"
+    );
+}
+
+#[test]
+fn extra_read_only_paths_are_shown_at_their_own_path() {
+    let cfg = config(SandboxKind::Bwrap);
+    let slot = SlotDirs::under(Path::new("/d/slots/s1"));
+    let extra = vec![PathBuf::from("/x/ruche")];
+    let entries = vec!["bin".to_string()];
+    let s = Spec {
+        extra_ro_binds: &extra,
+        ..spec(&cfg, &slot, &entries, &[])
+    };
+    let a = text(&build(&s).unwrap());
+    assert!(
+        a.windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/x/ruche" && w[2] == "/x/ruche")
+    );
 }
