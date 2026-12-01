@@ -22,6 +22,7 @@ fn settings(t: &TempDir, runner_script: &str, bwrap: PathBuf, check: &[&str]) ->
     exe(t, "runner/bin/Runner.Listener", runner_script);
     let ro = t.dir("ro");
     Settings {
+        persistent: false,
         data_dir: t.dir("data"),
         runner_dir: t.path().join("runner"),
         entrypoint: PathBuf::from("bin/Runner.Listener"),

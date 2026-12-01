@@ -100,11 +100,17 @@ const FAKE_WORKER: &str = "#!/bin/bash\nsleep 60\n";
 
 const FAKE_RUNNER: &str = r#"#!/bin/bash
 echo "args: $*"
+if [ -f .runner ]; then echo "registration-visible"; fi
+if [ -n "$FAKE_COUNT" ]; then echo run >> "$HOME/starts"; fi
 if [ -n "$ACTIONS_RUNNER_INPUT_JITCONFIG" ]; then echo "config-present"; fi
 case "$FAKE_MODE" in
   crash) exit 3 ;;
+  quick) echo "Listening for Jobs"; exit 1 ;;
+  update) exit 3 ;;
   print_secret) echo "oops $ACTIONS_RUNNER_INPUT_JITCONFIG"; echo "Listening for Jobs"; trap 'exit 0' TERM; while true; do sleep 0.05; done ;;
   job) echo "Listening for Jobs"; sleep 0.4; echo "Running job: test"; sleep 0.4; exit 0 ;;
+  twojobs) echo "Listening for Jobs"; sleep 0.3; echo "Running job: one"; sleep 0.3; echo "Listening for Jobs"; sleep 0.3; echo "Running job: two"; sleep 0.3; echo "Listening for Jobs"; trap 'exit 0' TERM; while true; do sleep 0.05; done ;;
+  donejob) echo "Listening for Jobs"; sleep 0.3; echo "Running job: one"; sleep 0.3; echo "2026-01-01 00:00:00Z: Job one completed with result: Succeeded"; trap 'exit 0' TERM; while true; do sleep 0.05; done ;;
   busy) echo "Listening for Jobs"; echo "Running job: long"; trap 'exit 0' TERM; while true; do sleep 0.05; done ;;
   worker) echo "Listening for Jobs"; ./fake-worker 60 & trap 'kill $! 2>/dev/null; exit 0' TERM; wait ;;
   ignore_term) echo "Listening for Jobs"; trap '' TERM; while true; do sleep 0.05; done ;;
@@ -151,6 +157,7 @@ fn make_runner(t: &TempDir) -> PathBuf {
 
 fn settings(t: &TempDir, mode: &str, idle: u32, max: u32) -> Settings {
     Settings {
+        persistent: false,
         data_dir: t.dir("data"),
         runner_dir: make_runner(t),
         entrypoint: PathBuf::from("bin/Runner.Listener"),
@@ -204,7 +211,7 @@ async fn fixture_with(
     );
     let repos = Arc::new(RepoCache::new(client.clone(), Duration::from_secs(3600)));
     repos.get().await;
-    let manager = Manager::start(s, client, repos).await.unwrap();
+    let manager = Manager::start(s, Some(client), Some(repos)).await.unwrap();
     Fixture {
         _t: t,
         _server: server,
@@ -441,7 +448,7 @@ async fn after_a_restart_the_leftovers_are_removed_and_the_repository_is_served_
     let repos = Arc::new(RepoCache::new(client.clone(), Duration::from_secs(3600)));
     repos.get().await;
     let data = s.data_dir.clone();
-    let manager = Manager::start(s, client, repos).await.unwrap();
+    let manager = Manager::start(s, Some(client), Some(repos)).await.unwrap();
 
     assert!(
         !data.join("slots/old").exists(),
@@ -931,4 +938,249 @@ async fn stopping_one_slot_resumes_only_its_own_paused_jobs() {
         Some('T'),
         "the other slot's job stays paused"
     );
+}
+
+// ---------------------------------------------------------------- persistent mode
+
+struct PFixture {
+    _t: TempDir,
+    data: PathBuf,
+    manager: Arc<Manager>,
+}
+
+impl Drop for PFixture {
+    fn drop(&mut self) {
+        if let Some(pid) = self.manager.persistent_pid() {
+            proc::signal_group(pid, Signal::Kill);
+        }
+    }
+}
+
+async fn persistent_fixture(mode: &str, tweak: impl FnOnce(&mut Settings)) -> PFixture {
+    let t = TempDir::new();
+    let mut s = settings(&t, mode, 0, 1);
+    // A runner configured by hand: its registration files are in its directory.
+    t.file("runner/.runner", "{\"registration\":true}");
+    t.file("runner/.credentials", "{}");
+    s.persistent = true;
+    s.sandbox
+        .extra_env
+        .push(("FAKE_COUNT".to_string(), "1".to_string()));
+    s.backoff_min = Duration::from_millis(200);
+    s.backoff_max = Duration::from_secs(2);
+    tweak(&mut s);
+    let data = s.data_dir.clone();
+    let manager = Manager::start(s, None, None).await.unwrap();
+    PFixture {
+        _t: t,
+        data,
+        manager,
+    }
+}
+
+fn pview(f: &PFixture) -> PersistentView {
+    f.manager.persistent_view().expect("persistent mode")
+}
+
+fn starts(f: &PFixture) -> usize {
+    fs::read_to_string(f.data.join("persistent").join("home").join("starts"))
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn the_runner_prepared_by_hand_is_started_with_its_registration_and_no_github() {
+    let f = persistent_fixture("idle", |_| {}).await;
+    wait_for("the runner to be idle", || {
+        pview(&f).phase == Some(Phase::Idle)
+    })
+    .await;
+    let log = f.manager.slot_log("persistent");
+    assert!(log.iter().any(|l| l == "registration-visible"), "{log:?}");
+    assert!(
+        !log.iter().any(|l| l == "config-present"),
+        "no just-in-time configuration here"
+    );
+    let state = fs::read_to_string(f.data.join("state.json")).unwrap_or_default();
+    assert!(
+        !state.contains("persistent"),
+        "nothing about it in the state file: {state}"
+    );
+    assert!(f.manager.is_persistent() && f.manager.overview().is_empty());
+}
+
+#[tokio::test]
+async fn the_persistent_runner_is_idle_again_after_each_job_without_ending() {
+    let f = persistent_fixture("twojobs", |_| {}).await;
+    wait_for("the first job", || pview(&f).phase == Some(Phase::Busy)).await;
+    wait_for("idle after it", || pview(&f).phase == Some(Phase::Idle)).await;
+    wait_for("the second job", || pview(&f).phase == Some(Phase::Busy)).await;
+    wait_for("idle after it", || pview(&f).phase == Some(Phase::Idle)).await;
+    assert_eq!(starts(&f), 1, "the same process served both jobs");
+}
+
+#[tokio::test]
+async fn the_official_end_of_job_line_is_enough_to_be_idle_again() {
+    let f = persistent_fixture("donejob", |_| {}).await;
+    wait_for("the job", || pview(&f).phase == Some(Phase::Busy)).await;
+    wait_for("idle after it", || pview(&f).phase == Some(Phase::Idle)).await;
+}
+
+#[tokio::test]
+async fn a_runner_that_dies_is_started_again_and_its_directories_are_kept() {
+    let f = persistent_fixture("idle", |_| {}).await;
+    wait_for("idle", || pview(&f).phase == Some(Phase::Idle)).await;
+    let first = f.manager.persistent_pid().unwrap();
+    fs::write(f.data.join("persistent/work/cache.txt"), "kept").unwrap();
+    proc::signal_group(first, Signal::Kill);
+    wait_for("a new runner", || {
+        f.manager.persistent_pid().is_some_and(|p| p != first)
+            && pview(&f).phase == Some(Phase::Idle)
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(f.data.join("persistent/work/cache.txt")).unwrap(),
+        "kept"
+    );
+    assert_eq!(starts(&f), 2);
+    assert!(
+        !f.data.join("slots").exists() || fs::read_dir(f.data.join("slots")).unwrap().count() == 0
+    );
+}
+
+#[tokio::test]
+async fn a_runner_that_keeps_ending_quickly_is_not_restarted_in_a_hot_loop() {
+    let f = persistent_fixture("quick", |s| s.backoff_min = Duration::from_millis(300)).await;
+    wait_for("the first failure", || pview(&f).error.is_some()).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let n = starts(&f);
+    assert!(
+        (2..=6).contains(&n),
+        "backoff should space the starts, got {n}"
+    );
+    assert!(pview(&f).error.unwrap().contains("code 1"));
+}
+
+#[tokio::test]
+async fn a_runner_that_ran_long_enough_is_restarted_after_the_shortest_delay_only() {
+    let f = persistent_fixture("idle", |s| {
+        s.backoff_min = Duration::from_millis(100);
+        s.backoff_max = Duration::from_millis(400);
+    })
+    .await;
+    wait_for("idle", || pview(&f).phase == Some(Phase::Idle)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await; // longer than the maximum delay
+    let first = f.manager.persistent_pid().unwrap();
+    for _ in 0..3 {
+        let pid = f.manager.persistent_pid().unwrap();
+        proc::signal_group(pid, Signal::Kill);
+        wait_for("a restart", || {
+            f.manager.persistent_pid().is_some_and(|p| p != pid)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    assert_ne!(f.manager.persistent_pid().unwrap(), first);
+    assert_eq!(
+        starts(&f),
+        4,
+        "no growing delay for a runner that ran for a while"
+    );
+}
+
+#[tokio::test]
+async fn a_runner_that_asks_for_an_update_gets_a_clear_message() {
+    let f = persistent_fixture("update", |_| {}).await;
+    wait_for("the failure", || pview(&f).error.is_some()).await;
+    let e = pview(&f).error.unwrap();
+    assert!(
+        e.contains("code 3") && e.contains("update itself") && e.contains("newer official runner"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_stops_the_persistent_runner_and_does_not_start_it_again() {
+    let f = persistent_fixture("idle", |_| {}).await;
+    wait_for("idle", || pview(&f).phase == Some(Phase::Idle)).await;
+    let pid = f.manager.persistent_pid().unwrap();
+    f.manager.shutdown().await;
+    wait_for("the process to be gone", || !proc::is_alive(pid)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        f.manager.persistent_pid().is_none(),
+        "not started again while closing"
+    );
+    assert_eq!(starts(&f), 1);
+}
+
+#[tokio::test]
+async fn no_repository_can_be_connected_in_persistent_mode() {
+    let f = persistent_fixture("idle", |_| {}).await;
+    assert_eq!(
+        f.manager.connect("o/r").await,
+        Err(ConnectError::Persistent)
+    );
+    f.manager.seed(&["o/r".to_string()]);
+    assert!(!f.manager.is_connected("o/r"), "nor seeded");
+}
+
+#[tokio::test]
+async fn the_limits_reach_the_persistent_runner_too() {
+    let f = persistent_fixture("idle", |s| {
+        s.limits = proc::Limits {
+            nice: Some(4),
+            io: None,
+            cpus: Some(vec![0]),
+        };
+    })
+    .await;
+    wait_for("idle", || pview(&f).phase == Some(Phase::Idle)).await;
+    let pid = f.manager.persistent_pid().unwrap();
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let nice: i32 = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(16)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(nice, (proc::current_nice() + 4).clamp(-20, 19));
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    assert!(
+        status
+            .lines()
+            .any(|l| l.starts_with("Cpus_allowed_list:") && l.ends_with("\t0"))
+    );
+}
+
+#[tokio::test]
+async fn the_memory_guard_pauses_the_persistent_runners_job_and_never_its_listener() {
+    let f = persistent_fixture("worker", |s| {
+        s.worker_name = Some("fake-worker".to_string());
+        s.proc_dir = Some(PathBuf::from("/proc"));
+        s.ram = Some((1000, 2000));
+    })
+    .await;
+    wait_for("idle", || pview(&f).phase == Some(Phase::Idle)).await;
+    let slot = f.manager.persistent_pid().unwrap();
+    let proc_view = Proc::new(Path::new("/proc"));
+    let mut worker = 0;
+    for _ in 0..200 {
+        if let Some(w) =
+            procfs::worker_targets(&proc_view.snapshot(), &[slot], "fake-worker").first()
+        {
+            worker = *w;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(worker != 0);
+    f.manager.watchdog_tick(100, &proc_view.snapshot());
+    wait_state(worker, 'T').await;
+    assert_ne!(state_of(slot), Some('T'));
+    f.manager.watchdog_tick(2500, &proc_view.snapshot());
+    wait_state(worker, 'S').await;
 }
