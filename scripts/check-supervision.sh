@@ -63,6 +63,10 @@ base="http://127.0.0.1:$port"
 cookie=$(curl -fsS -o /dev/null -D - -H "Origin: $base" --data-urlencode 'password=password-for-the-check' "$base/login" \
   | tr -d '\r' | awk -F': ' 'tolower($1)=="set-cookie"{split($2,a,";"); print a[1]}')
 shown() { curl -fsS -H "Cookie: $cookie" "$base/config"; }
+# Just-in-time mode with nothing connected: the dashboard walks through the first steps.
+home=$(curl -fsS -H "Cookie: $cookie" "$base/")
+{ echo "$home" | grep -q 'id="getting-started"' && echo "$home" | grep -q 'Set your password' && echo "$home" | grep -q 'class="current"'; } \
+  && echo "2. the dashboard of a new just-in-time installation lists the first steps" || bad "2. no Getting started list on the dashboard"
 shown | grep -q 'RUCHE_IDLE_RUNNERS=0' && shown | grep -q 'RUCHE_LOG_LEVEL=info' || bad "2. /config does not show the starting values"
 # The idle count can change live; the log level and the GitHub token cannot.
 printf 'RUCHE_LOG_LEVEL=debug\nRUCHE_IDLE_RUNNERS=2\n' > "$work/ruche.env"

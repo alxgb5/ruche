@@ -601,6 +601,14 @@ Server-rendered HTML (maud), enhanced with the vendored htmx. No external script
 strict `Content-Security-Policy` (`default-src 'self'`, no inline script). One binary, no build
 step for the front end. Live updates use Server-Sent Events.
 
+**The first steps.** In just-in-time mode the dashboard starts with a *Getting started* list while a
+new installation is not finished: set the password, the runner program in place, create the GitHub
+App and sign in (with `RUCHE_GITHUB_AUTH=app`; with a token those two steps are not there), let Ruche
+reach the repositories, connect a repository, a runner is online. Exactly one step is the next one,
+with what to do; the earlier ones show what was found; the list disappears once a runner is online.
+It only reads the state Ruche already has (`onboarding::steps`), holds no secret and changes nothing,
+and is part of the live fragment, so it moves on by itself. Not shown in `persistent` mode.
+
 Auth and CSRF:
 - `POST /login` checks the password in constant time and sets a random session cookie (`HttpOnly`,
   `SameSite=Strict`, `Secure` when configured, in-memory session store, TTL from config).
