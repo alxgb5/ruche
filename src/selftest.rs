@@ -99,12 +99,54 @@ async fn probe(
     .await
 }
 
-/// With `pasta`: the GitHub API host must be reachable by its name from inside (address, route and
+/// The GitHub address a runner configured by hand is registered with (`gitHubUrl` of `.runner`).
+pub fn registered_url(text: &str) -> Option<String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    value.get("gitHubUrl")?.as_str().map(str::to_string)
+}
+
+fn registered_target(runner_dir: &Path) -> Result<(String, u16), String> {
+    let file = runner_dir.join(sandbox::RUNNER_REGISTRATION);
+    let fail = |why: &str| {
+        format!(
+            "cannot tell which GitHub the runner talks to ({why}), so the network of the sandbox cannot be checked"
+        )
+    };
+    let text = std::fs::read_to_string(&file).map_err(|e| {
+        fail(&format!(
+            "cannot read {}: {e}",
+            sandbox::RUNNER_REGISTRATION
+        ))
+    })?;
+    registered_url(&text)
+        .and_then(|u| url_target(&u))
+        .ok_or_else(|| {
+            fail(&format!(
+                "no usable gitHubUrl in {}",
+                sandbox::RUNNER_REGISTRATION
+            ))
+        })
+}
+
+/// With `pasta`: the GitHub host must be reachable by its name from inside (address, route and
 /// resolver work), a listener opened here on the host loopback must not be (the isolation holds).
 async fn check_network(s: &Settings, dirs: &SlotDirs) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find the Ruche program: {e}"))?;
-    if let Some((host, port)) = s.api_url.as_deref().and_then(url_target) {
-        // A loopback API (a test) cannot be reached through a network namespace of its own.
+    let mut targets: Vec<(String, u16)> = Vec::new();
+    if let Some(target) = s.api_url.as_deref().and_then(url_target) {
+        targets.push(target);
+    }
+    if s.persistent {
+        // Without the web UI there is no API address: the runner's own registration says which
+        // GitHub it talks to, and that is the name that must resolve from inside.
+        let target = registered_target(&s.runner_dir)?;
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    for (host, port) in targets {
+        // A loopback address (a test) cannot be reached through a network namespace of its own.
         let loopback = host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());

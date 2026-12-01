@@ -66,7 +66,11 @@ async fn reloader(
         );
         let repos = Arc::new(RepoCache::new(client.clone(), Duration::from_secs(60)));
         let settings = Settings::from_config(&loaded.config, env.clone()).unwrap();
-        Some(Manager::start(settings, client, repos).await.unwrap())
+        Some(
+            Manager::start(settings, Some(client), Some(repos))
+                .await
+                .unwrap(),
+        )
     } else {
         None
     };
