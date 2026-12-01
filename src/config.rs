@@ -383,7 +383,16 @@ fn build(r: &mut Reader) -> Option<Config> {
     // Runner
     let runner_dir = r.existing_dir(vars::RUNNER_DIR, Need::Always);
     let entrypoint = r.relative(vars::RUNNER_ENTRYPOINT, Need::Always);
+    let updates = r.raw(vars::RUNNER_AUTO_UPDATE) == Some("true");
+    // An EMPTY runner directory is accepted when Ruche will install the official runner there at
+    // its first start (just-in-time mode with the updater on): a fresh container has none yet.
+    let first_install = jit
+        && updates
+        && runner_dir
+            .as_ref()
+            .is_some_and(|d| std::fs::read_dir(d).is_ok_and(|mut e| e.next().is_none()));
     if let (Some(dir), Some(ep)) = (&runner_dir, &entrypoint)
+        && !first_install
         && !dir.join(ep).is_file()
     {
         r.error(
@@ -395,7 +404,6 @@ fn build(r: &mut Reader) -> Option<Config> {
         .list(vars::RUNNER_ARGS, Need::Optional)
         .unwrap_or_default();
     let bwrap = r.raw(vars::SANDBOX) == Some("bwrap");
-    let updates = r.raw(vars::RUNNER_AUTO_UPDATE) == Some("true");
     let check_args = r
         .list(
             vars::RUNNER_CHECK_ARGS,

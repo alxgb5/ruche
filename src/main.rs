@@ -334,6 +334,17 @@ fn run() -> ExitCode {
             });
         }
         if let Some(settings) = &runner_settings {
+            // A fresh container has no runner yet: install the official one (before the self-test,
+            // which runs it).
+            match runners::install_first_runner(settings).await {
+                Ok(Some(version)) => log_info!("first runner installed: {version}"),
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(std::io::Error::other(format!(
+                        "there is no runner and the first install failed: {e}"
+                    )));
+                }
+            }
             selftest::run(settings)
                 .await
                 .map_err(|e| std::io::Error::other(format!("the sandbox self-test failed: {e}")))?;

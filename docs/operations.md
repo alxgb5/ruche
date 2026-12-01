@@ -131,6 +131,11 @@ describes every check). What to know:
   limits (download size, unpacked size, time). Nothing is sent to that address but a plain request.
 - The archive is accepted only with the SHA-256 written in the release notes. A release without it
   is refused, and the dashboard and the log say why. Ruche keeps the old runner and tries again later.
+- **First runner.** In `jit` mode with the updater on, `RUCHE_RUNNER_DIR` may be empty: at start Ruche
+  installs the latest official runner there (same checks), before the sandbox self-test, and refuses
+  to start with the reason if it cannot. A directory that holds something else is refused; a runner
+  already there is left alone. Do not make the directory itself a mount point: mount the volume on
+  its parent. This is what lets a container start without a runner in its image (`docs/docker.md`).
 - The parent directory of `RUCHE_RUNNER_DIR` must be writable by Ruche: the new runner is unpacked
   next to it and the two directories are exchanged. If Ruche is killed exactly between the two
   renames, the old runner is the hidden directory `.<name>.ruche-old-<pid>` next to it: rename it back.

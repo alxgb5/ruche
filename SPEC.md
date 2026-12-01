@@ -243,6 +243,19 @@ the log and the dashboard, the next try comes at the next interval).
    Ruche is killed between the two renames, the old directory is the hidden sibling named
    `.<name>.ruche-old-<pid>`: rename it back.
 
+**The first runner.** In `jit` mode with `RUCHE_RUNNER_AUTO_UPDATE=true`, an **empty** (or missing)
+`RUCHE_RUNNER_DIR` is valid: a fresh container has no runner yet. At start, before the sandbox
+self-test (which runs the runner), Ruche installs the latest official release there with every check
+above (hash from the release notes, safe unpacking, the program must run and report the version);
+there is nothing to hold, retire or restart. If it fails (no route to GitHub, a release without a
+hash, an archive that does not check out) Ruche refuses to start with the reason and installs
+nothing. It never replaces anything: a runner directory that holds something but no runner program is
+refused, and a runner that is already there is left to the periodic update. Without the updater, or
+in `persistent` mode (a runner configured by hand), an empty directory is still a configuration
+error. The directory must not be a mount point (it is removed and re-created by the exchange):
+mount the volume on its parent. The hash comes from the notes of the same release over TLS; it
+protects against a corrupted download, not against someone who controls the release.
+
 ### 4.5 GitHub connection from the UI (M5e)
 
 `RUCHE_GITHUB_AUTH` chooses how Ruche gets its GitHub credential: `token` (a fine-grained token in a
@@ -447,7 +460,7 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 
 | Variable | Required when | Meaning |
 |---|---|---|
-| `RUCHE_RUNNER_DIR` | always | Official runner distribution (configured runner in `persistent` mode, read-only template in `jit` mode). |
+| `RUCHE_RUNNER_DIR` | always | Official runner distribution (configured runner in `persistent` mode, read-only template in `jit` mode). May be empty in `jit` mode with the updater on: Ruche installs the first runner there (section 4.4). |
 | `RUCHE_RUNNER_ENTRYPOINT` | always | Program to start, relative to the runner dir: `bin/Runner.Listener` for the official runner. |
 | `RUCHE_RUNNER_ARGS` | optional | Arguments given to the entry point, for example `run` for the official listener (`bin/Runner.Listener`). Never put secrets here. |
 | `RUCHE_RUNNER_CHECK_ARGS` | `bwrap` sandbox, auto update | Arguments that make the runner start, print and exit with 0 (`--version` for the official listener). Run in the sandbox at start: Ruche refuses to start if it fails. |

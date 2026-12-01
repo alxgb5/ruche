@@ -1647,6 +1647,50 @@ impl Manager {
 }
 
 /// The supervisor's part of a runner update.
+/// At start, before the sandbox self-test: installs the first official runner when the updater is
+/// on, the mode is just-in-time and the runner program is not there (a fresh container). `None`
+/// when there was nothing to do. Anything but an empty or missing runner directory is refused.
+pub async fn install_first_runner(settings: &Settings) -> Result<Option<String>, String> {
+    let Some(u) = settings.auto_update.clone() else {
+        return Ok(None);
+    };
+    if settings.persistent || settings.runner_dir.join(&settings.entrypoint).exists() {
+        return Ok(None);
+    }
+    let agent = format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    let updater = updater::Updater::new(u, &agent).map_err(|e| e.to_string())?;
+    updater
+        .install_first(&StartHooks(settings))
+        .await
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
+/// The hooks of the first install: nothing runs yet, so nothing is held or retired; the new
+/// program's version is read the way a job would run it.
+struct StartHooks<'a>(&'a Settings);
+
+impl updater::Hooks for StartHooks<'_> {
+    fn job_running(&self) -> bool {
+        false
+    }
+
+    async fn hold(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn release(&self) {}
+
+    async fn read_version(&self, dir: &Path) -> Result<Vec<u64>, String> {
+        let s = self.0;
+        let limit = s.auto_update.as_ref().map_or(s.grace, |u| u.timeout);
+        let text = selftest::version_output(s, dir, limit).await?;
+        updater::version_in_output(&text).ok_or_else(|| "the runner printed no version".to_string())
+    }
+
+    fn installed(&self, _old: PathBuf) {}
+}
+
 struct UpdateHooks(Arc<Manager>);
 
 impl updater::Hooks for UpdateHooks {

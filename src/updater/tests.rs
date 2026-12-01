@@ -804,3 +804,120 @@ fn leftovers_are_removed_only_when_the_runner_directory_is_there() {
     remove_leftovers(&t.path().join("home/runner"));
     assert!(old.exists());
 }
+
+// ---------------------------------------------------------------- the first runner
+
+#[tokio::test]
+async fn the_first_runner_is_installed_where_there_is_none() {
+    let s = scene("2.8.0", "2.9.0", false, |_, _, _| {}).await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    let hooks = Fake::new();
+    assert_eq!(s.updater.install_first(&hooks).await.unwrap(), "2.9.0");
+    assert_eq!(installed_version(&s).await, vec![2, 9, 0]);
+    assert!(s.runner.join("externals/bin/tool").exists());
+    assert_eq!(
+        (
+            hooks.holds.load(Ordering::SeqCst),
+            hooks.installed.load(Ordering::SeqCst)
+        ),
+        (0, 0),
+        "there is no runner to hold or to retire"
+    );
+    assert!(leftovers(&s).is_empty(), "{:?}", leftovers(&s));
+}
+
+#[tokio::test]
+async fn the_first_runner_goes_into_an_empty_directory() {
+    let s = scene("2.8.0", "2.9.0", false, |_, _, _| {}).await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    fs::create_dir_all(&s.runner).unwrap();
+    s.updater.install_first(&Fake::new()).await.unwrap();
+    assert_eq!(installed_version(&s).await, vec![2, 9, 0]);
+    assert!(leftovers(&s).is_empty(), "{:?}", leftovers(&s));
+}
+
+#[tokio::test]
+async fn nothing_is_ever_replaced_by_the_first_install() {
+    let s = scene("2.8.0", "2.9.0", false, |_, _, _| {}).await;
+    let e = s.updater.install_first(&Fake::new()).await.unwrap_err();
+    assert!(e.0.contains("is not empty"), "{e}");
+    assert_eq!(installed_version(&s).await, vec![2, 8, 0]);
+    assert_eq!(s.server.count(), 0, "GitHub was not even asked");
+    assert!(fs::read_to_string(s.runner.join(".credentials")).is_ok());
+}
+
+#[tokio::test]
+async fn a_file_where_the_runner_directory_should_be_is_refused() {
+    let s = scene("2.8.0", "2.9.0", false, |_, _, _| {}).await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    fs::write(&s.runner, "x").unwrap();
+    let e = s.updater.install_first(&Fake::new()).await.unwrap_err();
+    assert!(e.0.contains("cannot read"), "{e}");
+    assert_eq!(fs::read_to_string(&s.runner).unwrap(), "x");
+}
+
+#[tokio::test]
+async fn a_wrong_checksum_leaves_the_first_install_undone() {
+    let s = scene("2.8.0", "2.9.0", false, |_, hash, _| {
+        *hash = SHA_A.to_string()
+    })
+    .await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    let e = s.updater.install_first(&Fake::new()).await.unwrap_err();
+    assert!(e.0.contains("SHA-256"), "{e}");
+    assert!(!s.runner.exists(), "no runner, and not a half one");
+    assert!(leftovers(&s).is_empty(), "{:?}", leftovers(&s));
+}
+
+#[tokio::test]
+async fn release_notes_without_a_checksum_install_no_first_runner() {
+    let s = scene("2.8.0", "2.9.0", false, |_, hash, _| hash.clear()).await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    let e = s.updater.install_first(&Fake::new()).await.unwrap_err();
+    assert!(e.0.contains("SHA-256"), "{e}");
+    assert!(!s.runner.exists());
+    assert!(
+        !s.server
+            .recorded()
+            .iter()
+            .any(|r| r.request_line.contains("/download/")),
+        "nothing downloaded without a checksum"
+    );
+}
+
+#[tokio::test]
+async fn an_unsafe_archive_with_the_right_checksum_is_no_first_runner_either() {
+    let s = scene("2.8.0", "2.9.0", false, |a, hash, _| {
+        *a = targz(|b| add_raw(b, "../escape", tar::EntryType::Regular, None, b"x"));
+        *hash = sha_of(a);
+    })
+    .await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    let e = s.updater.install_first(&Fake::new()).await.unwrap_err();
+    assert!(e.0.contains("outside"), "{e}");
+    assert!(!s.runner.exists());
+    assert!(!s.runner.parent().unwrap().join("escape").exists());
+}
+
+#[tokio::test]
+async fn a_first_runner_that_reports_another_version_is_not_installed() {
+    let s = scene("2.8.0", "2.9.0", false, |a, hash, _| {
+        *a = runner_archive("2.7.5");
+        *hash = sha_of(a);
+    })
+    .await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    let e = s.updater.install_first(&Fake::new()).await.unwrap_err();
+    assert!(e.0.contains("reports 2.7.5 instead of 2.9.0"), "{e}");
+    assert!(!s.runner.exists());
+}
+
+#[tokio::test]
+async fn an_unreachable_release_address_stops_the_first_install_plainly() {
+    let mut s = scene("2.8.0", "2.9.0", false, |_, _, _| {}).await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    s.updater.settings.releases_api_url = "http://127.0.0.1:9/release".to_string();
+    let e = s.updater.install_first(&Fake::new()).await.unwrap_err();
+    assert!(e.0.contains("cannot read the latest release"), "{e}");
+    assert!(!s.runner.exists());
+}
