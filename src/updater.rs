@@ -16,8 +16,8 @@
 //! Any doubt fails closed: the old runner stays, the reason is logged and shown, and the next try
 //! comes at the next interval. Only the runner Ruche supervises is touched.
 
+use crate::log_info;
 use crate::sandbox;
-use crate::{log_info, log_warn};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -27,9 +27,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::time::Duration;
-use tokio::process::Command;
 
 /// What the updater needs from the configuration.
 #[derive(Clone, Debug)]
@@ -157,6 +155,7 @@ pub fn expected_sha(notes: &str, asset: &str) -> Result<String, Error> {
 /// declared one, and a redirect that leaves `https` when the release came over `https`.
 async fn download(
     client: &reqwest::Client,
+    scheme: &str,
     url: &str,
     declared: u64,
     max: u64,
@@ -172,6 +171,9 @@ async fn download(
         .send()
         .await
         .map_err(|e| Error(format!("cannot download the archive: {}", short(&e))))?;
+    if response.url().scheme() != scheme {
+        return err("the download was redirected to another protocol");
+    }
     if !response.status().is_success() {
         return err(format!(
             "the download answered {}",
@@ -334,6 +336,7 @@ pub fn unpack(archive: &Path, dest: &Path, max_unpacked: u64) -> Result<(), Erro
         }
     }
     // Links last: a link never decides where a file is written.
+    let mut created: Vec<PathBuf> = Vec::new();
     for (rel, to) in links {
         let at = dest.join(&rel);
         if let Some(parent) = at.parent() {
@@ -341,37 +344,21 @@ pub fn unpack(archive: &Path, dest: &Path, max_unpacked: u64) -> Result<(), Erro
                 .map_err(|e| Error(format!("cannot create a directory: {e}")))?;
         }
         symlink(&to, &at).map_err(|e| Error(format!("cannot create a link: {e}")))?;
+        created.push(at);
+    }
+    // The lexical check above does not see links that go through other links (`a -> ..` then
+    // `b -> a/..`): resolve every link for real, and refuse any that ends outside the directory
+    // or nowhere.
+    let root = fs::canonicalize(dest)
+        .map_err(|e| Error(format!("cannot resolve the new directory: {e}")))?;
+    for at in created {
+        match fs::canonicalize(&at) {
+            Ok(real) if real.starts_with(&root) => {}
+            Ok(_) => return err("the archive holds a link that leaves its directory"),
+            Err(_) => return err("the archive holds a link that points nowhere"),
+        }
     }
     Ok(())
-}
-
-// ------------------------------------------------------------------ installed version
-
-/// The version a runner program reports (`check_args`, for the official runner `--version`).
-pub async fn program_version(
-    dir: &Path,
-    entrypoint: &Path,
-    check_args: &[String],
-    limit: Duration,
-) -> Result<Vec<u64>, Error> {
-    let mut command = Command::new(dir.join(entrypoint));
-    command
-        .args(check_args)
-        .current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(limit, command.output())
-        .await
-        .map_err(|_| Error("the runner did not answer its version request in time".to_string()))?
-        .map_err(|e| Error(format!("cannot run the runner to read its version: {e}")))?;
-    let text = format!(
-        "{} {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    version_in_output(&text).ok_or_else(|| Error("the runner printed no version".to_string()))
 }
 
 // ------------------------------------------------------------------ exchange
@@ -390,15 +377,8 @@ fn sibling(dir: &Path, tag: &str) -> PathBuf {
 pub fn exchange(dir: &Path, staged: &Path, persistent: bool) -> Result<PathBuf, Error> {
     if persistent {
         for name in sandbox::registration_entries(dir) {
-            let from = dir.join(&name);
-            let to = staged.join(&name);
-            fs::copy(&from, &to)
+            copy_registration_file(&dir.join(&name), &staged.join(&name))
                 .map_err(|e| Error(format!("cannot keep the registration file {name}: {e}")))?;
-            let mode = fs::metadata(&from)
-                .map(|m| m.permissions().mode() & 0o777)
-                .unwrap_or(0o600);
-            fs::set_permissions(&to, fs::Permissions::from_mode(mode))
-                .map_err(|e| Error(format!("cannot keep the mode of {name}: {e}")))?;
         }
     }
     let old = sibling(dir, &format!("old-{}", std::process::id()));
@@ -421,6 +401,47 @@ pub fn exchange(dir: &Path, staged: &Path, persistent: bool) -> Result<PathBuf, 
         ));
     }
     Ok(old)
+}
+
+/// At start: removes what an earlier run left next to the runner directory (staging or old
+/// copies), but only when the runner directory itself is there (otherwise the old copy may be the
+/// only one left, see `docs/operations.md`). Nothing is running from them: their processes are gone.
+pub fn remove_leftovers(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    let Some(name) = dir.file_name().map(|n| n.to_string_lossy().to_string()) else {
+        return;
+    };
+    let prefix = format!(".{name}.ruche-");
+    let Ok(read) = fs::read_dir(dir.parent().unwrap_or(Path::new("."))) else {
+        return;
+    };
+    for entry in read.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = remove_all(&entry.path());
+        }
+    }
+}
+
+/// Copies one registration file into the new directory without ever following a link: whatever
+/// the archive put at that name is removed first (the link itself, not its target) and the file
+/// is created exclusively, with the same mode as the original.
+fn copy_registration_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let data = fs::read(from)?;
+    let mode = fs::metadata(from)?.permissions().mode() & 0o777;
+    if fs::symlink_metadata(to).is_ok() {
+        fs::remove_file(to)?;
+    }
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(mode)
+        .open(to)?;
+    out.write_all(&data)?;
+    drop(out);
+    fs::set_permissions(to, fs::Permissions::from_mode(mode))
 }
 
 /// Removes a tree, also when it holds read-only directories.
@@ -451,8 +472,16 @@ pub trait Hooks: Send + Sync {
     fn hold(&self) -> impl std::future::Future<Output = Result<(), String>> + Send;
     /// Lets runners start again, after the exchange or after a failure.
     fn release(&self);
-    /// The exchange is done: restart the idle runners so that they use the new program.
-    fn installed(&self);
+    /// The program the runner directory `dir` holds reports this version. Run like a job (in the
+    /// sandbox, with a cleared environment), never as Ruche itself.
+    fn read_version(
+        &self,
+        dir: &Path,
+    ) -> impl std::future::Future<Output = Result<Vec<u64>, String>> + Send;
+    /// The exchange is done and `old` is the previous directory: remove it when nothing runs
+    /// from it any more (just-in-time slots mount it for as long as they live), and restart the
+    /// idle runners so that they use the new program.
+    fn installed(&self, old: PathBuf);
 }
 
 pub struct Updater {
@@ -474,7 +503,8 @@ impl Updater {
     /// One check, and the update when a newer runner exists.
     pub async fn run_once(&self, hooks: &impl Hooks) -> Result<Outcome, Error> {
         let s = &self.settings;
-        let current = program_version(&s.runner_dir, &s.entrypoint, &s.check_args, s.timeout)
+        let current = hooks
+            .read_version(&s.runner_dir)
             .await
             .map_err(|e| Error(format!("cannot read the installed version: {e}")))?;
         let release = self.latest().await?;
@@ -507,7 +537,9 @@ impl Updater {
         let _ = fs::remove_file(&archive);
         let staged = sibling(&s.runner_dir, "new");
         let _ = remove_all(&staged);
-        let result = self.prepare(&archive, &staged, asset, &want, &latest).await;
+        let result = self
+            .prepare(hooks, &archive, &staged, asset, &want, &latest)
+            .await;
         let _ = fs::remove_file(&archive);
         if let Err(e) = result {
             let _ = remove_all(&staged);
@@ -522,10 +554,7 @@ impl Updater {
         match exchange(&s.runner_dir, &staged, s.persistent) {
             Ok(old) => {
                 hooks.release();
-                hooks.installed();
-                if let Err(e) = remove_all(&old) {
-                    log_warn!("cannot remove the old runner directory: {e}");
-                }
+                hooks.installed(old);
                 log_info!(
                     "runner updated from {} to {version}",
                     show_version(&current)
@@ -551,26 +580,24 @@ impl Updater {
             .send()
             .await
             .map_err(|e| Error(format!("cannot read the latest release: {}", short(&e))))?;
+        if response.url().scheme() != scheme_of(&self.settings.releases_api_url) {
+            return err("the release address was redirected to another protocol");
+        }
         if !response.status().is_success() {
             return err(format!(
                 "the release address answered {}",
                 response.status().as_u16()
             ));
         }
-        // The notes of a release are small; an answer over a few MB is not a release.
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|e| Error(format!("cannot read the latest release: {}", short(&e))))?;
-        if bytes.len() as u64 > self.settings.max_download {
-            return err("the release answer is too big");
-        }
+        // The notes of a release are small: the archive limit bounds what is read.
+        let bytes = read_limited(response, self.settings.max_download).await?;
         serde_json::from_slice(&bytes).map_err(|_| Error("the release answer is not valid".into()))
     }
 
     /// Download, verify, unpack and try the new program.
     async fn prepare(
         &self,
+        hooks: &impl Hooks,
         archive: &Path,
         staged: &Path,
         asset: &Asset,
@@ -580,6 +607,7 @@ impl Updater {
         let s = &self.settings;
         let got = download(
             &self.client,
+            scheme_of(&s.releases_api_url),
             &asset.browser_download_url,
             asset.size,
             s.max_download,
@@ -596,7 +624,8 @@ impl Updater {
         tokio::task::spawn_blocking(move || unpack(&archive, &staged_dir, max))
             .await
             .map_err(|e| Error(format!("the unpacking stopped: {e}")))??;
-        let found = program_version(staged, &s.entrypoint, &s.check_args, s.timeout)
+        let found = hooks
+            .read_version(staged)
             .await
             .map_err(|e| Error(format!("the new runner does not start: {e}")))?;
         if found != latest {
@@ -608,6 +637,30 @@ impl Updater {
         }
         Ok(())
     }
+}
+
+/// The part of an address before `://`.
+fn scheme_of(url: &str) -> &str {
+    url.split_once("://").map_or("", |(s, _)| s)
+}
+
+/// The body of an answer, refused as soon as it is over `max` (not read to the end first).
+async fn read_limited(mut response: reqwest::Response, max: u64) -> Result<Vec<u8>, Error> {
+    if response.content_length().is_some_and(|n| n > max) {
+        return err("the release answer is too big");
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| Error(format!("cannot read the latest release: {}", short(&e))))?
+    {
+        out.extend_from_slice(&chunk);
+        if out.len() as u64 > max {
+            return err("the release answer is too big");
+        }
+    }
+    Ok(out)
 }
 
 /// Both addresses start with the same scheme (`https` must not become `http`).
