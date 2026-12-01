@@ -19,6 +19,8 @@ td form { display: inline; }
 td p.notice { margin: 0.25rem 0; }
 pre { overflow-x: auto; padding: 0.5rem; border: 1px solid #8884; }
 header a { margin-left: auto; margin-right: 1rem; }
-button.small { margin: 0 0 0 0.5rem; padding: 0.1rem 0.5rem; font-size: 0.85em; }
+button.small { margin: 0; padding: 0.1rem 0.5rem; font-size: 0.85em; }
 .log h3 { font-size: 1rem; margin: 0.5rem 0; }
 .log pre { max-height: 24rem; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.slotrow { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin: 0.25rem 0; }
+.slotrow form, .slotrow button { margin: 0; }
