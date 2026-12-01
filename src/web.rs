@@ -411,8 +411,8 @@ async fn reload_config(
         Outcome::Applied { restart_needed } => (
             StatusCode::OK,
             pages::problems(
-                "Reloaded, with a restart needed",
-                "These settings changed but cannot change while Ruche runs; the rest was applied:",
+                "Reload: a restart is needed",
+                "These settings changed in the configuration but are NOT applied, they need a restart of Ruche (the configuration page shows what is in force):",
                 &restart_needed,
             ),
         )

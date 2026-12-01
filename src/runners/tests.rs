@@ -119,6 +119,7 @@ fn sandbox_none(mode: &str) -> Sandbox {
         net: None,
         pasta_path: None,
         ro_binds: Vec::new(),
+        ro_mounts: Vec::new(),
         rw_binds: Vec::new(),
         symlinks: Vec::new(),
         path: Some("/usr/bin:/bin".to_string()),
@@ -155,6 +156,7 @@ fn settings(t: &TempDir, mode: &str, idle: u32, max: u32) -> Settings {
         entrypoint: PathBuf::from("bin/Runner.Listener"),
         args: vec!["run".to_string()],
         check_args: vec![],
+        api_url: None,
         name_prefix: "tst-".to_string(),
         labels: vec!["self-hosted".to_string()],
         group_id: 1,
@@ -633,6 +635,18 @@ fn backoff_is_derived_from_the_configuration() {
     assert_eq!(delay(200), max);
 }
 
+/// A child of this test that is killed (and waited for) even if the test fails before the end:
+/// a stopped child would otherwise keep the output pipe open and hang the test run.
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = proc::signal_process(self.0.id(), Signal::Continue);
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn state_of(pid: u32) -> Option<char> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     text.rsplit_once(')')?.1.trim().chars().next()
@@ -706,6 +720,7 @@ fn guard_fixture(
 ) -> impl std::future::Future<Output = Fixture> {
     fixture_with("worker", 1, 4, move |s, gh| {
         s.worker_name = Some("fake-worker".to_string());
+        s.proc_dir = Some(PathBuf::from("/proc"));
         s.ram = Some((1000, 2000));
         tweak(s, gh);
     })
@@ -788,29 +803,132 @@ async fn a_paused_job_does_not_prevent_a_clean_disconnection() {
 }
 
 #[tokio::test]
-async fn reload_applies_new_runner_settings_and_keeps_what_cannot_change() {
+async fn reload_applies_the_live_settings_and_keeps_everything_else() {
     let f = fixture("idle", 1, 4).await;
     f.manager.connect("o/r").await.unwrap();
     wait_for("an idle slot", || slots_of(&f, Phase::Idle).len() == 1).await;
-    let mut next = f.manager.cfg().as_ref().clone();
+    let mut next = f.manager.current_settings().as_ref().clone();
     next.idle = 2;
+    next.limits.nice = Some(3);
+    next.labels = vec!["self-hosted".to_string(), "new-label".to_string()];
+    // Not live: they must keep their value.
     next.name_prefix = "other-".to_string();
     next.data_dir = PathBuf::from("/somewhere/else");
-    next.labels = vec!["self-hosted".to_string(), "new-label".to_string()];
-    let ignored = f.manager.reload(next);
-    assert!(ignored.contains(&"RUCHE_DATA_DIR") && ignored.contains(&"RUCHE_RUNNER_NAME_PREFIX"));
+    next.sandbox.extra_env = vec![("FAKE_MODE".to_string(), "crash".to_string())];
+    next.runner_dir = PathBuf::from("/nowhere");
+    f.manager.reload(next);
+    let now = f.manager.current_settings();
+    assert_eq!(now.idle, 2);
+    assert_eq!(now.limits.nice, Some(3));
+    assert_eq!(now.labels, vec!["self-hosted", "new-label"]);
+    assert_eq!(now.name_prefix, "tst-");
+    assert_ne!(now.data_dir, PathBuf::from("/somewhere/else"));
+    assert_eq!(
+        now.sandbox.extra_env,
+        vec![("FAKE_MODE".to_string(), "idle".to_string())]
+    );
+    assert_ne!(now.runner_dir, PathBuf::from("/nowhere"));
+    // The new count is really served, by a runner that carries the new limit, while the one that
+    // was running was not interrupted.
     wait_for("a second idle slot", || {
         slots_of(&f, Phase::Idle).len() == 2
     })
     .await;
-    // The runner that was running was not interrupted, and the new one uses the new labels and
-    // the old prefix.
     let g = f.gh.lock().unwrap();
     assert_eq!(g.jit_calls, 2);
-    assert!(
-        g.runners.iter().all(|(_, n)| n.starts_with("tst-")),
-        "{:?}",
-        g.runners
-    );
     assert!(g.deleted.is_empty());
+    drop(g);
+    let newest = slots_of(&f, Phase::Idle)
+        .into_iter()
+        .max_by_key(|s| std::cmp::Reverse(s.age))
+        .unwrap();
+    let stat = fs::read_to_string(format!("/proc/{}/stat", newest.pid.unwrap())).unwrap();
+    let nice: i32 = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(16)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        nice,
+        (proc::current_nice() + 3).clamp(-20, 19),
+        "the new runner has the new niceness"
+    );
+}
+
+#[tokio::test]
+async fn resuming_never_wakes_a_process_that_is_not_below_a_slot() {
+    let f = guard_fixture(|_, _| {}).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("an idle slot", || slots_of(&f, Phase::Idle).len() == 1).await;
+    // A process of this test, outside every slot, paused by hand, then wrongly listed as paused
+    // (as if its number had been reused).
+    let t = TempDir::new();
+    let script = t.file("outsider", FAKE_WORKER);
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let outsider = KillOnDrop(std::process::Command::new(&script).spawn().unwrap());
+    let pid = outsider.0.id();
+    assert!(proc::signal_process(pid, Signal::Stop));
+    wait_state(pid, 'T').await;
+    lock(&f.manager.watch).paused.push(pid);
+    f.manager.resume_paused(None);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(state_of(pid), Some('T'), "not below a slot: left alone");
+    assert!(
+        lock(&f.manager.watch).paused.is_empty(),
+        "and dropped from the list"
+    );
+    // Same with the slot-scoped version.
+    lock(&f.manager.watch).paused.push(pid);
+    f.manager.resume_paused(slots_of(&f, Phase::Idle)[0].pid);
+    assert_eq!(state_of(pid), Some('T'));
+}
+
+#[tokio::test]
+async fn stopping_one_slot_resumes_only_its_own_paused_jobs() {
+    let f = guard_fixture(|s, _| s.idle = 2).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("two idle slots", || slots_of(&f, Phase::Idle).len() == 2).await;
+    let slots: Vec<u32> = slots_of(&f, Phase::Idle)
+        .iter()
+        .map(|s| s.pid.unwrap())
+        .collect();
+    let proc_view = Proc::new(Path::new("/proc"));
+    let mut workers: Vec<u32> = Vec::new();
+    for _ in 0..200 {
+        workers = procfs::worker_targets(&proc_view.snapshot(), &slots, "fake-worker")
+            .into_iter()
+            .filter(|p| {
+                proc_view
+                    .snapshot()
+                    .get(p)
+                    .is_some_and(|i| i.comm == "fake-worker")
+            })
+            .collect();
+        if workers.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(workers.len(), 2);
+    f.manager.watchdog_tick(100, &proc_view.snapshot());
+    for w in &workers {
+        wait_state(*w, 'T').await;
+    }
+    // Stop one slot: its job is resumed (so that it can stop), the other one stays paused.
+    let snap = proc_view.snapshot();
+    let first = slots[0];
+    let of_first = procfs::descendants(&snap, &[first]);
+    let (mine, other): (Vec<u32>, Vec<u32>) = workers.iter().partition(|w| of_first.contains(w));
+    assert_eq!((mine.len(), other.len()), (1, 1));
+    f.manager.resume_paused(Some(first));
+    wait_state(mine[0], 'S').await;
+    assert_eq!(
+        state_of(other[0]),
+        Some('T'),
+        "the other slot's job stays paused"
+    );
 }

@@ -705,3 +705,32 @@ fn runner_args_pass_env_and_refresh_are_optional_and_validated() {
         );
     }
 }
+
+#[test]
+fn read_only_mounts_are_parsed_and_checked() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_bwrap(&t, &mut e);
+    let host = t.file("real-resolv", "nameserver x");
+    set(
+        &mut e,
+        vars::SANDBOX_RO_MOUNTS,
+        format!("{}:/inside/resolv", host.display()),
+    );
+    let m = Config::load(&e).unwrap().config.sandbox.ro_mounts;
+    assert_eq!(m, vec![(host.clone(), PathBuf::from("/inside/resolv"))]);
+    for bad in [
+        "no-colon".to_string(),
+        format!("{}:relative", host.display()),
+        "relative:/inside".to_string(),
+        format!("{}:/a/../b", host.display()),
+        "/does/not/exist:/inside".to_string(),
+    ] {
+        set(&mut e, vars::SANDBOX_RO_MOUNTS, &bad);
+        assert_eq!(
+            vars_in(&Config::load(&e).unwrap_err()),
+            vec![vars::SANDBOX_RO_MOUNTS],
+            "{bad}"
+        );
+    }
+}

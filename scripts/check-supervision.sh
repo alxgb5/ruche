@@ -19,7 +19,7 @@ mkdir -p "$work/runner/bin" "$work/data" "$work/data2"
 umask 077
 printf 'password-for-the-check\n' > "$work/ui-password"
 printf 'not-a-real-token\n' > "$work/token"
-printf 'RUCHE_LOG_LEVEL=info\n' > "$work/ruche.env"
+printf 'RUCHE_LOG_LEVEL=info\nRUCHE_IDLE_RUNNERS=0\n' > "$work/ruche.env"
 port=$((20000 + RANDOM % 40000))
 
 common=(
@@ -35,8 +35,9 @@ ui=(
 )
 
 # 1. One instance per data directory.
-env "${common[@]}" "${ui[@]}" RUCHE_MODE=persistent RUCHE_SANDBOX=none RUCHE_DATA_DIR="$work/data" \
-  RUCHE_ENV_FILE="$work/ruche.env" RUCHE_LOG_FILE="$work/ruche.log" "$bin" run >"$work/out1" 2>&1 &
+env "${common[@]}" "${ui[@]}" RUCHE_MODE=jit RUCHE_SANDBOX=none RUCHE_DATA_DIR="$work/data" \
+  RUCHE_RUNNER_NAME_PREFIX=check- RUCHE_RUNNER_LABELS=self-hosted RUCHE_GITHUB_RUNNER_GROUP_ID=1 \
+  RUCHE_POLL_INTERVAL_SECS=5 RUCHE_MAX_CONCURRENT_JOBS=1 RUCHE_ENV_FILE="$work/ruche.env" RUCHE_LOG_FILE="$work/ruche.log" "$bin" run >"$work/out1" 2>&1 &
 pid=$!
 for _ in $(seq 1 100); do curl -fsS -o /dev/null "http://127.0.0.1:$port/health" 2>/dev/null && break; sleep 0.1; done
 curl -fsS -o /dev/null "http://127.0.0.1:$port/health" || { bad "the first instance did not start"; cat "$work/out1" >&2; exit 1; }
@@ -51,12 +52,23 @@ env "${common[@]}" RUCHE_MODE=persistent RUCHE_SANDBOX=none RUCHE_DATA_DIR="$wor
 [ ! -s "$work/err2" ] && echo "1. ... and says nothing on its error output (safe in a cron line)" || bad "1. second instance wrote on stderr: $(head -c 200 "$work/err2")"
 curl -fsS -o /dev/null "http://127.0.0.1:$port/health" && echo "1. the first instance is untouched" || bad "1. the first instance died"
 
-# 2. Reload.
-printf 'RUCHE_LOG_LEVEL=debug\n' > "$work/ruche.env"
+# 2. Reload: what is applied really is, what is not is said, and /config shows what is in force.
+base="http://127.0.0.1:$port"
+cookie=$(curl -fsS -o /dev/null -D - -H "Origin: $base" --data-urlencode 'password=password-for-the-check' "$base/login" \
+  | tr -d '\r' | awk -F': ' 'tolower($1)=="set-cookie"{split($2,a,";"); print a[1]}')
+shown() { curl -fsS -H "Cookie: $cookie" "$base/config"; }
+shown | grep -q 'RUCHE_IDLE_RUNNERS=0' && shown | grep -q 'RUCHE_LOG_LEVEL=info' || bad "2. /config does not show the starting values"
+# The idle count can change live; the log level and the GitHub token cannot.
+printf 'RUCHE_LOG_LEVEL=debug\nRUCHE_IDLE_RUNNERS=2\n' > "$work/ruche.env"
 kill -HUP "$pid"
 for _ in $(seq 1 50); do grep -q 'configuration reloaded' "$work/ruche.log" && break; sleep 0.1; done
-grep -q 'configuration reloaded' "$work/ruche.log" && echo "2. SIGHUP with a valid change: configuration reloaded" || bad "2. no reload line after SIGHUP"
-printf 'RUCHE_LOG_LEVEL=not-a-level-at-all\n' > "$work/ruche.env"
+grep -q 'configuration reloaded' "$work/ruche.log" && echo "2. SIGHUP with a valid change: reloaded" || bad "2. no reload line after SIGHUP"
+page=$(shown)
+echo "$page" | grep -q 'RUCHE_IDLE_RUNNERS=2' && echo "2. a live setting is applied and shown (idle runners 0 -> 2)" || bad "2. the idle count was not applied"
+echo "$page" | grep -q 'RUCHE_LOG_LEVEL=info' && echo "2. a setting that needs a restart is NOT applied: /config still shows the level in force" || bad "2. /config shows a level that is not in force"
+grep -q 'RUCHE_LOG_LEVEL changed in the configuration, it needs a restart' "$work/ruche.log" \
+  && echo "2. ... and the log says it needs a restart" || bad "2. no restart warning in the log"
+printf 'RUCHE_LOG_LEVEL=not-a-level-at-all\nRUCHE_IDLE_RUNNERS=2\n' > "$work/ruche.env"
 kill -HUP "$pid"
 for _ in $(seq 1 50); do grep -q 'reload refused' "$work/ruche.log" && break; sleep 0.1; done
 grep -q 'reload refused' "$work/ruche.log" && echo "2. SIGHUP with an invalid change: refused, the running configuration is kept" || bad "2. no refusal line"

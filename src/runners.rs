@@ -50,6 +50,8 @@ pub struct Settings {
     pub entrypoint: PathBuf,
     pub args: Vec<String>,
     pub check_args: Vec<String>,
+    /// API address (the start-up network check connects to its host).
+    pub api_url: Option<String>,
     pub name_prefix: String,
     pub labels: Vec<String>,
     pub group_id: u64,
@@ -81,6 +83,30 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// These settings with the ones that can change while Ruche runs taken from `new`: runner
+    /// labels and group, polling period, idle runners, cap, shutdown grace, restart backoff, job
+    /// time limit, limits and memory thresholds. Everything else keeps its value: it needs a
+    /// restart (the sandbox in particular, which is checked at start). The memory guard is started
+    /// or not at launch, so its thresholds change only if it stays on or off.
+    pub fn with_live_from(&self, new: &Settings) -> Settings {
+        let mut s = self.clone();
+        s.labels = new.labels.clone();
+        s.group_id = new.group_id;
+        s.poll_interval = new.poll_interval;
+        s.idle = new.idle;
+        s.max_jobs = new.max_jobs;
+        s.grace = new.grace;
+        s.backoff_min = new.backoff_min;
+        s.backoff_max = new.backoff_max;
+        s.job_max = new.job_max;
+        s.limits = new.limits.clone();
+        s.pause_max = new.pause_max;
+        if s.ram.is_some() == new.ram.is_some() {
+            s.ram = new.ram;
+        }
+        s
+    }
+
     /// `None` outside just-in-time mode.
     pub fn from_config(config: &Config, host_env: HashMap<String, String>) -> Option<Settings> {
         if config.core.mode != Mode::Jit {
@@ -92,6 +118,7 @@ impl Settings {
             entrypoint: config.runner.entrypoint.clone(),
             args: config.runner.args.clone(),
             check_args: config.runner.check_args.clone(),
+            api_url: config.github.api_url.clone(),
             name_prefix: config.runner.name_prefix.clone()?,
             labels: config.runner.labels.clone(),
             group_id: config.github.runner_group_id?,
@@ -343,48 +370,26 @@ impl Manager {
             .clone()
     }
 
-    /// Applies new settings from the next runner start on: a job that runs is never interrupted.
-    /// What cannot change while Ruche runs keeps its value; the names of those settings are
-    /// returned (they need a restart).
-    pub fn reload(&self, new: Settings) -> Vec<&'static str> {
+    /// The settings in force now.
+    pub fn current_settings(&self) -> Arc<Settings> {
+        self.cfg()
+    }
+
+    /// Applies the settings that can change while Ruche runs (see [`Settings::with_live_from`]),
+    /// from the next runner start on: a job that runs is never interrupted. Everything else in
+    /// `new` is ignored, the caller reports it as needing a restart.
+    pub fn reload(&self, new: Settings) {
         let old = self.cfg();
-        let mut next = new;
-        let mut ignored = Vec::new();
-        if next.data_dir != old.data_dir {
-            next.data_dir = old.data_dir.clone();
-            ignored.push("RUCHE_DATA_DIR");
-        }
-        if next.name_prefix != old.name_prefix {
-            next.name_prefix = old.name_prefix.clone();
-            ignored.push("RUCHE_RUNNER_NAME_PREFIX");
-        }
-        if next.proc_dir != old.proc_dir {
-            next.proc_dir = old.proc_dir.clone();
-            ignored.push("RUCHE_PROC_DIR");
-        }
-        if next.worker_name != old.worker_name {
-            next.worker_name = old.worker_name.clone();
-            ignored.push("RUCHE_RUNNER_WORKER_NAME");
-        }
-        if next.watchdog_interval != old.watchdog_interval {
-            next.watchdog_interval = old.watchdog_interval;
-            ignored.push("RUCHE_WATCHDOG_INTERVAL_SECS");
-        }
-        // The memory guard is started or not at launch: its thresholds can change, its presence not.
-        if next.ram.is_some() != old.ram.is_some() {
-            next.ram = old.ram;
-            ignored.push("RUCHE_RAM_LOW_MB and RUCHE_RAM_HIGH_MB (switching the guard on or off)");
-        }
+        let next = old.with_live_from(&new);
         if next.ram != old.ram || next.pause_max != old.pause_max {
-            self.resume_paused();
+            self.resume_paused(None);
             lock(&self.watch).dog = next
                 .ram
                 .map(|(low, high)| Watchdog::new(low, high, next.pause_max));
         }
         *self.settings.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
         self.wake.notify_one();
-        log_info!("settings reloaded");
-        ignored
+        log_info!("runner settings reloaded");
     }
 
     fn slots_dir(&self) -> PathBuf {
@@ -609,7 +614,7 @@ impl Manager {
     /// Stops everything cleanly. The connected repositories stay in the state file.
     pub async fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
-        self.resume_paused();
+        self.resume_paused(None);
         self.wake.notify_one();
         let ids: Vec<String> = lock(&self.inner).slots.keys().cloned().collect();
         for id in &ids {
@@ -714,12 +719,34 @@ impl Manager {
         }
     }
 
-    /// Resumes what the guard paused (before a stop: a paused process cannot stop).
-    fn resume_paused(&self) {
-        let todo: Vec<u32> = std::mem::take(&mut lock(&self.watch).paused);
-        for pid in todo {
-            proc::signal_process(pid, Signal::Continue);
+    /// Resumes what the guard paused, only the processes that are still below a slot (a process
+    /// that is gone, its number reused, is never woken). `slot`: only the processes below that one
+    /// slot (it is about to stop: a paused process cannot stop); the others stay paused. `None`:
+    /// every slot (shutdown, new thresholds).
+    fn resume_paused(&self, slot: Option<u32>) {
+        let cfg = self.cfg();
+        let Some(dir) = cfg.proc_dir.as_ref() else {
+            return;
+        };
+        if lock(&self.watch).paused.is_empty() {
+            return;
         }
+        let snapshot = Proc::new(dir).snapshot();
+        let scope = match slot {
+            Some(pid) => vec![pid],
+            None => self.slot_pids(),
+        };
+        let below = procfs::descendants(&snapshot, &scope);
+        lock(&self.watch).paused.retain(|pid| {
+            if below.contains(pid) {
+                proc::signal_process(*pid, Signal::Continue);
+                false
+            } else {
+                // Another slot's job stays paused when only one slot stops; a stale number is
+                // dropped when everything is resumed.
+                slot.is_some()
+            }
+        });
     }
 
     /// Stops the jobs that run longer than the configured limit.
@@ -922,6 +949,7 @@ impl Manager {
             entrypoint: &s.entrypoint,
             args: &s.args,
             slot: &dirs,
+            extra_ro_binds: &[],
         })
         .map_err(|e| e.to_string())?;
         let mut command = Command::new(&plan.program);
@@ -998,7 +1026,7 @@ impl Manager {
             st = child.wait() => st,
             _ = stop.notified() => {
                 // A paused runner cannot stop: it is resumed first.
-                self.resume_paused();
+                self.resume_paused(pid);
                 if let Some(pid) = pid {
                     proc::signal_group(pid, Signal::Continue);
                     proc::signal_group(pid, Signal::Terminate);
