@@ -3,7 +3,9 @@
 use crate::config::Mode;
 use crate::github::Repo;
 use crate::repos::View;
-use crate::runners::{PERSISTENT_ID, PersistentView, Phase, RepoView, SlotView, WatchView};
+use crate::runners::{
+    PERSISTENT_ID, PersistentView, Phase, RepoView, SlotView, UpdateView, WatchView,
+};
 use maud::{DOCTYPE, Markup, html};
 use std::time::Duration;
 
@@ -93,6 +95,7 @@ pub fn live(
     runners: Option<&[RepoView]>,
     persistent: Option<&PersistentView>,
     watch: Option<&WatchView>,
+    update: Option<&UpdateView>,
 ) -> Markup {
     html! {
         @if let Some(w) = watch.filter(|w| w.paused) {
@@ -106,6 +109,11 @@ pub fn live(
         }
         @if let Some(p) = persistent {
             (persistent_section(csrf, p))
+        }
+        @if let Some(u) = update {
+            p class={@if u.failed { "notice" } @else { "muted" }} role=[u.failed.then_some("alert")] {
+                "Runner program: " (u.text) ", checked " (age(u.age)) " ago."
+            }
         }
         (repo_section(csrf, repos, runners, persistent.is_some()))
     }

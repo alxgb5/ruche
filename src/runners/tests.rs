@@ -99,6 +99,7 @@ fn handler(gh: Shared) -> impl Fn(&Recorded) -> MockResponse + Send + Sync + 'st
 const FAKE_WORKER: &str = "#!/bin/bash\nsleep 60\n";
 
 const FAKE_RUNNER: &str = r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "$(cat "$(dirname "$0")/../version" 2>/dev/null || echo 2.0.0) vars:$(env | grep -c '^CARGO_')"; exit 0; fi
 echo "args: $*"
 if [ -f .runner ]; then echo "registration-visible"; fi
 if [ -n "$FAKE_COUNT" ]; then echo run >> "$HOME/starts"; fi
@@ -185,6 +186,7 @@ fn settings(t: &TempDir, mode: &str, idle: u32, max: u32) -> Settings {
         job_max: None,
         sandbox: sandbox_none(mode),
         host_env: HashMap::new(),
+        auto_update: None,
     }
 }
 
@@ -1313,4 +1315,197 @@ async fn the_memory_guard_leaves_the_job_of_a_slot_that_is_being_stopped_alone()
         .phase = Phase::Idle;
     f.manager.watchdog_tick(100, &proc_view.snapshot());
     wait_state(worker, 'T').await;
+}
+
+// ---------------------------------------------------------------- runner updates
+
+/// A server that offers the release `version` of the fake runner.
+async fn release_server(version: &str) -> MockServer {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let mut b = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut add = |path: &str, mode: u32, data: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(mode);
+        h.set_cksum();
+        b.append_data(&mut h, path, data).unwrap();
+    };
+    add("bin/Runner.Listener", 0o755, FAKE_RUNNER.as_bytes());
+    add("config.sh", 0o644, b"# unused");
+    add("fake-worker", 0o755, FAKE_WORKER.as_bytes());
+    add("version", 0o644, format!("{version}\n").as_bytes());
+    let archive = b.into_inner().unwrap().finish().unwrap();
+    let asset = format!("fake-runner-{version}.tar.gz");
+    let hash: String = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&archive)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+    let tag = format!("v{version}");
+    MockServer::start_with_url(move |base| {
+        move |r| {
+            if r.request_line.starts_with("GET /release") {
+                let body = serde_json::json!({
+                    "tag_name": tag,
+                    "body": format!("- {asset} <!-- SHA -->{hash}<!-- -->"),
+                    "assets": [{"name": asset, "browser_download_url": format!("{base}/download/{asset}"), "size": archive.len()}],
+                });
+                MockResponse::json(200, &body.to_string())
+            } else if r.request_line.starts_with("GET /download/") {
+                MockResponse::bytes(200, archive.clone())
+            } else {
+                MockResponse::json(404, "{}")
+            }
+        }
+    })
+    .await
+}
+
+fn update_on(s: &mut Settings, server: &MockServer) {
+    s.auto_update = Some(updater::Settings {
+        releases_api_url: format!("{}/release", server.url()),
+        asset_pattern: "fake-runner-{version}.tar.gz".to_string(),
+        interval: Duration::from_secs(3600),
+        max_download: 1 << 20,
+        max_unpacked: 1 << 20,
+        timeout: Duration::from_secs(10),
+        runner_dir: s.runner_dir.clone(),
+        entrypoint: s.entrypoint.clone(),
+        check_args: vec!["--version".to_string()],
+        data_dir: s.data_dir.clone(),
+        persistent: s.persistent,
+    });
+    s.check_args = vec!["--version".to_string()];
+}
+
+fn runner_version(dir: &Path) -> String {
+    fs::read_to_string(dir.join("version"))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+#[tokio::test]
+async fn an_idle_persistent_runner_is_stopped_replaced_and_started_again() {
+    let server = release_server("2.9.0").await;
+    let f = persistent_fixture("idle", |s| update_on(s, &server)).await;
+    let dir = f.manager.current_settings().runner_dir.clone();
+    f.manager.current_settings().auto_update.as_ref().unwrap();
+    wait_for("the update", || runner_version(&dir) == "2.9.0").await;
+    wait_for("the runner to run again", || {
+        starts(&f) >= 2 && pview(&f).phase == Some(Phase::Idle)
+    })
+    .await;
+    // The registration files came along, the hold is released, the UI says what happened.
+    assert!(dir.join(".runner").is_file() && dir.join(".credentials").is_file());
+    let view = f.manager.update_view().expect("a result");
+    assert!(
+        view.text.contains("updated from 2.0.0 to 2.9.0") && !view.failed,
+        "{}",
+        view.text
+    );
+    assert!(
+        pview(&f).error.is_none(),
+        "an update is not a failure: {:?}",
+        pview(&f).error
+    );
+}
+
+#[tokio::test]
+async fn a_persistent_runner_with_a_job_is_left_alone_and_the_update_waits() {
+    let server = release_server("2.9.0").await;
+    let f = persistent_fixture("busy", |s| update_on(s, &server)).await;
+    wait_for("a busy runner", || pview(&f).phase == Some(Phase::Busy)).await;
+    let pid = f.manager.persistent_pid().unwrap();
+    wait_for("the verdict", || f.manager.update_view().is_some()).await;
+    let view = f.manager.update_view().unwrap();
+    assert!(view.text.contains("waits") && !view.failed, "{}", view.text);
+    let dir = f.manager.current_settings().runner_dir.clone();
+    assert_eq!(runner_version(&dir), "", "the old runner stays");
+    assert_eq!(f.manager.persistent_pid(), Some(pid), "same process");
+    assert!(proc::is_alive(pid));
+}
+
+#[tokio::test]
+async fn the_idle_runners_of_the_pool_are_replaced_after_an_update_and_nothing_is_left_on_github() {
+    let server = release_server("2.9.0").await;
+    let f = fixture_with("idle", 1, 4, |s, _| update_on(s, &server)).await;
+    let dir = f.manager.current_settings().runner_dir.clone();
+    f.manager.connect("o/r").await.unwrap();
+    // The update may come before or after the first runner: in both cases one idle runner, on
+    // the new program, in the end.
+    wait_for("the update", || runner_version(&dir) == "2.9.0").await;
+    wait_for("an idle runner", || slots_of(&f, Phase::Idle).len() == 1).await;
+    wait_for("one runner on GitHub", || {
+        f.gh.lock().unwrap().runners.len() == 1
+    })
+    .await;
+    let log = f.manager.slot_log(&slots_of(&f, Phase::Idle)[0].id);
+    assert!(log.iter().any(|l| l == "config-present"), "{log:?}");
+}
+
+#[tokio::test]
+async fn nothing_new_starts_while_the_runner_is_being_replaced() {
+    let f = fixture("idle", 1, 4).await;
+    let hooks = UpdateHooks(f.manager.clone());
+    use updater::Hooks;
+    hooks.hold().await.unwrap();
+    f.manager.connect("o/r").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        f.manager.overview()[0].slots.is_empty(),
+        "no runner while held"
+    );
+    assert_eq!(f.gh.lock().unwrap().jit_calls, 0);
+    hooks.release();
+    wait_for("a runner after the release", || {
+        slots_of(&f, Phase::Idle).len() == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_version_is_read_with_a_cleared_environment() {
+    let server = release_server("2.9.0").await;
+    let f = fixture_with("idle", 0, 4, |s, _| update_on(s, &server)).await;
+    let cfg = f.manager.current_settings();
+    let text = selftest::version_output(&cfg, &cfg.runner_dir, Duration::from_secs(10))
+        .await
+        .unwrap();
+    // The test process has CARGO_* variables; the runner program must not see any.
+    assert!(text.contains("vars:0"), "{text}");
+    assert_eq!(updater::version_in_output(&text), Some(vec![2, 0, 0]));
+}
+
+#[tokio::test]
+async fn an_old_runner_directory_is_kept_while_slots_started_before_the_exchange_run() {
+    let f = fixture("busy", 1, 4).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
+    let before = slots_of(&f, Phase::Busy).remove(0);
+    let old = f._t.dir("old-runner");
+    fs::write(old.join("marker"), "x").unwrap();
+    use updater::Hooks;
+    UpdateHooks(f.manager.clone()).installed(old.clone());
+    f.manager.sweep_retired();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        old.join("marker").exists(),
+        "a running slot may still mount it"
+    );
+    // The slot ends (forced): a slot that starts after the exchange does not need the old one.
+    f.manager.restart_slot(&before.id, true).unwrap();
+    wait_for("the old directory to go", || !old.exists()).await;
+}
+
+#[tokio::test]
+async fn the_old_directory_of_a_persistent_runner_goes_at_once() {
+    let f = persistent_fixture("idle", |_| {}).await;
+    let old = f._t.dir("old-runner");
+    use updater::Hooks;
+    UpdateHooks(f.manager.clone()).installed(old.clone());
+    assert!(!old.exists());
 }

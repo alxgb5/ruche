@@ -721,7 +721,7 @@ fn auto_update_requires_its_variables() {
     let t = TempDir::new();
     let mut e = base(&t);
     set(&mut e, vars::RUNNER_AUTO_UPDATE, "true");
-    assert_eq!(Config::load(&e).unwrap_err().len(), 3);
+    assert_eq!(Config::load(&e).unwrap_err().len(), 7);
     set(
         &mut e,
         vars::RUNNER_RELEASES_API_URL,
@@ -729,6 +729,10 @@ fn auto_update_requires_its_variables() {
     );
     set(&mut e, vars::RUNNER_ASSET_PATTERN, "runner-{version}.tgz");
     set(&mut e, vars::RUNNER_UPDATE_INTERVAL_SECS, "86400");
+    set(&mut e, vars::RUNNER_UPDATE_MAX_DOWNLOAD_MB, "400");
+    set(&mut e, vars::RUNNER_UPDATE_MAX_UNPACKED_MB, "1500");
+    set(&mut e, vars::RUNNER_UPDATE_TIMEOUT_SECS, "600");
+    set(&mut e, vars::RUNNER_CHECK_ARGS, "--version");
     assert!(
         Config::load(&e)
             .unwrap()

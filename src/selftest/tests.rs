@@ -62,6 +62,7 @@ fn settings(t: &TempDir, runner_script: &str, bwrap: PathBuf, check: &[&str]) ->
             extra_env: vec![],
         },
         host_env: HashMap::new(),
+        auto_update: None,
     }
 }
 
