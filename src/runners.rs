@@ -11,10 +11,12 @@
 use crate::config::{Config, Mode, Sandbox, SandboxKind};
 use crate::github::Client;
 use crate::proc::{self, Signal};
+use crate::procfs::{self, Proc, ProcInfo};
 use crate::repos::RepoCache;
 use crate::sandbox::{self, SlotDirs};
 use crate::secret::{Redactor, Secret};
 use crate::store::{PendingCleanup, SlotRecord, State, Store};
+use crate::watchdog::{Action, Resume, Watchdog};
 use crate::{log_debug, log_info, log_warn};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -24,7 +26,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
@@ -47,6 +49,7 @@ pub struct Settings {
     pub runner_dir: PathBuf,
     pub entrypoint: PathBuf,
     pub args: Vec<String>,
+    pub check_args: Vec<String>,
     pub name_prefix: String,
     pub labels: Vec<String>,
     pub group_id: u64,
@@ -60,6 +63,18 @@ pub struct Settings {
     pub http_timeout: Duration,
     /// Lines of runner output kept per slot.
     pub log_lines: usize,
+    /// Limits given to every runner (and, by inheritance, to its jobs).
+    pub limits: proc::Limits,
+    /// Exact process name of the job process, for the memory guard.
+    pub worker_name: Option<String>,
+    /// The `proc` file system, for the memory guard.
+    pub proc_dir: Option<PathBuf>,
+    /// Memory guard thresholds in MB: pause under the first, resume at the second.
+    pub ram: Option<(u64, u64)>,
+    pub watchdog_interval: Option<Duration>,
+    pub pause_max: Option<Duration>,
+    /// A job running longer than this is stopped.
+    pub job_max: Option<Duration>,
     pub sandbox: Sandbox,
     /// Ruche's own environment, for the variables named in `sandbox.pass_env`.
     pub host_env: HashMap<String, String>,
@@ -76,6 +91,7 @@ impl Settings {
             runner_dir: config.runner.dir.clone(),
             entrypoint: config.runner.entrypoint.clone(),
             args: config.runner.args.clone(),
+            check_args: config.runner.check_args.clone(),
             name_prefix: config.runner.name_prefix.clone()?,
             labels: config.runner.labels.clone(),
             group_id: config.github.runner_group_id?,
@@ -87,6 +103,17 @@ impl Settings {
             backoff_max: config.core.backoff_max,
             http_timeout: config.github.http_timeout?,
             log_lines: config.ui.as_ref().map_or(0, |u| u.log_buffer_lines),
+            limits: proc::Limits {
+                nice: config.limits.nice,
+                io: config.limits.io_priority,
+                cpus: config.limits.cpu_cores.clone(),
+            },
+            worker_name: config.runner.worker_name.clone(),
+            proc_dir: config.limits.proc_dir.clone(),
+            ram: config.limits.ram.map(|r| (r.low_mb, r.high_mb)),
+            watchdog_interval: config.limits.watchdog_interval,
+            pause_max: config.limits.pause_max,
+            job_max: config.limits.job_max,
             sandbox: config.sandbox.clone(),
             host_env,
         })
@@ -137,6 +164,22 @@ struct RepoRuntime {
     failures: u32,
     blocked_until: Option<Instant>,
     last_error: Option<String>,
+}
+
+/// State of the memory guard.
+struct WatchState {
+    dog: Option<Watchdog>,
+    /// Processes paused by the guard.
+    paused: Vec<u32>,
+    available_mb: Option<u64>,
+}
+
+/// The memory guard as the UI shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchView {
+    pub paused: bool,
+    pub available_mb: Option<u64>,
+    pub low_mb: Option<u64>,
 }
 
 struct Inner {
@@ -199,7 +242,7 @@ pub struct DisconnectReport {
 }
 
 pub struct Manager {
-    settings: Settings,
+    settings: RwLock<Arc<Settings>>,
     client: Arc<Client>,
     repos: Arc<RepoCache>,
     store: Store,
@@ -207,6 +250,7 @@ pub struct Manager {
     wake: Notify,
     changed: Notify,
     closing: AtomicBool,
+    watch: Mutex<WatchState>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -256,8 +300,15 @@ impl Manager {
     ) -> Result<Arc<Manager>, String> {
         let store = Store::new(&settings.data_dir);
         let state = store.load().map_err(|e| e.to_string())?;
+        let watch = Mutex::new(WatchState {
+            dog: settings
+                .ram
+                .map(|(low, high)| Watchdog::new(low, high, settings.pause_max)),
+            paused: Vec::new(),
+            available_mb: None,
+        });
         let manager = Arc::new(Manager {
-            settings,
+            settings: RwLock::new(Arc::new(settings)),
             client,
             repos,
             store,
@@ -269,15 +320,75 @@ impl Manager {
             wake: Notify::new(),
             changed: Notify::new(),
             closing: AtomicBool::new(false),
+            watch,
         });
         manager.reconcile().await;
         let pool = manager.clone();
         tokio::spawn(async move { pool.pool_loop().await });
+        if let (Some(dir), Some(every), true) = (
+            manager.cfg().proc_dir.clone(),
+            manager.cfg().watchdog_interval,
+            manager.cfg().ram.is_some() && manager.cfg().worker_name.is_some(),
+        ) {
+            let guard = manager.clone();
+            tokio::spawn(async move { guard.watchdog_loop(Proc::new(&dir), every).await });
+        }
         Ok(manager)
     }
 
+    fn cfg(&self) -> Arc<Settings> {
+        self.settings
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Applies new settings from the next runner start on: a job that runs is never interrupted.
+    /// What cannot change while Ruche runs keeps its value; the names of those settings are
+    /// returned (they need a restart).
+    pub fn reload(&self, new: Settings) -> Vec<&'static str> {
+        let old = self.cfg();
+        let mut next = new;
+        let mut ignored = Vec::new();
+        if next.data_dir != old.data_dir {
+            next.data_dir = old.data_dir.clone();
+            ignored.push("RUCHE_DATA_DIR");
+        }
+        if next.name_prefix != old.name_prefix {
+            next.name_prefix = old.name_prefix.clone();
+            ignored.push("RUCHE_RUNNER_NAME_PREFIX");
+        }
+        if next.proc_dir != old.proc_dir {
+            next.proc_dir = old.proc_dir.clone();
+            ignored.push("RUCHE_PROC_DIR");
+        }
+        if next.worker_name != old.worker_name {
+            next.worker_name = old.worker_name.clone();
+            ignored.push("RUCHE_RUNNER_WORKER_NAME");
+        }
+        if next.watchdog_interval != old.watchdog_interval {
+            next.watchdog_interval = old.watchdog_interval;
+            ignored.push("RUCHE_WATCHDOG_INTERVAL_SECS");
+        }
+        // The memory guard is started or not at launch: its thresholds can change, its presence not.
+        if next.ram.is_some() != old.ram.is_some() {
+            next.ram = old.ram;
+            ignored.push("RUCHE_RAM_LOW_MB and RUCHE_RAM_HIGH_MB (switching the guard on or off)");
+        }
+        if next.ram != old.ram || next.pause_max != old.pause_max {
+            self.resume_paused();
+            lock(&self.watch).dog = next
+                .ram
+                .map(|(low, high)| Watchdog::new(low, high, next.pause_max));
+        }
+        *self.settings.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(next);
+        self.wake.notify_one();
+        log_info!("settings reloaded");
+        ignored
+    }
+
     fn slots_dir(&self) -> PathBuf {
-        self.settings.data_dir.join(SLOTS_DIR)
+        self.cfg().data_dir.join(SLOTS_DIR)
     }
 
     fn save(&self, inner: &Inner) {
@@ -326,7 +437,7 @@ impl Manager {
         let mut deleted = 0;
         for r in runners
             .iter()
-            .filter(|r| r.name.starts_with(&self.settings.name_prefix))
+            .filter(|r| r.name.starts_with(&self.cfg().name_prefix))
         {
             let known = lock(&self.inner)
                 .slots
@@ -450,7 +561,7 @@ impl Manager {
         for id in &ids {
             self.stop_slot(id);
         }
-        let deadline = Instant::now() + self.settings.grace + self.settings.http_timeout * 2;
+        let deadline = Instant::now() + self.cfg().grace + self.cfg().http_timeout * 2;
         let slots_left = self.wait_slots(deadline, |s| s.record.repo == repo).await;
         let swept = self.sweep(repo).await;
         let pending = lock(&self.inner)
@@ -498,17 +609,136 @@ impl Manager {
     /// Stops everything cleanly. The connected repositories stay in the state file.
     pub async fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        self.resume_paused();
         self.wake.notify_one();
         let ids: Vec<String> = lock(&self.inner).slots.keys().cloned().collect();
         for id in &ids {
             self.stop_slot(id);
         }
-        let deadline = Instant::now() + self.settings.grace + self.settings.http_timeout * 2;
+        let deadline = Instant::now() + self.cfg().grace + self.cfg().http_timeout * 2;
         let left = self.wait_slots(deadline, |_| true).await;
         if left > 0 {
             log_warn!(
                 "{left} slot(s) were still there at shutdown, they are cleaned at the next start"
             );
+        }
+    }
+
+    fn slot_pids(&self) -> Vec<u32> {
+        lock(&self.inner)
+            .slots
+            .values()
+            .filter_map(|s| s.pid)
+            .collect()
+    }
+
+    /// The memory guard, for the UI.
+    pub fn watch_view(&self) -> Option<WatchView> {
+        let w = lock(&self.watch);
+        w.dog.as_ref().map(|d| WatchView {
+            paused: d.is_paused(),
+            available_mb: w.available_mb,
+            low_mb: self.cfg().ram.map(|(low, _)| low),
+        })
+    }
+
+    async fn watchdog_loop(self: Arc<Self>, proc: Proc, every: Duration) {
+        loop {
+            tokio::time::sleep(every).await;
+            if self.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            match proc.available_mb() {
+                Ok(available) => self.watchdog_tick(available, &proc.snapshot()),
+                Err(e) => log_warn!("memory guard: cannot read the available memory: {e}"),
+            }
+        }
+    }
+
+    /// One step of the memory guard, with the memory and the process table it is given. Only the
+    /// job processes below the slots Ruche started are ever paused.
+    pub fn watchdog_tick(&self, available_mb: u64, snapshot: &HashMap<u32, ProcInfo>) {
+        let cfg = self.cfg();
+        let Some(worker) = cfg.worker_name.as_deref() else {
+            return;
+        };
+        let slots = self.slot_pids();
+        let targets = procfs::worker_targets(snapshot, &slots, worker);
+        let mut w = lock(&self.watch);
+        w.available_mb = Some(available_mb);
+        let Some(dog) = w.dog.as_mut() else {
+            return;
+        };
+        let action = dog.step(available_mb, targets.len(), Instant::now());
+        let paused_now = dog.is_paused();
+        match action {
+            Action::Pause => {
+                log_warn!(
+                    "memory guard: {available_mb} MB available, pausing {} job process(es)",
+                    targets.len()
+                );
+                for pid in targets {
+                    if proc::signal_process(pid, Signal::Stop) {
+                        w.paused.push(pid);
+                    }
+                }
+            }
+            Action::Resume(reason) => {
+                let below = procfs::descendants(snapshot, &slots);
+                let todo: Vec<u32> = std::mem::take(&mut w.paused);
+                let mut resumed = 0;
+                for pid in todo {
+                    // Only a process that is still below one of our slots.
+                    if below.contains(&pid) && proc::signal_process(pid, Signal::Continue) {
+                        resumed += 1;
+                    }
+                }
+                let why = match reason {
+                    Resume::MemoryRecovered => "memory recovered",
+                    Resume::NothingLeft => "nothing left to resume",
+                    Resume::PausedTooLong => "paused for too long, resumed anyway",
+                };
+                log_info!(
+                    "memory guard: {resumed} process(es) resumed ({why}, {available_mb} MB available)"
+                );
+            }
+            Action::Nothing if paused_now => {
+                // A job that started during the pause is paused too.
+                for pid in targets {
+                    if !w.paused.contains(&pid) && proc::signal_process(pid, Signal::Stop) {
+                        w.paused.push(pid);
+                    }
+                }
+            }
+            Action::Nothing => {}
+        }
+    }
+
+    /// Resumes what the guard paused (before a stop: a paused process cannot stop).
+    fn resume_paused(&self) {
+        let todo: Vec<u32> = std::mem::take(&mut lock(&self.watch).paused);
+        for pid in todo {
+            proc::signal_process(pid, Signal::Continue);
+        }
+    }
+
+    /// Stops the jobs that run longer than the configured limit.
+    fn enforce_job_limit(&self) {
+        let Some(limit) = self.cfg().job_max else {
+            return;
+        };
+        let late: Vec<String> = lock(&self.inner)
+            .slots
+            .iter()
+            .filter(|(_, s)| s.phase == Phase::Busy && s.since.elapsed() >= limit)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in late {
+            log_warn!(
+                "slot {id}: the job ran longer than {} s, stopping it",
+                limit.as_secs()
+            );
+            self.stop_slot(&id);
         }
     }
 
@@ -565,13 +795,14 @@ impl Manager {
                 return;
             }
             self.retry_pending().await;
+            self.enforce_job_limit();
             let repos: Vec<String> = lock(&self.inner).state.repos.clone();
             for repo in repos {
                 self.tick_repo(&repo).await;
             }
             tokio::select! {
                 _ = self.wake.notified() => {}
-                _ = tokio::time::sleep(self.settings.poll_interval) => {}
+                _ = tokio::time::sleep(self.cfg().poll_interval) => {}
             }
         }
     }
@@ -602,15 +833,15 @@ impl Manager {
                 .count();
             (supply as u32, inner.slots.len() as u32)
         };
-        let queued = match self.client.queued_jobs(repo, &self.settings.labels).await {
+        let queued = match self.client.queued_jobs(repo, &self.cfg().labels).await {
             Ok(n) => n,
             Err(e) => {
                 log_debug!("cannot read the queue of {repo}: {e}");
                 0
             }
         };
-        let wanted = self.settings.idle.max(queued).saturating_sub(supply);
-        let room = self.settings.max_jobs.saturating_sub(total);
+        let wanted = self.cfg().idle.max(queued).saturating_sub(supply);
+        let room = self.cfg().max_jobs.saturating_sub(total);
         for _ in 0..wanted.min(room) {
             if self.closing.load(Ordering::SeqCst) || !self.spawn_slot(repo).await {
                 break;
@@ -621,10 +852,10 @@ impl Manager {
     /// Creates a runner on GitHub and starts it. Returns false when it failed.
     async fn spawn_slot(self: &Arc<Self>, repo: &str) -> bool {
         let id = random_id();
-        let name = format!("{}{id}", self.settings.name_prefix);
+        let name = format!("{}{id}", self.cfg().name_prefix);
         let jit = match self
             .client
-            .generate_jit(repo, &name, &self.settings.labels, self.settings.group_id)
+            .generate_jit(repo, &name, &self.cfg().labels, self.cfg().group_id)
             .await
         {
             Ok(j) => j,
@@ -674,7 +905,8 @@ impl Manager {
         config: &Secret,
         stop: Arc<Notify>,
     ) -> Result<(), String> {
-        let s = &self.settings;
+        let cfg = self.cfg();
+        let s = &*cfg;
         let dirs = SlotDirs::under(&self.slots_dir().join(id));
         dirs.create()
             .map_err(|e| format!("cannot create the slot directories: {e}"))?;
@@ -705,6 +937,7 @@ impl Manager {
             .kill_on_drop(false);
         // Its own process group: a group signal reaches the runner and what it started, nothing else.
         command.as_std_mut().process_group(0);
+        proc::apply_limits(command.as_std_mut(), &s.limits);
         let mut child = command
             .spawn()
             .map_err(|e| format!("cannot start the runner: {e}"))?;
@@ -764,10 +997,13 @@ impl Manager {
         let status = tokio::select! {
             st = child.wait() => st,
             _ = stop.notified() => {
+                // A paused runner cannot stop: it is resumed first.
+                self.resume_paused();
                 if let Some(pid) = pid {
+                    proc::signal_group(pid, Signal::Continue);
                     proc::signal_group(pid, Signal::Terminate);
                 }
-                match tokio::time::timeout(self.settings.grace, child.wait()).await {
+                match tokio::time::timeout(self.cfg().grace, child.wait()).await {
                     Ok(st) => st,
                     Err(_) => {
                         if let Some(pid) = pid {
@@ -798,8 +1034,8 @@ impl Manager {
         let Some(slot) = inner.slots.get_mut(id) else {
             return;
         };
-        if self.settings.log_lines > 0 {
-            if slot.log.len() >= self.settings.log_lines {
+        if self.cfg().log_lines > 0 {
+            if slot.log.len() >= self.cfg().log_lines {
                 slot.log.pop_front();
             }
             slot.log.push_back(line.clone());
@@ -872,7 +1108,8 @@ impl Manager {
     /// A failure to get a runner ready: the next try waits longer each time.
     fn record_failure(&self, repo: &str, message: String) {
         let mut inner = lock(&self.inner);
-        let s = &self.settings;
+        let cfg = self.cfg();
+        let s = &*cfg;
         let rt = inner.runtime.entry(repo.to_string()).or_default();
         rt.failures = rt.failures.saturating_add(1);
         let factor = 1u32

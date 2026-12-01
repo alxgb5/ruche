@@ -155,14 +155,9 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
     ] {
         a.push(flag.into());
     }
-    match net {
-        SandboxNet::Host => {}
-        SandboxNet::Pasta => {
-            return Err(Error::Unsupported(
-                "the pasta network mode is not available yet (milestone M4)".to_string(),
-            ));
-        }
-    }
+    // `host`: the network is shared. `pasta`: the whole sandbox runs inside a network namespace of
+    // its own (see the wrapper at the end), nothing to add here.
+    let _ = net;
     for p in &cfg.ro_binds {
         pair("--ro-bind", p, p, &mut a);
     }
@@ -204,12 +199,47 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
     a.push(spec.runner_dir.as_os_str().to_owned());
     a.push(spec.runner_dir.join(spec.entrypoint).into_os_string());
     a.extend(spec.args.iter().map(OsString::from));
+    if net == SandboxNet::Host {
+        return Ok(Plan {
+            program: bwrap,
+            args: a,
+            cwd: spec.runner_dir.to_path_buf(),
+        });
+    }
+    // `pasta` starts the command in new user and network namespaces, with Internet access through
+    // a user-space gateway and a loopback of its own. Its options turn off every shortcut to the
+    // host (the gateway address is not mapped to the host, no port is forwarded either way).
+    // NOT TESTED where Ruche was written (no pasta, no user namespaces): the start-up self-test
+    // refuses to start Ruche if this command line does not work on the host.
+    let pasta = cfg
+        .pasta_path
+        .clone()
+        .ok_or_else(|| Error::Missing("the pasta path is not configured".to_string()))?;
+    let mut wrapped: Vec<OsString> = PASTA_OPTIONS.iter().map(OsString::from).collect();
+    wrapped.push("--".into());
+    wrapped.push(bwrap.into_os_string());
+    wrapped.extend(a);
     Ok(Plan {
-        program: bwrap,
-        args: a,
+        program: pasta,
+        args: wrapped,
         cwd: spec.runner_dir.to_path_buf(),
     })
 }
+
+/// Options of `pasta` (passt): quiet, no mapping of the gateway to the host, no forwarded port in
+/// any direction.
+const PASTA_OPTIONS: &[&str] = &[
+    "--quiet",
+    "--no-map-gw",
+    "-t",
+    "none",
+    "-u",
+    "none",
+    "-T",
+    "none",
+    "-U",
+    "none",
+];
 
 /// The environment of the sandboxed command, built from scratch: nothing of Ruche's own
 /// environment gets in except the variables named in the configuration.

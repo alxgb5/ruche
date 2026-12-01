@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Starts the release binary a few times and checks, on the real program, what the unit tests check
+# in parts: one instance per data directory (a second start leaves quietly), reload on SIGHUP (a
+# valid change is applied, an invalid one is refused and the program keeps serving), and the
+# start-up sandbox self-test (a sandbox that cannot run the runner stops Ruche with the reason).
+# Only touches the processes it starts.
+set -euo pipefail
+cargo build --release -j 2 --quiet
+bin="$PWD/target/release/ruche"
+work=$(mktemp -d "${TMPDIR:-.}/supervision-check.XXXXXX")
+pid=""
+cleanup() { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null; rm -rf "$work"; }
+trap cleanup EXIT
+fail=0
+bad() { echo "supervision check: $*" >&2; fail=1; }
+
+mkdir -p "$work/runner/bin" "$work/data" "$work/data2"
+: > "$work/runner/bin/runner"; chmod +x "$work/runner/bin/runner"
+umask 077
+printf 'password-for-the-check\n' > "$work/ui-password"
+printf 'not-a-real-token\n' > "$work/token"
+printf 'RUCHE_LOG_LEVEL=info\n' > "$work/ruche.env"
+port=$((20000 + RANDOM % 40000))
+
+common=(
+  RUCHE_SHUTDOWN_GRACE_SECS=5 RUCHE_RESTART_BACKOFF_MIN_SECS=1 RUCHE_RESTART_BACKOFF_MAX_SECS=5
+  RUCHE_RUNNER_DIR="$work/runner" RUCHE_RUNNER_ENTRYPOINT=bin/runner
+  RUCHE_GITHUB_API_URL=https://api.example.test RUCHE_GITHUB_API_VERSION=2022-11-28
+  RUCHE_GITHUB_TOKEN_FILE="$work/token" RUCHE_GITHUB_HTTP_TIMEOUT_SECS=5 RUCHE_GITHUB_REPO_LIST_TTL_SECS=300
+)
+ui=(
+  RUCHE_BIND_ADDR="127.0.0.1:$port" RUCHE_UI_PASSWORD_FILE="$work/ui-password"
+  RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60
+  RUCHE_UI_SSE_KEEPALIVE_SECS=15 RUCHE_LOG_BUFFER_LINES=50
+)
+
+# 1. One instance per data directory.
+env "${common[@]}" "${ui[@]}" RUCHE_MODE=persistent RUCHE_SANDBOX=none RUCHE_DATA_DIR="$work/data" \
+  RUCHE_ENV_FILE="$work/ruche.env" RUCHE_LOG_FILE="$work/ruche.log" "$bin" run >"$work/out1" 2>&1 &
+pid=$!
+for _ in $(seq 1 100); do curl -fsS -o /dev/null "http://127.0.0.1:$port/health" 2>/dev/null && break; sleep 0.1; done
+curl -fsS -o /dev/null "http://127.0.0.1:$port/health" || { bad "the first instance did not start"; cat "$work/out1" >&2; exit 1; }
+
+code=0
+env "${common[@]}" RUCHE_MODE=persistent RUCHE_SANDBOX=none RUCHE_DATA_DIR="$work/data" RUCHE_LOG_LEVEL=info \
+  RUCHE_BIND_ADDR="127.0.0.1:$((port + 1))" RUCHE_UI_PASSWORD_FILE="$work/ui-password" \
+  RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60 \
+  RUCHE_UI_SSE_KEEPALIVE_SECS=15 RUCHE_LOG_BUFFER_LINES=50 \
+  timeout 10 "$bin" run >"$work/out2" 2>"$work/err2" || code=$?
+[ "$code" -eq 0 ] && echo "1. a second instance on the same data directory leaves with exit code 0" || bad "1. second instance exit code $code"
+[ ! -s "$work/err2" ] && echo "1. ... and says nothing on its error output (safe in a cron line)" || bad "1. second instance wrote on stderr: $(head -c 200 "$work/err2")"
+curl -fsS -o /dev/null "http://127.0.0.1:$port/health" && echo "1. the first instance is untouched" || bad "1. the first instance died"
+
+# 2. Reload.
+printf 'RUCHE_LOG_LEVEL=debug\n' > "$work/ruche.env"
+kill -HUP "$pid"
+for _ in $(seq 1 50); do grep -q 'configuration reloaded' "$work/ruche.log" && break; sleep 0.1; done
+grep -q 'configuration reloaded' "$work/ruche.log" && echo "2. SIGHUP with a valid change: configuration reloaded" || bad "2. no reload line after SIGHUP"
+printf 'RUCHE_LOG_LEVEL=not-a-level-at-all\n' > "$work/ruche.env"
+kill -HUP "$pid"
+for _ in $(seq 1 50); do grep -q 'reload refused' "$work/ruche.log" && break; sleep 0.1; done
+grep -q 'reload refused' "$work/ruche.log" && echo "2. SIGHUP with an invalid change: refused, the running configuration is kept" || bad "2. no refusal line"
+grep -q 'not-a-level-at-all' "$work/ruche.log" "$work/out1" && bad "2. the invalid value was echoed"
+curl -fsS -o /dev/null "http://127.0.0.1:$port/health" && echo "2. still serving after the refused reload" || bad "2. the program died on a bad reload"
+
+kill -TERM "$pid"; c=0; wait "$pid" || c=$?; pid=""
+[ "$c" -eq 0 ] && echo "   stop: exit code 0" || bad "unclean stop ($c)"
+
+# 3. Start-up sandbox self-test: a sandbox program that refuses to run makes Ruche stop.
+cat > "$work/fake-bwrap" <<'FAKE'
+#!/bin/sh
+echo "bwrap: No permissions to create a new namespace" >&2
+exit 1
+FAKE
+chmod +x "$work/fake-bwrap"
+code=0
+env "${common[@]}" RUCHE_MODE=jit RUCHE_SANDBOX=bwrap RUCHE_BWRAP_PATH="$work/fake-bwrap" RUCHE_SANDBOX_NET=host \
+  RUCHE_SANDBOX_RO_BINDS="$work/runner" RUCHE_SANDBOX_PATH=/nowhere RUCHE_RUNNER_CHECK_ARGS=--version \
+  RUCHE_RUNNER_NAME_PREFIX=check- RUCHE_RUNNER_LABELS=self-hosted RUCHE_GITHUB_RUNNER_GROUP_ID=1 \
+  RUCHE_POLL_INTERVAL_SECS=5 RUCHE_IDLE_RUNNERS=0 RUCHE_MAX_CONCURRENT_JOBS=1 RUCHE_LOG_LEVEL=info \
+  RUCHE_DATA_DIR="$work/data2" timeout 20 "$bin" run >"$work/out3" 2>"$work/err3" || code=$?
+[ "$code" -eq 1 ] && echo "3. a sandbox that cannot start: Ruche refuses to start (exit code 1)" || bad "3. exit code $code instead of 1"
+grep -q 'sandbox self-test failed' "$work/err3" && grep -q 'No permissions to create a new namespace' "$work/err3" \
+  && echo "3. ... and says why" || bad "3. the reason is missing: $(head -c 300 "$work/err3")"
+[ -z "$(ls -A "$work/data2/selftest" 2>/dev/null)" ] && echo "3. ... without leaving its throwaway directory" || bad "3. throwaway directory left"
+
+[ $fail -eq 0 ] && echo "supervision check: ok"
+exit $fail
