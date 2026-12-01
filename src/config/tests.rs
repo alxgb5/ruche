@@ -619,6 +619,41 @@ fn read_only_bind_cannot_expose_the_data_env_file_or_secret_files() {
 }
 
 #[test]
+fn the_log_file_cannot_be_exposed_by_a_bind_either() {
+    let t = TempDir::new();
+    let log = t.file("logs/ruche.log", "");
+    let other = t.dir("toolchain");
+    for (var, entry, refused) in [
+        (vars::SANDBOX_RO_BINDS, log.clone(), true),
+        (
+            vars::SANDBOX_RO_BINDS,
+            log.parent().unwrap().to_path_buf(),
+            true,
+        ),
+        (vars::SANDBOX_RW_BINDS, log.clone(), true),
+        (
+            vars::SANDBOX_RW_BINDS,
+            log.parent().unwrap().to_path_buf(),
+            true,
+        ),
+        (vars::SANDBOX_RO_BINDS, other.clone(), false),
+    ] {
+        let mut e = base(&t);
+        with_bwrap(&t, &mut e);
+        set(&mut e, vars::LOG_FILE, log.to_str().unwrap());
+        set(&mut e, var, entry.to_str().unwrap());
+        let result = Config::load(&e);
+        if refused {
+            let errors = result.unwrap_err();
+            let hit = errors.iter().find(|x| x.var == var).expect("refused");
+            assert!(hit.to_string().contains(vars::LOG_FILE), "{hit}");
+        } else {
+            assert!(result.is_ok(), "{:?}", result.err());
+        }
+    }
+}
+
+#[test]
 fn read_only_bind_through_a_symlink_to_a_secret_is_refused() {
     let t = TempDir::new();
     let mut e = base(&t);
