@@ -62,8 +62,18 @@ RUCHE_SANDBOX_RO_MOUNTS=/run/systemd/resolve/resolv.conf:/etc/resolv.conf
 ```
 
 (the first path is the file of real upstream servers on such hosts, the second the resolver file
-inside the sandbox; do not list the second path in `RUCHE_SANDBOX_RO_BINDS` as well). If the check
-fails, Ruche refuses to start and says whether the network or the isolation failed.
+inside the sandbox; do not list the second path in `RUCHE_SANDBOX_RO_BINDS` as well).
+
+If the whole `/etc` is in `RUCHE_SANDBOX_RO_BINDS`, the resolver file is a symbolic link there
+(on Ubuntu, to the stub file under `/run/systemd/resolve`), and the link target does not exist in
+the sandbox: `bwrap` answers "Can't create file at /etc/resolv.conf". Mount the real list on the
+**target of the link** instead (tested on a real host):
+
+```
+RUCHE_SANDBOX_RO_MOUNTS=/run/systemd/resolve/resolv.conf:/run/systemd/resolve/stub-resolv.conf
+```
+
+Either way, if the check fails, Ruche refuses to start and says whether the network or the isolation failed.
 
 ## Limits and memory guard
 
