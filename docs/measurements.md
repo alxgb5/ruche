@@ -111,3 +111,16 @@ On the release binary (`scripts/check-supervision.sh`): a second instance on the
 leaves with code 0 and an empty error output; `SIGHUP` applies a valid change and refuses an invalid one
 while Ruche keeps serving; a sandbox program that refuses to start stops Ruche with exit code 1 and the
 reason.
+
+## Ruche at the end of M5 (measured by `scripts/check-rss.sh`)
+
+Release build with the live UI, the updater, the GitHub App flow, the encrypted store and the redesign, one
+login and one dashboard request done, one runner supervised:
+
+| Item | Budget | Measured |
+|---|---|---|
+| Idle resident memory | 30 MB | 5.4 MiB |
+| Binary | none | 3.9 MiB |
+| First page | 1 s | 0.2 ms (local request) |
+| Stop on SIGTERM, a live stream open | 5 s | under 1 s, exit code 0 |
+| Stylesheet | about 15 KB | 7 KB |
