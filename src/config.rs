@@ -206,6 +206,35 @@ pub struct Loaded {
 }
 
 impl Config {
+    /// What is valid but worth a second look: said at start and by `check-config`.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.sandbox.kind == SandboxKind::None {
+            out.push(format!(
+                "{}=none: jobs run without a sandbox (tests only)",
+                vars::SANDBOX
+            ));
+        }
+        if self.sandbox.net == Some(SandboxNet::Host) {
+            out.push(format!(
+                "{}=host: jobs can reach every service listening on the host loopback",
+                vars::SANDBOX_NET
+            ));
+        }
+        if let Some(ui) = &self.ui
+            && !ui.bind.ip().is_loopback()
+            && ui.trusted_proxies.is_empty()
+        {
+            out.push(format!(
+                "{} is empty while the page listens on a non-loopback address: behind a reverse proxy every \
+                 visitor looks like the proxy, so the login lockout is shared by everybody (set it to the \
+                 proxy's address)",
+                vars::UI_TRUSTED_PROXY
+            ));
+        }
+        out
+    }
+
     /// Every secret value of this configuration, for log redaction.
     pub fn redactor(&self) -> Redactor {
         let mut r = Redactor::new();

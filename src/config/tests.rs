@@ -1252,3 +1252,44 @@ fn the_forwarded_resolver_is_an_address_and_optional() {
         .collect();
     assert!(!text.contains("not-an-address"));
 }
+
+// ---------------------------------------------------------------- warnings
+
+#[test]
+fn a_public_page_without_a_trusted_proxy_is_warned_about() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    let proxy_warnings = |e: &Env| -> Vec<String> {
+        Config::load(e)
+            .unwrap()
+            .config
+            .warnings()
+            .into_iter()
+            .filter(|w| w.contains(vars::UI_TRUSTED_PROXY))
+            .collect()
+    };
+    // On the loopback address there is no proxy to speak of.
+    assert!(proxy_warnings(&e).is_empty());
+    // Open to a network, no proxy named: said, with the variable to set.
+    set(&mut e, vars::BIND_ADDR, "0.0.0.0:8080");
+    set(&mut e, vars::UI_ALLOW_NON_LOOPBACK, "true");
+    assert_eq!(proxy_warnings(&e).len(), 1);
+    // Named: nothing to say.
+    set(&mut e, vars::UI_TRUSTED_PROXY, "192.0.2.10");
+    assert!(proxy_warnings(&e).is_empty());
+}
+
+#[test]
+fn the_sandbox_warnings_are_kept() {
+    let t = TempDir::new();
+    let e = base(&t);
+    let w = Config::load(&e).unwrap().config.warnings();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains(vars::SANDBOX), "{w:?}");
+    let mut e = base(&t);
+    with_bwrap(&t, &mut e);
+    let w = Config::load(&e).unwrap().config.warnings();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains(vars::SANDBOX_NET), "{w:?}");
+}

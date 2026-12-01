@@ -547,7 +547,7 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_UI_PASSWORD_MIN_CHARS` | optional | Shortest password accepted when it is set in the UI. |
 | `RUCHE_UI_ALLOW_NON_LOOPBACK` | optional | Must be `true` to bind a non-loopback address. TLS is expected from a reverse proxy. |
 | `RUCHE_UI_COOKIE_SECURE` | optional | `true` adds the `Secure` flag to the session cookie. |
-| `RUCHE_UI_TRUSTED_PROXY` | optional | IP addresses of reverse proxies whose `X-Forwarded-For` is believed (the last address, appended by the proxy). Unset: the peer address is used. |
+| `RUCHE_UI_TRUSTED_PROXY` | optional | IP addresses of reverse proxies whose `X-Forwarded-For` is believed (the last address, appended by the proxy). Unset: the peer address is used. Ruche warns at start when it is empty while the page listens on a non-loopback address (behind a proxy every visitor then shares one login lockout). |
 | `RUCHE_UI_REFRESH_SECS` | optional | Reload period of the whole dashboard page, for a browser without scripts. Leave it unset when live updates work. |
 | `RUCHE_UI_SESSION_TTL_SECS` | UI on | Session lifetime. |
 | `RUCHE_UI_LOGIN_MAX_FAILURES` | UI on | Failed logins before a lock. |
