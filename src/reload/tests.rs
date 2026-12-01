@@ -32,6 +32,7 @@ fn env_for(t: &TempDir, file: &Path) -> HashMap<String, String> {
         (vars::RUNNER_NAME_PREFIX, "rel-"),
         (vars::RUNNER_LABELS, "self-hosted"),
         (vars::SANDBOX, "none"),
+        (vars::GITHUB_AUTH, "token"),
         (vars::GITHUB_API_URL, "https://api.example.test"),
         (vars::GITHUB_API_VERSION, "2022-11-28"),
         (vars::GITHUB_HTTP_TIMEOUT_SECS, "5"),

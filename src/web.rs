@@ -7,6 +7,7 @@ mod pages;
 pub use auth::{Sessions, Throttle, constant_time_eq};
 
 use crate::config::{Core, Mode, Ui};
+use crate::ghauth::Auth;
 use crate::reload::{Outcome, Reloader};
 use crate::repos::RepoCache;
 use crate::runners::{ConnectError, Manager, RestartError};
@@ -80,6 +81,8 @@ pub struct AppState {
     repos: Option<Arc<RepoCache>>,
     runners: Option<Arc<Manager>>,
     reloader: Option<Arc<Reloader>>,
+    /// The GitHub connection made from the UI (`RUCHE_GITHUB_AUTH=app`).
+    auth: Option<Arc<Auth>>,
     sessions: Mutex<Sessions>,
     throttle: Mutex<Throttle>,
     /// Live streams open now.
@@ -103,12 +106,23 @@ impl AppState {
         runners: Option<Arc<Manager>>,
         reloader: Option<Arc<Reloader>>,
     ) -> Arc<AppState> {
+        AppState::with_auth(settings, repos, runners, reloader, None)
+    }
+
+    pub fn with_auth(
+        settings: Settings,
+        repos: Option<Arc<RepoCache>>,
+        runners: Option<Arc<Manager>>,
+        reloader: Option<Arc<Reloader>>,
+        auth: Option<Arc<Auth>>,
+    ) -> Arc<AppState> {
         let throttle = Throttle::new(settings.login_max_failures, settings.login_lock);
         Arc::new(AppState {
             settings,
             repos,
             runners,
             reloader,
+            auth,
             sessions: Mutex::new(Sessions::default()),
             throttle: Mutex::new(throttle),
             streams: Arc::new(AtomicUsize::new(0)),
@@ -166,6 +180,12 @@ pub fn router(state: Shared) -> Router {
         .route("/repos/refresh", post(refresh_repos))
         .route("/repos/{owner}/{name}/connect", post(connect_repo))
         .route("/repos/{owner}/{name}/disconnect", post(disconnect_repo))
+        .route("/github/app/new", post(github_app_new))
+        .route("/github/app/callback", get(github_app_callback))
+        .route("/github/app/forget", post(github_app_forget))
+        .route("/github/connect", post(github_connect))
+        .route("/github/callback", get(github_callback))
+        .route("/github/disconnect", post(github_disconnect))
         .route("/live", get(live_fragment))
         .route("/events", get(events))
         .route("/slots/{id}/logs", get(slot_logs))
@@ -221,7 +241,9 @@ async fn guard(request: Request<axum::body::Body>, next: Next) -> Response {
 }
 
 fn add_security_headers(h: &mut HeaderMap) {
-    h.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    // A page that must post to GitHub sets its own policy (the same, plus GitHub as form target).
+    h.entry(CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(CSP));
     h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     // `no-referrer` would make browsers send `Origin: null` with form posts, which the Origin check
     // refuses; `same-origin` sends the real Origin to this site and nothing to other sites.
@@ -390,14 +412,17 @@ async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
     let persistent = state.runners.as_ref().and_then(|m| m.persistent_view());
     let watch = state.runners.as_ref().and_then(|m| m.watch_view());
     let update = state.runners.as_ref().and_then(|m| m.update_view());
-    pages::live(
+    let github = state.auth.as_ref().map(|a| a.view());
+    pages::live(&pages::Live {
         csrf,
-        view.as_ref(),
-        runners.as_deref(),
-        persistent.as_ref(),
-        watch.as_ref(),
-        update.as_ref(),
-    )
+        repos: view.as_ref(),
+        runners: runners.as_deref(),
+        persistent: persistent.as_ref(),
+        watch: watch.as_ref(),
+        update: update.as_ref(),
+        github: github.as_ref(),
+        suggested_name: &suggested_app_name(),
+    })
 }
 
 async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
@@ -519,8 +544,15 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Response {
             if *closing.borrow() {
                 return None;
             }
-            let now = tokio::select! {
-                v = manager.wait_version(seen, keepalive) => v,
+            let auth_change = async {
+                match &state.auth {
+                    Some(a) => a.changed().notified().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let (now, from_auth) = tokio::select! {
+                v = manager.wait_version(seen, keepalive) => (v, false),
+                _ = auth_change => (seen, true),
                 _ = closing.changed() => return None,
             };
             // The session may have ended (sign-out, time): the stream ends with it.
@@ -530,7 +562,7 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Response {
             if !alive || manager.is_closing() {
                 return None;
             }
-            let event = if now != seen {
+            let event = if now != seen || from_auth {
                 Event::default().event("changed").data("1")
             } else {
                 Event::default().comment("keepalive")
@@ -542,6 +574,216 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Response {
         },
     );
     Sse::new(stream).into_response()
+}
+
+// ------------------------------------------------------------------ GitHub connection
+
+fn no_auth() -> Response {
+    (
+        StatusCode::CONFLICT,
+        pages::message(
+            "Not available",
+            "GitHub is not connected through the UI here.",
+        ),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct AppForm {
+    csrf: String,
+    name: String,
+    #[serde(default)]
+    org: String,
+}
+
+/// Builds the manifest and shows the page that posts it to GitHub.
+async fn github_app_new(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<AppForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let Some(auth) = &state.auth else {
+        return no_auth();
+    };
+    match auth.manifest_form(&form.name, Some(&form.org)) {
+        Ok(f) => {
+            let mut resp = pages::github_app_form(&f).into_response();
+            // This one page may post a form to GitHub's web address, and nowhere else.
+            let policy = CSP.replace(
+                "form-action 'self'",
+                &format!("form-action 'self' {}", auth.web_origin()),
+            );
+            if let Ok(v) = HeaderValue::from_str(&policy) {
+                resp.headers_mut().insert(CONTENT_SECURITY_POLICY, v);
+            }
+            resp
+        }
+        Err(e) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            pages::message("Cannot create the App", &e.to_string()),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct Return {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+/// GitHub sends the browser back after the App was created. The `state` made by this Ruche is the
+/// proof; no session cookie is needed (it is not sent on a cross-site return).
+async fn github_app_callback(
+    State(state): State<Shared>,
+    axum::extract::Query(q): axum::extract::Query<Return>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return no_auth();
+    };
+    let (Some(code), Some(st)) = (q.code, q.state) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            pages::github_return(
+                "GitHub App",
+                "GitHub did not send what was expected.",
+                false,
+            ),
+        )
+            .into_response();
+    };
+    match auth.finish_manifest(&code, &st).await {
+        Ok(()) => pages::github_return(
+            "GitHub App created",
+            "The App exists. Go back to the dashboard and press Connect GitHub.",
+            true,
+        )
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            pages::github_return("GitHub App", &e.to_string(), false),
+        )
+            .into_response(),
+    }
+}
+
+/// Sends the administrator's browser to GitHub to sign in.
+async fn github_connect(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<RefreshForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let Some(auth) = &state.auth else {
+        return no_auth();
+    };
+    match auth.authorize_url() {
+        Ok(url) => Redirect::to(&url).into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            pages::message("Cannot connect", &e.to_string()),
+        )
+            .into_response(),
+    }
+}
+
+/// GitHub sends the browser back after the sign-in.
+async fn github_callback(
+    State(state): State<Shared>,
+    axum::extract::Query(q): axum::extract::Query<Return>,
+) -> Response {
+    let Some(auth) = &state.auth else {
+        return no_auth();
+    };
+    if let Some(e) = q.error {
+        // The user said no on GitHub's page (or GitHub refused): a short code, never more.
+        let code: String = e
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(40)
+            .collect();
+        return pages::github_return(
+            "GitHub",
+            &format!("GitHub did not connect ({code})."),
+            false,
+        )
+        .into_response();
+    }
+    let (Some(code), Some(st)) = (q.code, q.state) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            pages::github_return("GitHub", "GitHub did not send what was expected.", false),
+        )
+            .into_response();
+    };
+    match auth.finish_authorize(&code, &st).await {
+        Ok(()) => {
+            // The repository list belongs to the previous credential: ask again.
+            if let Some(cache) = &state.repos {
+                cache.refresh().await;
+            }
+            pages::github_return(
+                "GitHub connected",
+                "GitHub is connected. Go back to the dashboard.",
+                true,
+            )
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            pages::github_return("GitHub", &e.to_string(), false),
+        )
+            .into_response(),
+    }
+}
+
+async fn github_disconnect(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<RefreshForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let Some(auth) = &state.auth else {
+        return no_auth();
+    };
+    match auth.disconnect().await {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            pages::message("Cannot disconnect", &e.to_string()),
+        )
+            .into_response(),
+    }
+}
+
+async fn github_app_forget(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<RefreshForm>,
+) -> Response {
+    if let Err(resp) = authorize(&state, &headers, &form.csrf) {
+        return *resp;
+    }
+    let Some(auth) = &state.auth else {
+        return no_auth();
+    };
+    match auth.forget_app().await {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            pages::message("Cannot forget the App", &e.to_string()),
+        )
+            .into_response(),
+    }
 }
 
 /// Counts for monitoring (read only, same session as the pages).
@@ -580,6 +822,13 @@ async fn status_json(State(state): State<Shared>, headers: HeaderMap) -> Respons
         body.to_string(),
     )
         .into_response()
+}
+
+/// A name for the App that is unlikely to be taken (GitHub App names are global).
+fn suggested_app_name() -> String {
+    let mut b = [0u8; 2];
+    let _ = getrandom::fill(&mut b);
+    format!("Ruche {:02x}{:02x}", b[0], b[1])
 }
 
 #[derive(Deserialize)]

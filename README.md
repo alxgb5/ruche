@@ -23,8 +23,11 @@ new repositories without copying registration tokens by hand.
 label or limit in the source code). Copy `.env.example` to `.env` for local use, or set the
 variables in your service manager. Variables are documented in `.env.example`.
 
-Secrets (GitHub tokens, UI password) are **never** committed, logged or written to disk by Ruche.
-Provide them through your secret store or the environment of the process.
+Secrets (GitHub tokens, UI password) are **never** committed, logged or written to disk in clear by
+Ruche. Provide them through your secret store or the environment of the process. The one exception
+is the GitHub connection made from the web UI (`RUCHE_GITHUB_AUTH=app`, see
+`docs/github-connection.md`): what it produces is kept only in an encrypted store in the data
+directory.
 
 ## Usage (milestone M4a)
 

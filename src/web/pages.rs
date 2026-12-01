@@ -1,6 +1,7 @@
 //! Server-rendered pages. maud escapes every value by default.
 
 use crate::config::Mode;
+use crate::ghauth;
 use crate::github::Repo;
 use crate::repos::View;
 use crate::runners::{
@@ -89,15 +90,33 @@ pub fn dashboard(csrf: &str, mode: Mode, refresh: Option<Duration>, live_part: M
 }
 
 /// What changes while Ruche runs: memory notice, the runner(s), the repositories.
-pub fn live(
-    csrf: &str,
-    repos: Option<&View>,
-    runners: Option<&[RepoView]>,
-    persistent: Option<&PersistentView>,
-    watch: Option<&WatchView>,
-    update: Option<&UpdateView>,
-) -> Markup {
+pub struct Live<'a> {
+    pub csrf: &'a str,
+    pub repos: Option<&'a View>,
+    pub runners: Option<&'a [RepoView]>,
+    pub persistent: Option<&'a PersistentView>,
+    pub watch: Option<&'a WatchView>,
+    pub update: Option<&'a UpdateView>,
+    pub github: Option<&'a ghauth::View>,
+    /// Name suggested for a new GitHub App.
+    pub suggested_name: &'a str,
+}
+
+pub fn live(d: &Live<'_>) -> Markup {
+    let Live {
+        csrf,
+        repos,
+        runners,
+        persistent,
+        watch,
+        update,
+        github,
+        suggested_name,
+    } = *d;
     html! {
+        @if let Some(g) = github {
+            (github_section(csrf, g, suggested_name))
+        }
         @if let Some(w) = watch.filter(|w| w.paused) {
             p class="notice" role="alert" {
                 "Jobs are paused: low free memory"
@@ -117,6 +136,97 @@ pub fn live(
         }
         (repo_section(csrf, repos, runners, persistent.is_some()))
     }
+}
+
+/// The GitHub connection made from the UI: create the App, sign in, install it, disconnect.
+fn github_section(csrf: &str, g: &ghauth::View, suggested_name: &str) -> Markup {
+    html! {
+        section {
+            h2 { "GitHub" }
+            @if let Some(error) = &g.error {
+                p class="notice" role="alert" { (error) }
+            }
+            @if g.app_slug.is_none() {
+                p { "Ruche talks to GitHub through a GitHub App of your own. Create it here (GitHub asks you to confirm; nothing is created before you do)." }
+                form method="post" action="/github/app/new" {
+                    input type="hidden" name="csrf" value=(csrf);
+                    label for="app-name" { "App name" }
+                    input id="app-name" name="name" type="text" value=(suggested_name) maxlength="34" required;
+                    label for="app-org" { "Organization (empty for your personal account)" }
+                    input id="app-org" name="org" type="text" maxlength="64" autocomplete="off";
+                    button type="submit" { "Create my GitHub App" }
+                }
+            } @else if !g.connected {
+                p {
+                    "App " b { (g.app_slug.as_deref().unwrap_or("")) } ". "
+                    @if g.app_from_env { "Set by the environment. " }
+                    "Not connected."
+                }
+                form method="post" action="/github/connect" {
+                    input type="hidden" name="csrf" value=(csrf);
+                    button type="submit" { "Connect GitHub" }
+                }
+            } @else {
+                p {
+                    "Connected"
+                    @if let Some(login) = &g.login { " as " b { (login) } }
+                    " through the App " b { (g.app_slug.as_deref().unwrap_or("")) } "."
+                }
+                form method="post" action="/github/disconnect" {
+                    input type="hidden" name="csrf" value=(csrf);
+                    button type="submit" { "Disconnect GitHub" }
+                }
+            }
+            @if g.app_slug.is_some() {
+                p class="muted" {
+                    @if let Some(url) = &g.install_url { a href=(url) { "Choose the repositories the App can reach" } " " }
+                    @if let Some(url) = &g.app_url { a href=(url) { "App settings on GitHub" } }
+                }
+                @if !g.app_from_env {
+                    form method="post" action="/github/app/forget" {
+                        input type="hidden" name="csrf" value=(csrf);
+                        button type="submit" class="small" { "Forget this App" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The page that posts the manifest to GitHub (a button the administrator presses).
+pub fn github_app_form(form: &ghauth::ManifestForm) -> Markup {
+    layout(
+        "Create the GitHub App",
+        None,
+        false,
+        html! {
+            header { h1 { "Create the GitHub App" } a href="/" { "Back" } }
+            main {
+                p { "GitHub will show a page to confirm the name and create the App. It gets only these repository permissions: Metadata (read), Actions (read), Administration (read and write). No webhook." }
+                form method="post" action=(form.action) {
+                    input type="hidden" name="manifest" value=(form.manifest);
+                    button type="submit" { "Continue to GitHub" }
+                }
+            }
+        },
+    )
+}
+
+/// What the administrator sees after GitHub sent the browser back: the result, and a link (the
+/// next page is reached from this one, so the session cookie is sent again).
+pub fn github_return(title: &str, text: &str, ok: bool) -> Markup {
+    layout(
+        title,
+        None,
+        false,
+        html! {
+            main class="narrow" {
+                h1 { (title) }
+                p class={@if ok { "muted" } @else { "notice" }} role=[(!ok).then_some("alert")] { (text) }
+                p { a href="/" { "Back to the dashboard" } }
+            }
+        },
+    )
 }
 
 /// Links to the output of a slot and the restart button.
