@@ -60,6 +60,143 @@ impl Drop for TempDir {
     }
 }
 
+/// What the mock server saw of a request.
+#[derive(Clone, Debug)]
+pub struct Recorded {
+    pub request_line: String,
+    /// Header names in lower case.
+    pub headers: std::collections::HashMap<String, String>,
+}
+
+/// An answer the mock server sends.
+pub struct MockResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub delay: std::time::Duration,
+}
+
+impl MockResponse {
+    pub fn json(status: u16, body: &str) -> MockResponse {
+        MockResponse {
+            status,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body: body.to_string(),
+            delay: std::time::Duration::ZERO,
+        }
+    }
+    pub fn header(mut self, name: &str, value: &str) -> MockResponse {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+    pub fn delayed(mut self, delay: std::time::Duration) -> MockResponse {
+        self.delay = delay;
+        self
+    }
+}
+
+/// A tiny HTTP server on an ephemeral loopback port, for client tests. One request per connection.
+pub struct MockServer {
+    pub addr: std::net::SocketAddr,
+    pub requests: std::sync::Arc<std::sync::Mutex<Vec<Recorded>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MockServer {
+    pub async fn start(
+        handler: impl Fn(&Recorded) -> MockResponse + Send + Sync + 'static,
+    ) -> MockServer {
+        MockServer::start_with_url(move |_| handler).await
+    }
+
+    /// Like `start`, for a handler that needs the address of its own server (links to itself).
+    pub async fn start_with_url<H>(make: impl FnOnce(String) -> H) -> MockServer
+    where
+        H: Fn(&Recorded) -> MockResponse + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("mock address");
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler = std::sync::Arc::new(make(format!("http://{addr}")));
+        let seen = requests.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let handler = handler.clone();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let mut lines = text.split("\r\n");
+                    let request_line = lines.next().unwrap_or("").to_string();
+                    let mut headers = std::collections::HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let recorded = Recorded {
+                        request_line,
+                        headers,
+                    };
+                    seen.lock().unwrap().push(recorded.clone());
+                    let resp = handler(&recorded);
+                    if !resp.delay.is_zero() {
+                        tokio::time::sleep(resp.delay).await;
+                    }
+                    let mut out = format!("HTTP/1.1 {} Mock\r\n", resp.status);
+                    for (k, v) in &resp.headers {
+                        out.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    out.push_str(&format!(
+                        "content-length: {}\r\nconnection: close\r\n\r\n{}",
+                        resp.body.len(),
+                        resp.body
+                    ));
+                    let _ = stream.write_all(out.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        MockServer {
+            addr,
+            requests,
+            task,
+        }
+    }
+
+    /// Base address of the server.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    pub fn recorded(&self) -> Vec<Recorded> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[test]
 fn temp_dir_is_removed_on_drop() {
     let kept;

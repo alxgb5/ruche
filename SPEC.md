@@ -1,6 +1,6 @@
 # Ruche specification
 
-Status: M0 approved. M1 (skeleton, configuration, minimal web server) is implemented; everything else described here is not yet.
+Status: M0 and M1 approved and merged. M2 (GitHub client and repository list) is implemented; everything after it described here is not yet.
 
 Ruche is one small Rust binary that supervises **self-hosted GitHub Actions runners**. It keeps the
 official runner binary, registers runners through the GitHub API, runs each runner in a
@@ -283,11 +283,12 @@ next runner start, a running job is never interrupted.
 
 | Variable | Required when | Meaning |
 |---|---|---|
-| `RUCHE_GITHUB_API_URL` | `jit`, UI repo list, token registration | API base URL (change for GitHub Enterprise). |
+| `RUCHE_GITHUB_API_URL` | `jit`, UI repo list, token registration | API base URL (change for GitHub Enterprise). Must be `https`; `http` is only accepted for a loopback address (the token is sent there). |
 | `RUCHE_GITHUB_WEB_URL` | token registration | Web base URL used for `config.sh --url`. |
 | `RUCHE_GITHUB_API_VERSION` | any API use | Value of the `X-GitHub-Api-Version` header. |
 | `RUCHE_GITHUB_TOKEN` or `RUCHE_GITHUB_TOKEN_FILE` | any API use | Fine-grained token (one of the two, secret). |
 | `RUCHE_GITHUB_HTTP_TIMEOUT_SECS` | any API use | Per-request timeout. |
+| `RUCHE_GITHUB_REPO_LIST_TTL_SECS` | any API use | How long the repository list is served from memory before GitHub is asked again. |
 | `RUCHE_GITHUB_REPOS` | optional | `owner/name` list seeded into `state.json` at start. |
 | `RUCHE_GITHUB_RUNNER_GROUP_ID` | `jit` | Runner group id required by the JIT endpoint. |
 | `RUCHE_POLL_INTERVAL_SECS` | `jit` | Queued-jobs polling period. |
@@ -341,7 +342,9 @@ next runner start, a running job is never interrupted.
 
 | Variable | Meaning |
 |---|---|
-| `RUCHE_TEST_GITHUB_TOKEN` | Token for the opt-in real-API tests, from the secret store, never committed. |
+| `RUCHE_TEST_GITHUB_API_URL`, `RUCHE_TEST_GITHUB_API_VERSION` | API address and version for the opt-in real-API tests. |
+| `RUCHE_TEST_GITHUB_TOKEN_READ` | Read-only token for the opt-in real-API tests (M2), from the secret store, never committed. |
+| `RUCHE_TEST_GITHUB_TOKEN_SANDBOX` | Token limited to the throwaway test repository (M3), same rules. |
 | `RUCHE_TEST_GITHUB_REPO` | `owner/name` of a throwaway repository for those tests. |
 
 ## 7. Web UI and HTTP routes
@@ -375,7 +378,8 @@ Auth and CSRF:
 | `GET /health` | Liveness, no detail: `ok`. |
 | `GET /login`, `POST /login`, `POST /logout` | Login form, session start, session end. |
 | `GET /` | Dashboard: your repositories (connected or not), slot states, memory. First paint without JS. |
-| `GET /repos` | Fragment: repository list from GitHub (cached, conditional requests), with *Connect* / *Disconnect*. |
+| `POST /repos/refresh` | M2. Asks GitHub for the repository list again now (CSRF token needed), then redirects to `/`. |
+| `GET /repos` | Fragment (M3): repository list with *Connect* / *Disconnect*. In M2 the list is part of `GET /`. |
 | `POST /repos/{owner}/{name}/connect` | Connect a repository (section 4.3). Returns the updated row. |
 | `POST /repos/{owner}/{name}/disconnect` | Disconnect and clean GitHub and disk. Returns the updated row. |
 | `GET /slots` | Fragment: slots with state (`starting`, `idle`, `busy`, `paused`, `stopping`, `failed`), start time, restart count, last exit code. |
@@ -452,7 +456,7 @@ default labels are added, and the behaviour of repositories that belong to an or
   (snapshot), watchdog state machine (fake meminfo values), backoff, checksum verification, CSRF
   and auth, route handlers.
 - GitHub client tests run against a local mock server on an ephemeral port. Real-API tests are
-  `#[ignore]`d, need `RUCHE_TEST_GITHUB_TOKEN` (obtained through the secret store, never in a chat
+  `#[ignore]`d, need `RUCHE_TEST_GITHUB_TOKEN_READ` (obtained through the secret store, never in a chat
   or a file) and the maintainer's approval before running against any repository.
 - Memory budget test (`scripts/check-rss.sh`): start the release binary with the UI on, do a login,
   read `VmRSS`, fail above the budget of section 0. It also times the first page, stops the process
