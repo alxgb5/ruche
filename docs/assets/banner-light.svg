@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" role="img" aria-label="Ruche. Supervise your self-hosted GitHub Actions runners.">
+  <rect width="1280" height="320" fill="#f7f5ef"/>
+  <path fill="#f7c948" d="M0 0h14v320H0z"/>
+  <g transform="translate(100 80)"><path fill="#24262b" d="M64 4 121.98 37v58L64 128 6.02 95V37L64 4Z"/><path fill="#f7c948" d="M64 26 96 44.5v37L64 100 32 81.5v-37L64 26Z"/><path fill="#24262b" d="M64 42 82 52.4v19.2L64 82 46 71.6V52.4L64 42Z"/></g>
+  <text x="270" y="137" fill="#24262b" font-family="Arial,sans-serif" font-size="72" font-weight="700">Ruche</text>
+  <text x="274" y="195" fill="#5f636b" font-family="Arial,sans-serif" font-size="25">Supervise your self-hosted GitHub Actions runners</text>
+  <path stroke="#d5d0c3" stroke-width="2" d="M274 232h860"/>
+  <path fill="#f7c948" d="m1120 218 24 14-24 14z"/>
+</svg>

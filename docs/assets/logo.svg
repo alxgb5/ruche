@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Ruche hexagon mark">
+  <path fill="currentColor" d="M32 4 57.98 19v26L32 60 6.02 45V19L32 4Z"/>
+  <path fill="#fff" d="M32 14 48 23.25v17.5L32 50l-16-9.25v-17.5L32 14Z" opacity=".96"/>
+  <path fill="currentColor" d="M32 22 41 27.2v9.6L32 42l-9-5.2v-9.6L32 22Z"/>
+</svg>
