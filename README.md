@@ -1,3 +1,17 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <img alt="Ruche: supervise your self-hosted GitHub Actions runners" src="docs/assets/banner-light.svg" width="100%">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <img alt="Rust 1.88 or newer" src="https://img.shields.io/badge/rust-1.88%2B-orange.svg">
+  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-linux-lightgrey.svg">
+  <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-yellow.svg">
+</p>
+
 # Ruche
 
 Ruche is a small, fast supervisor, written in Rust, for **self-hosted GitHub Actions runners**.
@@ -6,8 +20,21 @@ API, runs each job in a sandbox, keeps them alive, limits what they use, and off
 to see and drive it all. It keeps the **official runner** (it never reimplements it) and idles at a
 few megabytes of memory.
 
-> Status: pre-release, nothing published yet. It is built and reviewed milestone by milestone
-> (`SPEC.md` §11). Read "What is and is not proven" below before you rely on it.
+> **Status: pre-release.** Nothing is published, no release exists yet, and there is no continuous
+> integration yet (the local gate `scripts/check.sh` is run before every merge). It is built and
+> reviewed milestone by milestone (`SPEC.md` §11). Read "What is and is not proven" below before you
+> rely on it.
+
+## Why Ruche
+
+GitHub-hosted runners are convenient and metered; the official self-hosted runner is free to run on
+your own machine, but you then register it, keep it alive, isolate it, limit it and update it
+yourself. Ruche does that housekeeping for **one Linux host, as a normal user, with no root, no
+Docker and no systemd user session required**, in one binary of about 4 MB that uses about 5 MB of
+memory at idle.
+
+It is not a fleet manager: if you run Kubernetes, a controller made for it fits better. Ruche targets
+the person with one machine (a home server, a small VPS) who wants disposable, sandboxed runners.
 
 ## What it does
 
@@ -24,6 +51,19 @@ few megabytes of memory.
   (`docs/github-connection.md`), or give a fine-grained token.
 - **Runner updates** (opt-in): newer official releases are checked against the SHA-256 in the release
   notes and installed.
+
+## How it works
+
+```mermaid
+flowchart LR
+  admin(["Your browser"]) -->|HTTP| ruche["ruche: one process"]
+  ruche -->|HTTPS| gh[("GitHub")]
+  ruche -->|"bwrap, pasta"| runner["official runner and its jobs"]
+  runner -->|HTTPS| gh
+```
+
+The four diagrams of `docs/architecture.md` (overview, connecting GitHub, the life of a disposable
+runner, the sandbox) show the rest.
 
 ## What you need
 
@@ -129,6 +169,23 @@ is in `SPEC.md` §8 and `docs/security-review.md`. Known limits, stated rather t
 `docs/acceptance.md` lists each acceptance criterion with the test or run that shows it and what was
 not shown (for example: the GitHub App flow has been exercised against a mock, not yet against the
 real GitHub; the Docker files have not been run). Please read it before trusting a claim.
+
+## Roadmap
+
+Done (milestones M0 to M5, see `SPEC.md` §11): specification, configuration and checks, repository
+list, connect and disconnect with just-in-time runners, supervision (limits, memory guard, reload,
+start-up self-test, `persistent` mode), live UI, runner updater, GitHub App connection, settings and
+first setup, redesign, documentation.
+
+Before a first release (not scheduled, not promised): a real run of the GitHub App flow, a run of the
+Docker files, a full scenario with real `bwrap` and `pasta` on a second host, a dependency scan, and
+continuous integration. Ideas not planned: opening a pull request that adds the workflow to a
+repository, scaling from webhooks, organization-level runners.
+
+## Contributing
+
+Issues and pull requests are welcome: see `CONTRIBUTING.md` (how to build, the gate, the rules),
+`CODE_OF_CONDUCT.md`, and `SECURITY.md` for vulnerabilities (please report those privately).
 
 ## Developing
 
