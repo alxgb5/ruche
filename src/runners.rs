@@ -697,6 +697,17 @@ impl Manager {
         }
     }
 
+    /// Processes of the slots that are not being stopped: the memory guard pauses jobs of these
+    /// only (pausing a job of a slot that was just resumed to stop would delay its stop).
+    fn guarded_slot_pids(&self) -> Vec<u32> {
+        lock(&self.inner)
+            .slots
+            .values()
+            .filter(|s| s.phase != Phase::Stopping)
+            .filter_map(|s| s.pid)
+            .collect()
+    }
+
     fn slot_pids(&self) -> Vec<u32> {
         lock(&self.inner)
             .slots
@@ -736,7 +747,7 @@ impl Manager {
             return;
         };
         let slots = self.slot_pids();
-        let targets = procfs::worker_targets(snapshot, &slots, worker);
+        let targets = procfs::worker_targets(snapshot, &self.guarded_slot_pids(), worker);
         let mut w = lock(&self.watch);
         w.available_mb = Some(available_mb);
         let Some(dog) = w.dog.as_mut() else {
