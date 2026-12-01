@@ -143,6 +143,7 @@ pub struct Ui {
     pub login_max_failures: u32,
     pub login_lock: Duration,
     pub sse_keepalive: Duration,
+    pub sse_max_streams: usize,
     pub log_buffer_lines: usize,
 }
 
@@ -937,6 +938,9 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
         .and_then(|n| u32::try_from(n).ok());
     let login_lock = r.seconds(vars::UI_LOGIN_LOCK_SECS, Need::When(true, why));
     let sse_keepalive = r.seconds(vars::UI_SSE_KEEPALIVE_SECS, Need::When(true, why));
+    let sse_max_streams = r
+        .uint(vars::UI_SSE_MAX_STREAMS, Need::When(true, why), 1)
+        .and_then(|n| usize::try_from(n).ok());
     let log_buffer_lines = r
         .uint(vars::LOG_BUFFER_LINES, Need::When(true, why), 1)
         .and_then(|n| usize::try_from(n).ok());
@@ -952,6 +956,7 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
         login_max_failures: login_max_failures?,
         login_lock: login_lock?,
         sse_keepalive: sse_keepalive?,
+        sse_max_streams: sse_max_streams?,
         log_buffer_lines: log_buffer_lines?,
     })
 }

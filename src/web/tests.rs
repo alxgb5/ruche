@@ -15,6 +15,8 @@ fn settings() -> Settings {
         login_max_failures: 3,
         login_lock: Duration::from_secs(60),
         refresh: None,
+        sse_keepalive: Duration::from_millis(200),
+        sse_max_streams: 2,
         mode: Mode::Jit,
     }
 }
@@ -35,6 +37,7 @@ struct Req {
     body: String,
     peer: SocketAddr,
     forwarded_for: Vec<String>,
+    extra: Vec<(&'static str, String)>,
 }
 
 impl Req {
@@ -47,6 +50,7 @@ impl Req {
             body: String::new(),
             peer: addr(1),
             forwarded_for: Vec::new(),
+            extra: Vec::new(),
         }
     }
     fn post(uri: &'static str, body: &str) -> Req {
@@ -58,6 +62,7 @@ impl Req {
             body: body.to_string(),
             peer: addr(1),
             forwarded_for: Vec::new(),
+            extra: Vec::new(),
         }
     }
     fn cookie(mut self, c: &str) -> Req {
@@ -66,6 +71,10 @@ impl Req {
     }
     fn origin(mut self, o: Option<&str>) -> Req {
         self.origin = o.map(String::from);
+        self
+    }
+    fn header(mut self, name: &'static str, value: &str) -> Req {
+        self.extra.push((name, value.to_string()));
         self
     }
     fn forwarded(mut self, value: &str) -> Req {
@@ -90,6 +99,9 @@ impl Req {
         }
         for f in self.forwarded_for {
             b = b.header("x-forwarded-for", f);
+        }
+        for (name, value) in self.extra {
+            b = b.header(name, value);
         }
         let mut req = b.body(Body::from(self.body)).unwrap();
         req.extensions_mut().insert(ConnectInfo(self.peer));
@@ -135,7 +147,7 @@ async fn health_is_public_and_carries_security_headers() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(header(&resp, "content-security-policy"), Some(CSP));
     assert_eq!(header(&resp, "x-content-type-options"), Some("nosniff"));
-    assert_eq!(header(&resp, "referrer-policy"), Some("no-referrer"));
+    assert_eq!(header(&resp, "referrer-policy"), Some("same-origin"));
     assert_eq!(header(&resp, "cache-control"), Some("no-store"));
     assert_eq!(text(resp).await, "ok");
 }
@@ -259,6 +271,53 @@ async fn state_changing_requests_need_a_matching_origin() {
         assert!(header(&resp, "set-cookie").is_none());
         assert!(header(&resp, "content-security-policy").is_some());
     }
+}
+
+#[tokio::test]
+async fn a_browser_that_sends_origin_null_is_accepted_only_when_it_says_the_request_is_from_this_site()
+ {
+    // What a browser sends with a form post when the referrer policy hides the referrer.
+    let app = app_with(settings());
+    let body = "password=correct+horse";
+    let ok = send(
+        &app,
+        Req::post("/login", body)
+            .origin(Some("null"))
+            .header("sec-fetch-site", "same-origin"),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+    for (origin, site) in [
+        (Some("null"), None),
+        (Some("null"), Some("cross-site")),
+        (Some("null"), Some("same-site")),
+        (None, Some("cross-site")),
+        // An explicit foreign Origin wins over the header.
+        (Some("http://evil.test"), Some("same-origin")),
+    ] {
+        let mut req = Req::post("/login", body).origin(origin);
+        if let Some(site) = site {
+            req = req.header("sec-fetch-site", site);
+        }
+        let resp = send(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{origin:?} {site:?}");
+    }
+    // No Origin at all but the browser says same-origin: accepted.
+    let resp = send(
+        &app,
+        Req::post("/login", body)
+            .origin(None)
+            .header("sec-fetch-site", "same-origin"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn the_referrer_policy_lets_the_browser_send_its_origin_to_this_site_only() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::get("/health")).await;
+    assert_eq!(header(&resp, "referrer-policy"), Some("same-origin"));
 }
 
 #[tokio::test]
@@ -745,6 +804,246 @@ mod runner_routes {
 
     async fn dashboard(e: &Env, cookie: &str) -> String {
         text(send(&e.app, Req::get("/").cookie(cookie)).await).await
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_loads_its_own_scripts_and_no_inline_script() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let html = dashboard(&e, &cookie).await;
+        assert!(
+            html.contains("src=\"/static/htmx.min.js\"") && html.contains("src=\"/static/app.js\"")
+        );
+        assert!(html.contains("hx-get=\"/live\"") && html.contains("ruche:changed from:body"));
+        assert!(html.contains("name=\"htmx-config\"") && html.contains("allowEval&quot;:false"));
+        let inline = html
+            .match_indices("<script")
+            .any(|(i, _)| !html[i..].starts_with("<script src="));
+        assert!(!inline, "no inline script (the policy forbids it)");
+        for (path, start) in [
+            ("/static/htmx.min.js", "var htmx="),
+            ("/static/app.js", "// Live"),
+        ] {
+            let resp = send(&e.app, Req::get(path)).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(
+                header(&resp, "content-type")
+                    .unwrap()
+                    .starts_with("text/javascript")
+            );
+            assert!(text(resp).await.starts_with(start), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn fragments_answer_401_without_a_session_and_never_the_login_page() {
+        let e = env(None).await;
+        for uri in ["/live", "/events", "/slots/x/logs", "/api/v1/status"] {
+            let resp = send(&e.app, Req::get(uri)).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert!(!text(resp).await.contains("<form"), "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_live_part_follows_the_state() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let before = text(send(&e.app, Req::get("/live").cookie(&cookie)).await).await;
+        assert!(
+            before.contains("/repos/o/r/connect") && !before.contains("<html"),
+            "a fragment"
+        );
+        let csrf = csrf_in(&before);
+        e.manager.connect("o/r").await.unwrap();
+        let after = text(send(&e.app, Req::get("/live").cookie(&cookie)).await).await;
+        assert!(after.contains("connected, no runner yet"), "{after}");
+        assert_eq!(csrf_in(&after), csrf);
+    }
+
+    #[tokio::test]
+    async fn status_is_json_with_counts_and_no_secret() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        dashboard(&e, &cookie).await; // loads the repository list
+        e.manager.connect("o/r").await.unwrap();
+        let resp = send(&e.app, Req::get("/api/v1/status").cookie(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            header(&resp, "content-type")
+                .unwrap()
+                .starts_with("application/json")
+        );
+        let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert_eq!(v["mode"], "jit");
+        assert_eq!(v["runners"]["repositories"], 1);
+        assert_eq!(v["runners"]["busy"], 0);
+        assert!(v["version"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_log_panel_of_a_runner_that_ended_says_so_and_stops_asking() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let mut req = Req::get("/slots/gone/logs").cookie(&cookie);
+        req = req.header("hx-request", "true");
+        let resp = send(&e.app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = text(resp).await;
+        assert!(
+            html.contains("has ended") && !html.contains("hx-get"),
+            "{html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_and_logs_of_an_unknown_runner_are_404_and_restart_needs_the_token() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let csrf = csrf_in(&dashboard(&e, &cookie).await);
+        let resp = send(&e.app, Req::get("/slots/nope/logs").cookie(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = send(
+            &e.app,
+            Req::post("/slots/nope/restart", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let resp = send(
+            &e.app,
+            Req::post("/slots/nope/restart", "csrf=wrong").cookie(&cookie),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = send(&e.app, Req::post("/slots/nope/restart", "csrf=x")).await;
+        assert!(resp.status().is_redirection(), "no session: the login page");
+    }
+
+    #[tokio::test]
+    async fn the_event_stream_announces_a_change_then_a_heartbeat() {
+        use futures_util::StreamExt;
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        dashboard(&e, &cookie).await; // loads the repository list
+        let resp = send(&e.app, Req::get("/events").cookie(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            header(&resp, "content-type")
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        let mut body = resp.into_body().into_data_stream();
+        e.manager.connect("o/r").await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("an event")
+            .unwrap()
+            .unwrap();
+        let first = String::from_utf8_lossy(&first).to_string();
+        assert!(first.contains("event: changed"), "{first}");
+        let next = tokio::time::timeout(Duration::from_secs(5), body.next())
+            .await
+            .expect("a heartbeat")
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&next).contains("keepalive"));
+    }
+
+    #[tokio::test]
+    async fn the_number_of_live_streams_is_limited_and_a_slot_is_freed_when_one_ends() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let a = send(&e.app, Req::get("/events").cookie(&cookie)).await;
+        let b = send(&e.app, Req::get("/events").cookie(&cookie)).await;
+        assert_eq!((a.status(), b.status()), (StatusCode::OK, StatusCode::OK));
+        let c = send(&e.app, Req::get("/events").cookie(&cookie)).await;
+        assert_eq!(c.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(a);
+        let d = send(&e.app, Req::get("/events").cookie(&cookie)).await;
+        assert_eq!(
+            d.status(),
+            StatusCode::OK,
+            "the freed slot can be used again"
+        );
+        drop((b, d));
+    }
+
+    #[tokio::test]
+    async fn the_event_stream_ends_with_the_session() {
+        use futures_util::StreamExt;
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let csrf = csrf_in(&dashboard(&e, &cookie).await);
+        let resp = send(&e.app, Req::get("/events").cookie(&cookie)).await;
+        let mut body = resp.into_body().into_data_stream();
+        send(
+            &e.app,
+            Req::post("/logout", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        // The next wake (the heartbeat period) notices and closes the stream.
+        let end = tokio::time::timeout(Duration::from_secs(5), body.next()).await;
+        assert!(matches!(end, Ok(None)), "the stream ended: {end:?}");
+    }
+
+    #[tokio::test]
+    async fn a_live_stream_does_not_keep_the_server_from_stopping() {
+        use std::io::{Read, Write};
+        let e = env(None).await;
+        let state = AppState::new(settings(), None, Some(e.manager.clone()));
+        let listener = bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+        let local = listener.local_addr().unwrap();
+        // Sign in over the wire: this state has no session yet.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(listener, state, async {
+            let _ = rx.await;
+        }));
+        let client = tokio::task::spawn_blocking(move || {
+            let origin = format!("http://{local}");
+            let body = "password=correct+horse";
+            let mut s = std::net::TcpStream::connect(local).unwrap();
+            write!(
+                s,
+                "POST /login HTTP/1.1\r\nHost: {local}\r\nOrigin: {origin}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            let cookie = out
+                .lines()
+                .find(|l| l.to_lowercase().starts_with("set-cookie:"))
+                .unwrap()
+                .split(':')
+                .nth(1)
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .trim()
+                .to_string();
+            let mut stream = std::net::TcpStream::connect(local).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            write!(
+                stream,
+                "GET /events HTTP/1.1\r\nHost: {local}\r\nCookie: {cookie}\r\n\r\n"
+            )
+            .unwrap();
+            // The headers of the stream (read here: the server runs on the test thread).
+            let mut buf = [0u8; 256];
+            let n = stream.read(&mut buf).unwrap();
+            (stream, String::from_utf8_lossy(&buf[..n]).to_string())
+        });
+        let (_stream, first) = client.await.unwrap();
+        assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+        tx.send(()).unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(
+            stopped.is_ok(),
+            "the server stopped although a stream was open"
+        );
     }
 
     #[tokio::test]
