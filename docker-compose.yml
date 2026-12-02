@@ -55,6 +55,11 @@ services:
       RUCHE_POLL_INTERVAL_SECS: "20"
       RUCHE_IDLE_RUNNERS: "1"
       RUCHE_MAX_CONCURRENT_JOBS: "2"
+      # --- Memory guard: where the container shows its memory and how often it is read. The two
+      # thresholds themselves (pause jobs under, resume above) are set on the settings page; until then
+      # the guard is off.
+      RUCHE_PROC_DIR: /proc
+      RUCHE_WATCHDOG_INTERVAL_SECS: "5"
       # --- Sandbox (bubblewrap) and the network of the jobs
       RUCHE_SANDBOX: bwrap
       RUCHE_BWRAP_PATH: /usr/bin/bwrap
