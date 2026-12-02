@@ -121,6 +121,8 @@ pub struct Live<'a> {
     pub suggested_name: &'a str,
     /// The "Getting started" list (empty: nothing to show).
     pub getting_started: &'a [Step],
+    /// Why the runners are off (Ruche started without them), if they are.
+    pub runtime_problem: Option<&'a str>,
 }
 
 pub fn live(d: &Live<'_>) -> Markup {
@@ -134,8 +136,10 @@ pub fn live(d: &Live<'_>) -> Markup {
         github,
         suggested_name,
         getting_started,
+        runtime_problem,
     } = *d;
     html! {
+        @if let Some(problem) = runtime_problem { (runners_off_section(problem)) }
         (getting_started_section(getting_started))
         @if let Some(g) = github {
             (github_section(csrf, g, suggested_name))
@@ -158,6 +162,22 @@ pub fn live(d: &Live<'_>) -> Markup {
             }
         }
         (repo_section(csrf, repos, runners, persistent.is_some()))
+    }
+}
+
+/// Ruche started without its runners: the reason, as plain text, and what to do.
+fn runners_off_section(problem: &str) -> Markup {
+    html! {
+        section id="runners-off" {
+            h2 { "Runners are off" }
+            p class="notice" role="alert" {
+                "Ruche started, and this page works, but no runner can be started: the program that makes them could not be put in place or could not run in the sandbox. Nothing runs your jobs until this is fixed."
+            }
+            pre { (problem) }
+            p class="muted" {
+                "Fix the cause, then restart Ruche (in a container: restart it, or redeploy). The container notes in docs/docker.md list what a container must allow for the sandbox to work."
+            }
+        }
     }
 }
 

@@ -1725,6 +1725,83 @@ mod github_routes {
         assert!(html.contains("The App my-ruche exists."), "{html}");
     }
 
+    /// Ruche started without its runners (the first install or the sandbox self-test failed).
+    fn app_without_runners(problem: &str) -> Router {
+        let s = settings();
+        let admin = crate::admin::Admin::new(crate::admin::Settings {
+            env: s.password.clone(),
+            store: None,
+            iterations: None,
+            min_chars: None,
+        })
+        .unwrap();
+        router(AppState::with_parts(
+            s,
+            None,
+            None,
+            None,
+            None,
+            Parts {
+                admin,
+                store: None,
+                client: None,
+                token_from_env: true,
+                runtime_problem: Some(problem.to_string()),
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn when_the_runners_are_off_the_page_says_why_and_the_status_too() {
+        let app = app_without_runners(
+            "the sandbox self-test failed: <b>boom</b>\nCould not open /proc/x: Read-only file system",
+        );
+        let cookie = login(&app).await;
+        let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        assert!(html.contains("id=\"runners-off\"") && html.contains("Runners are off"));
+        // The reason is shown as plain text, escaped, with its lines.
+        assert!(html.contains("&lt;b&gt;boom&lt;/b&gt;") && !html.contains("<b>boom"));
+        assert!(html.contains("Read-only file system"));
+        assert!(html.contains("restart Ruche"));
+        // The list of first steps names it as the next thing to fix.
+        assert!(
+            html.contains("<b>The runner program</b>") && html.contains("class=\"current\""),
+            "{html}"
+        );
+        // The live fragment carries it too, and the status says it for a monitor.
+        let live = text(send(&app, Req::get("/live").cookie(&cookie)).await).await;
+        assert!(live.contains("Runners are off"));
+        let v: serde_json::Value = serde_json::from_str(
+            &text(send(&app, Req::get("/api/v1/status").cookie(&cookie)).await).await,
+        )
+        .unwrap();
+        assert!(
+            v["runtime_problem"]
+                .as_str()
+                .unwrap()
+                .contains("self-test failed")
+        );
+        assert!(v["runners"].is_null());
+        // The health check still answers: the page works.
+        assert_eq!(
+            send(&app, Req::get("/health")).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn with_runners_there_is_no_runners_off_box_and_no_problem_in_the_status() {
+        let app = app_with(settings());
+        let cookie = login(&app).await;
+        let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        assert!(!html.contains("Runners are off"));
+        let v: serde_json::Value = serde_json::from_str(
+            &text(send(&app, Req::get("/api/v1/status").cookie(&cookie)).await).await,
+        )
+        .unwrap();
+        assert!(v["runtime_problem"].is_null());
+    }
+
     #[test]
     fn what_the_steps_say_is_escaped_and_nothing_is_shown_without_steps() {
         use crate::onboarding::{State, Step};
@@ -1744,6 +1821,7 @@ mod github_routes {
                 github: None,
                 suggested_name: "n",
                 getting_started: steps,
+                runtime_problem: None,
             })
             .into_string()
         };
@@ -2112,6 +2190,7 @@ mod settings_routes {
                 store: Some(store.clone()),
                 client: Some(client.clone()),
                 token_from_env: false,
+                runtime_problem: None,
             },
         );
         (

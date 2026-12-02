@@ -120,6 +120,30 @@ grep -q 'sandbox self-test failed' "$work/err3" && grep -q 'No permissions to cr
   && echo "3. ... and says why" || bad "3. the reason is missing: $(head -c 300 "$work/err3")"
 [ -z "$(ls -A "$work/data2/selftest" 2>/dev/null)" ] && echo "3. ... without leaving its throwaway directory" || bad "3. throwaway directory left"
 
+# 3b. The same failure with a web page: Ruche keeps serving it, the runners off and the reason on the page.
+port3=$((20000 + RANDOM % 40000)); base3="http://127.0.0.1:$port3"
+env "${common[@]}" RUCHE_MODE=jit RUCHE_SANDBOX=bwrap RUCHE_BWRAP_PATH="$work/fake-bwrap" RUCHE_SANDBOX_NET=host \
+  RUCHE_SANDBOX_RO_BINDS="$work/runner" RUCHE_SANDBOX_PATH=/nowhere RUCHE_RUNNER_CHECK_ARGS=--version \
+  RUCHE_RUNNER_NAME_PREFIX=check- RUCHE_RUNNER_LABELS=self-hosted RUCHE_GITHUB_RUNNER_GROUP_ID=1 \
+  RUCHE_POLL_INTERVAL_SECS=5 RUCHE_IDLE_RUNNERS=0 RUCHE_MAX_CONCURRENT_JOBS=1 RUCHE_LOG_LEVEL=info \
+  RUCHE_DATA_DIR="$work/data3b" RUCHE_BIND_ADDR="127.0.0.1:$port3" RUCHE_UI_PASSWORD_FILE="$work/ui-password" \
+  RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60 \
+  RUCHE_UI_SSE_KEEPALIVE_SECS=1 RUCHE_UI_SSE_MAX_STREAMS=8 RUCHE_LOG_BUFFER_LINES=50 \
+  "$bin" run >"$work/out3b" 2>&1 &
+pid=$!
+for _ in $(seq 1 100); do curl -fsS -o /dev/null "$base3/health" 2>/dev/null && break; sleep 0.1; done
+if curl -fsS -o /dev/null "$base3/health" 2>/dev/null; then
+  cookie3=$(curl -fsS -o /dev/null -D - -H "Origin: $base3" --data-urlencode 'password=password-for-the-check' "$base3/login" \
+    | tr -d '\r' | awk -F': ' 'tolower($1)=="set-cookie"{split($2,a,";"); print a[1]}')
+  home3=$(curl -fsS -H "Cookie: $cookie3" "$base3/")
+  { echo "$home3" | grep -q 'Runners are off' && echo "$home3" | grep -q 'No permissions to create a new namespace'; } \
+    && echo "3. a sandbox that cannot start, with a web page: Ruche keeps running and the page says why" || bad "3. no reason on the page"
+else
+  bad "3. with a web page Ruche did not keep running: $(head -c 300 "$work/out3b")"
+fi
+kill -TERM "$pid" 2>/dev/null; c=0; wait "$pid" 2>/dev/null || c=$?; pid=""
+[ "$c" -eq 0 ] && echo "3. ... and it stops cleanly (exit code 0)" || bad "3. unclean stop ($c)"
+
 # 4. A read-only bind must not expose the token file or the data directory (a parent folder would).
 code=0
 env "${common[@]}" RUCHE_MODE=jit RUCHE_SANDBOX=bwrap RUCHE_BWRAP_PATH="$work/fake-bwrap" RUCHE_SANDBOX_NET=host \
@@ -263,13 +287,36 @@ first_env=(
   RUCHE_UI_SESSION_TTL_SECS=3600 RUCHE_UI_LOGIN_MAX_FAILURES=5 RUCHE_UI_LOGIN_LOCK_SECS=60
   RUCHE_UI_SSE_KEEPALIVE_SECS=1 RUCHE_UI_SSE_MAX_STREAMS=8 RUCHE_LOG_BUFFER_LINES=50
 )
-# 7a. A wrong hash: Ruche refuses to start, says why, installs nothing.
+# 7a. A wrong hash installs nothing and says why. Without a web page Ruche stops with the reason; with
+#     one it keeps serving it, with the runners off and the reason on the page (a container that exits
+#     restarts in a loop and shows nobody anything).
 printf '%s\n' "0000000000000000000000000000000000000000000000000000000000000000" > "$work/hash"
+noui7=()
+for kv in "${first_env[@]}"; do
+  case "$kv" in RUCHE_BIND_ADDR=*|RUCHE_UI_*|RUCHE_LOG_BUFFER_LINES=*) ;; *) noui7+=("$kv") ;; esac
+done
 code=0
-env "${first_env[@]}" timeout 20 "$bin" run >"$work/out7a" 2>&1 || code=$?
+env "${noui7[@]}" timeout 20 "$bin" run >"$work/out7a" 2>&1 || code=$?
 { [ "$code" -ne 0 ] && grep -q 'the first install failed' "$work/out7a" && grep -q 'SHA-256' "$work/out7a"; } \
-  && echo "7. a wrong hash stops Ruche with the reason" || bad "7. wrong hash: exit $code, $(head -c 300 "$work/out7a")"
-[ -z "$(ls -A "$work/fresh-runner")" ] && echo "7. ... and the runner directory is still empty" || bad "7. the runner directory is not empty after a refused install"
+  && echo "7. a wrong hash, without a web page: Ruche stops with the reason" || bad "7. wrong hash: exit $code, $(head -c 300 "$work/out7a")"
+env "${first_env[@]}" "$bin" run >"$work/out7a2" 2>&1 &
+pid=$!
+for _ in $(seq 1 100); do curl -fsS -o /dev/null "http://127.0.0.1:$port7/health" 2>/dev/null && break; sleep 0.1; done
+if curl -fsS -o /dev/null "http://127.0.0.1:$port7/health" 2>/dev/null; then
+  echo "7. a wrong hash, with a web page: Ruche keeps running (no crash loop)"
+  base7="http://127.0.0.1:$port7"
+  cookie7=$(curl -fsS -o /dev/null -D - -H "Origin: $base7" --data-urlencode 'password=password-for-the-check' "$base7/login" \
+    | tr -d '\r' | awk -F': ' 'tolower($1)=="set-cookie"{split($2,a,";"); print a[1]}')
+  home7=$(curl -fsS -H "Cookie: $cookie7" "$base7/")
+  { echo "$home7" | grep -q 'Runners are off' && echo "$home7" | grep -q 'SHA-256'; } \
+    && echo "7. ... and the dashboard says that the runners are off, and why" || bad "7. no 'Runners are off' box with the reason on the dashboard"
+  curl -fsS -H "Cookie: $cookie7" "$base7/api/v1/status" | grep -q '"runtime_problem":"' \
+    && echo "7. ... and the status carries the reason" || bad "7. the status does not carry the reason"
+else
+  bad "7. a wrong hash with a web page: Ruche did not keep serving: $(head -c 300 "$work/out7a2")"
+fi
+kill -TERM "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true; pid=""
+[ -z "$(ls -A "$work/fresh-runner")" ] && echo "7. ... the runner directory is still empty" || bad "7. the runner directory is not empty after a refused install"
 # 7b. The right hash: the runner is installed, then Ruche runs.
 printf '%s\n' "$good_hash" > "$work/hash"
 env "${first_env[@]}" "$bin" run >"$work/out7b" 2>&1 &
