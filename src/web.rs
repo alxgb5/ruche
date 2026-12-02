@@ -99,6 +99,9 @@ pub struct AppState {
     client: Option<Arc<Client>>,
     /// The GitHub token comes from the environment: the settings screen cannot change it.
     token_from_env: bool,
+    /// Why the runners are off, when Ruche started without them (the first install or the sandbox
+    /// self-test failed): shown on the dashboard, and in the status.
+    runtime_problem: Option<String>,
     /// One password check at a time: the slow hash cannot be used to flood the process.
     gate: tokio::sync::Mutex<()>,
     sessions: Mutex<Sessions>,
@@ -152,6 +155,7 @@ impl AppState {
                 store: None,
                 client: None,
                 token_from_env: true,
+                runtime_problem: None,
             },
         )
     }
@@ -175,6 +179,7 @@ impl AppState {
             store: parts.store,
             client: parts.client,
             token_from_env: parts.token_from_env,
+            runtime_problem: parts.runtime_problem,
             gate: tokio::sync::Mutex::new(()),
             sessions: Mutex::new(Sessions::default()),
             throttle: Mutex::new(throttle),
@@ -190,6 +195,7 @@ pub struct Parts {
     pub store: Option<Arc<Store>>,
     pub client: Option<Arc<Client>>,
     pub token_from_env: bool,
+    pub runtime_problem: Option<String>,
 }
 
 type Shared = Arc<AppState>;
@@ -506,6 +512,7 @@ async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
             .map(|s| s.repos.len()),
         repos_error: view.as_ref().and_then(|v| v.error.as_deref()),
         connected: runners.as_deref().unwrap_or(&[]),
+        runtime_problem: state.runtime_problem.as_deref(),
     });
     pages::live(&pages::Live {
         csrf,
@@ -517,6 +524,7 @@ async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
         github: github.as_ref(),
         suggested_name: &suggested_app_name(),
         getting_started: &getting_started,
+        runtime_problem: state.runtime_problem.as_deref(),
     })
 }
 
@@ -1217,6 +1225,7 @@ async fn status_json(State(state): State<Shared>, headers: HeaderMap) -> Respons
     let body = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "mode": mode,
+        "runtime_problem": state.runtime_problem,
         "runners": runners.as_ref().map(|r| serde_json::json!({
             "repositories": r.repos,
             "starting": r.starting,

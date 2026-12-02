@@ -63,6 +63,12 @@ for k, v in d.items():
 PY
   [ -s "$tmp/merged" ] || { echo "compose check: no environment found in $1" >&2; exit 1; }
 
+  # What a container needs for the sandbox (see docs/docker.md): without it the start-up self-test fails.
+  local opt
+  for opt in seccomp=unconfined apparmor=unconfined systempaths=unconfined; do
+    grep -q -- "- $opt" "$1" || { echo "compose check: security_opt $opt is missing" >&2; status=1; }
+  done
+
   local documented; documented=$(grep -E '^RUCHE_[A-Z0-9_]+=' .env.example | cut -d= -f1 | sort -u)
   # The runner directory is EMPTY, as in a fresh container: Ruche installs the runner at its first start.
   mkdir -p "$tmp/data" "$tmp/opt/runner" "$tmp/bin"
@@ -123,6 +129,8 @@ self_test() {
   expect "an invalid value fails" bad "$tmp/broken.yml"
   sed '/^      RUCHE_DATA_DIR: /d' docker-compose.yml > "$tmp/missing.yml"
   expect "a missing required variable fails" bad "$tmp/missing.yml"
+  sed '/systempaths=unconfined/d' docker-compose.yml > "$tmp/no-systempaths.yml"
+  expect "a compose file without systempaths=unconfined fails" bad "$tmp/no-systempaths.yml"
   # The memory guard: the thresholds (set later on the settings page) need what the compose file gives.
   sed 's/^      RUCHE_MODE: jit$/      RUCHE_MODE: jit\n      RUCHE_RAM_LOW_MB: "512"\n      RUCHE_RAM_HIGH_MB: "1024"/' docker-compose.yml > "$tmp/ram.yml"
   expect "the memory thresholds are valid on top of the compose file" ok "$tmp/ram.yml"

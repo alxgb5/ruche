@@ -306,22 +306,38 @@ fn run() -> ExitCode {
     let ui = config.ui.clone();
     let core = config.core.clone();
     let result = runtime.block_on(async move {
+        // Without a runner Ruche has nothing to supervise. When the web page is configured it still
+        // starts, with the runners off and the reason on the page (a container that exits restarts
+        // in a loop and shows nobody anything); without a page there is nobody to tell, so it stops.
+        let mut runtime_problem: Option<String> = None;
         if let Some(settings) = &runner_settings {
-            // A fresh container has no runner yet: install the official one (before the self-test,
-            // which runs it).
-            match runners::install_first_runner(settings).await {
-                Ok(Some(version)) => log_info!("first runner installed: {version}"),
-                Ok(None) => {}
-                Err(e) => {
-                    return Err(std::io::Error::other(format!(
-                        "there is no runner and the first install failed: {e}"
-                    )));
+            let outcome: Result<(), String> = async {
+                // A fresh container has no runner yet: install the official one (before the
+                // self-test, which runs it).
+                match runners::install_first_runner(settings).await {
+                    Ok(Some(version)) => log_info!("first runner installed: {version}"),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Err(format!("there is no runner and the first install failed: {e}"));
+                    }
                 }
+                selftest::run(settings)
+                    .await
+                    .map_err(|e| format!("the sandbox self-test failed: {e}"))?;
+                log_info!("sandbox self-test passed");
+                Ok(())
             }
-            selftest::run(settings)
-                .await
-                .map_err(|e| std::io::Error::other(format!("the sandbox self-test failed: {e}")))?;
-            log_info!("sandbox self-test passed");
+            .await;
+            if let Err(message) = outcome {
+                if ui.is_none() {
+                    return Err(std::io::Error::other(message));
+                }
+                log_error!("{message}");
+                log_error!(
+                    "the runners are off: Ruche keeps serving its page with the reason; fix the cause and restart it"
+                );
+                runtime_problem = Some(message);
+            }
         }
         let auth = match auth_parts {
             Some((settings, store)) => {
@@ -345,7 +361,7 @@ fn run() -> ExitCode {
                 }
             });
         }
-        let manager = match runner_settings {
+        let manager = match runner_settings.filter(|_| runtime_problem.is_none()) {
             Some(settings) => {
                 let m = Manager::start(settings, client.clone(), repos.clone())
                     .await
@@ -384,6 +400,7 @@ fn run() -> ExitCode {
                         store: store.clone(),
                         client: ui_client,
                         token_from_env,
+                        runtime_problem,
                     },
                 );
                 let listener = web::bind(ui.bind).await?;

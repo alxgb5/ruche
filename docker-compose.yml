@@ -90,11 +90,15 @@ services:
     # pasta needs the tun device to give jobs a private network (drop it with RUCHE_SANDBOX_NET=host).
     devices:
       - /dev/net/tun
-    # bubblewrap needs user namespaces, which Docker's default seccomp and AppArmor profiles refuse.
-    # This weakens the container; see docs/docker.md for what it means and what to do instead.
+    # bubblewrap needs user namespaces, which Docker's default seccomp and AppArmor profiles refuse,
+    # and a procfs of its own for each job, which the kernel refuses while Docker hides and locks
+    # parts of /proc (systempaths): pasta also writes under /proc/sys. None of this adds a capability
+    # and the container is not privileged, but it is less isolated than a default one: see
+    # docs/docker.md for what it means and what to do instead.
     security_opt:
       - seccomp=unconfined
       - apparmor=unconfined
+      - systempaths=unconfined
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]

@@ -88,7 +88,7 @@ the sandbox: `bwrap` answers "Can't create file at /etc/resolv.conf". Mount the 
 RUCHE_SANDBOX_RO_MOUNTS=/run/systemd/resolve/resolv.conf:/run/systemd/resolve/stub-resolv.conf
 ```
 
-Either way, if the check fails, Ruche refuses to start and says whether the network or the isolation failed.
+Either way, if the check fails, no runner is started and Ruche says whether the network or the isolation failed (see "Checking the sandbox").
 
 ## Limits and memory guard
 
@@ -159,8 +159,10 @@ describes every check). What to know:
 
 ## Checking the sandbox
 
-At start Ruche runs `RUCHE_RUNNER_CHECK_ARGS` in the sandbox and refuses to start if that fails, with
-the reason. To look by hand at what a job can see or reach:
+At start Ruche runs `RUCHE_RUNNER_CHECK_ARGS` in the sandbox. If that fails no runner is started and
+Ruche says why: it exits with the reason when there is no web page, and **keeps serving the page with
+the runners off** when there is one (a *Runners are off* box with the reason, the same reason in the
+log and in `/api/v1/status`), so that nobody has to read a crash loop. Fix the cause and restart. To look by hand at what a job can see or reach:
 
 ```
 RUCHE_ENV_FILE=/path/to/ruche.env /path/to/ruche sandbox-exec /usr/bin/id

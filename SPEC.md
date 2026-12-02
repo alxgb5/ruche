@@ -249,8 +249,8 @@ other runner directory). At start, before the sandbox
 self-test (which runs the runner), Ruche installs the latest official release there with every check
 above (hash from the release notes, safe unpacking, the program must run and report the version);
 there is nothing to hold, retire or restart. If it fails (no route to GitHub, a release without a
-hash, an archive that does not check out) Ruche refuses to start with the reason and installs
-nothing. It never replaces anything: a runner directory that holds something but no runner program is
+hash, an archive that does not check out) nothing is installed and Ruche says why: it exits when
+there is no web page, and keeps serving the page with the runners off when there is one (section 5). It never replaces anything: a runner directory that holds something but no runner program is
 refused, and a runner that is already there is left to the periodic update. Without the updater, or
 in `persistent` mode (a runner configured by hand), an empty directory is still a configuration
 error. The directory must not be a mount point (it is removed and re-created by the exchange):
@@ -411,8 +411,15 @@ Rules:
 - Start-up self-test (M4a): Ruche runs the runner's check command (`RUCHE_RUNNER_CHECK_ARGS`,
   `--version` for the official listener) in a throwaway slot, exactly like a real runner. If user
   namespaces, `bwrap` or `pasta` are unavailable, a mount does not exist or the runner cannot run
-  in the sandbox, Ruche refuses to start and says why (`RUCHE_SANDBOX=none` exists for tests and
-  logs a loud warning). `ruche sandbox-exec <command>` runs any command in the configured sandbox,
+  in the sandbox, **no runner is started** and Ruche says why (`RUCHE_SANDBOX=none` exists for tests
+  and logs a loud warning). Without a web page (`RUCHE_BIND_ADDR` unset) there is nobody to tell and
+  Ruche exits with the reason. **With a web page it keeps running with the runners off**: the
+  dashboard opens with a *Runners are off* box holding the reason, the first of the *Getting started*
+  steps points at it, `/api/v1/status` carries it as `runtime_problem` (null otherwise) and the log
+  has it; the health check stays green because the page works; nothing runs jobs until the cause is
+  fixed and Ruche restarted. The reason is why: a container that exits restarts in a loop and shows
+  nobody anything. The same holds for the first install of the runner (section 4.4) and for the
+  network check below. `ruche sandbox-exec <command>` runs any command in the configured sandbox,
   to check by hand what a job can and cannot do.
 - Ruche never reaches inside the job's PID namespace; the watchdog works on host PIDs.
 
@@ -441,8 +448,8 @@ Network (`RUCHE_SANDBOX_NET`):
 - Start-up network check with `pasta` (after the runner's check command): the Ruche program runs
   inside the sandbox (`ruche net-probe`) and must connect to the GitHub API host **by its name**
   (address, route and resolver work), and must NOT connect to a listener that the check itself
-  opens on the host loopback (the isolation holds). If not, Ruche refuses to start and says which
-  one failed. The host's public address is not probed.
+  opens on the host loopback (the isolation holds). If not, no runner is started and Ruche says which
+  one failed (exit without a web page, runners off with one, as above). The host's public address is not probed.
   In `persistent` mode the host probed is the one of `gitHubUrl` in the runner's `.runner` file (there may
   be no web UI and so no API address); Ruche refuses to start when that file cannot be read.
 - `host`: the network is shared. Every service listening on the host loopback is reachable from

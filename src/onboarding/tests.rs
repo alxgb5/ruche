@@ -38,6 +38,7 @@ fn inputs<'a>(
         repos_reachable: reachable,
         repos_error: None,
         connected,
+        runtime_problem: None,
     }
 }
 
@@ -135,4 +136,14 @@ fn with_a_token_there_is_no_app_to_create_and_the_hint_is_about_the_token() {
     let s = steps(&i);
     let cur = s.iter().find(|x| x.state == State::Current).unwrap();
     assert!(cur.detail.contains("GitHub said: the token is invalid"));
+}
+
+#[test]
+fn a_runner_program_that_is_not_usable_is_the_next_step() {
+    let mut i = inputs(app(Some("my-ruche"), true), Some(3), &[]);
+    i.runtime_problem = Some("the sandbox self-test failed: ...");
+    let s = steps(&i);
+    assert_eq!(titles(&s, State::Current), vec!["The runner program"]);
+    let cur = s.iter().find(|x| x.state == State::Current).unwrap();
+    assert!(cur.detail.contains("Runners are off"));
 }

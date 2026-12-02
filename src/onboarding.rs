@@ -36,6 +36,8 @@ pub struct Inputs<'a> {
     pub repos_error: Option<&'a str>,
     /// The repositories with runners and their slots.
     pub connected: &'a [RepoView],
+    /// Why the runners are off, if they are (the runner program or the sandbox is not usable).
+    pub runtime_problem: Option<&'a str>,
 }
 
 /// The part of the App connection the list needs.
@@ -68,9 +70,10 @@ pub fn steps(i: &Inputs<'_>) -> Vec<Step> {
     ));
     list.push((
         "The runner program",
-        true,
-        "The official runner is in place.".to_string(),
-        String::new(),
+        i.runtime_problem.is_none(),
+        "The official runner is in place and runs in the sandbox.".to_string(),
+        "Not ready: the reason is in the \"Runners are off\" box above. Fix it and restart Ruche."
+            .to_string(),
     ));
     if let Some(app) = &i.app {
         list.push((

@@ -67,22 +67,67 @@ read-only binds.
 
 ## `bubblewrap` inside a container: read this
 
-`bwrap` isolates jobs with user namespaces. Docker's default seccomp and AppArmor profiles refuse
-that, so the compose file sets `seccomp=unconfined` and `apparmor=unconfined` for this container. What
-it means:
+`bwrap` isolates jobs with user namespaces and gives each one a procfs of its own; `pasta` gives it a
+network of its own. A default Docker container refuses that in three ways, and the compose file lifts
+each one in `security_opt`:
+
+- `seccomp=unconfined` and `apparmor=unconfined`: Docker's default profiles refuse the namespace
+  calls `bwrap` needs.
+- **`systempaths=unconfined`**: by default Docker *masks* some paths of `/proc` and `/sys` (with
+  `/dev/null`) and mounts others **read-only** (`/proc/sys` among them). The kernel then refuses to
+  mount a fresh procfs inside a namespace of the container, and `pasta` cannot write
+  `/proc/sys/net/ipv4/ping_group_range`. The signature of this in the container log is:
+
+  ```
+  the new runner does not start: the command failed in the sandbox (exit code 1)
+  Could not open /proc/sys/net/ipv4/ping_group_range: Read-only file system
+  bwrap: open /proc/<n>/ns/...: No such file or directory
+  ```
+
+  This was the first failure seen on a real Docker deployment of these files. The cause is deduced
+  from Docker's documented behaviour and from these messages (the author has no Docker): if the
+  dashboard still shows it after this option, report the exact lines. There is **no narrower Docker
+  option**: `systempaths=unconfined` is all or nothing for these paths.
+
+What it means:
 
 - The container is **less isolated from the host** than a default container: do not run other
-  workloads in it, and run it on a host you dedicate to CI.
+  workloads in it, and run it on a host you dedicate to CI. It is **not privileged** and gets **no
+  extra capability**; Ruche runs as an unprivileged user and the jobs run in `bwrap`, in user
+  namespaces, under it. What `systempaths=unconfined` removes is Docker's hiding of kernel
+  information (for example the files that describe the host's scheduler, timers and firmware) and of
+  its read-only protection of `/proc/sys` for whoever can write there, which an unprivileged user
+  cannot.
 - The jobs are still isolated from Ruche and from each other by `bwrap` inside the container.
 - Recent Ubuntu hosts set `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses user
   namespaces to unconfined programs too: you may have to lift it on the host (not tried here).
 - `pasta` needs `/dev/net/tun` in the container (the compose file passes it). Without it use
-  `RUCHE_SANDBOX_NET=host`, with the limits that has.
+  `RUCHE_SANDBOX_NET=host`, with the limits that has (jobs reach the container's loopback, including
+  Ruche's own page).
+- **A fallback that needs no `systempaths=unconfined`**: the reviewer reproduced the failure by
+  imitating Docker's masking of `/proc`, and found that `pasta` with `bwrap` fails (`Couldn't mount
+  /proc: Operation not permitted`) while `bwrap` alone with the host network (`RUCHE_SANDBOX_NET=host`)
+  starts even with the masking. So on a host where you do not want to unmask `/proc`, remove the
+  `systempaths=unconfined` line from the compose file and set `RUCHE_SANDBOX_NET=host`: the jobs lose
+  their private network (see above) but the container keeps Docker's masking. Edit the file, not a
+  platform variable; `scripts/check-compose.sh` of this repository expects the shipped file, with the
+  option.
 - If your host forbids unprivileged user namespaces altogether (some hardened kernels), `bwrap` will
-  fail at start and Ruche will refuse to start with the reason (its start-up self-test). There is no
-  safe fallback: `RUCHE_SANDBOX=none` exists for tests only and lets jobs read Ruche's secrets.
+  fail at start. There is no safe fallback: `RUCHE_SANDBOX=none` exists for tests only and lets jobs
+  read Ruche's secrets; run Ruche outside Docker on such a host.
 - A custom seccomp profile that only allows the calls `bwrap` needs is better than `unconfined`; none
   is provided here because it could not be tested.
+
+**When the sandbox does not work, Ruche does not exit.** If the first runner cannot be installed or
+the start-up self-test fails and the web page is configured (it is, in the compose file), Ruche starts
+with the **runners off** and says why: a **Runners are off** box at the top of the dashboard holds the
+reason, the first step of *Getting started* points at it, `/api/v1/status` carries it as
+`runtime_problem`, and the health check stays green because the page works (so **a green container
+does not mean the runners work**: look at the dashboard, or watch the log for "the runners are off";
+the status is behind the sign-in, so it is for a script that has a session). The log has the same
+reason. Nothing runs your jobs until you fix the cause and restart Ruche. Without a web page there is
+nobody to tell, so Ruche exits with the reason as before. To try the sandbox by hand inside a running
+container: `docker exec -it <container> ruche sandbox-exec /usr/bin/id`.
 
 ### Network of the jobs
 
@@ -127,8 +172,9 @@ a network and the variable is empty.
 What to look at at the first deployment, and to report if it differs:
 
 1. The build finishes (the Rust build needs a few GB of memory and several minutes).
-2. The container log shows the runner being installed, then `sandbox self-test passed`. If it says
-   `bwrap` cannot create a namespace: see "`bubblewrap` inside a container". If it says it cannot
+2. The container log shows the runner being installed, then `sandbox self-test passed`. If instead
+   the dashboard shows a **Runners are off** box (and the log the same reason), read the reason:
+   a namespace or `/proc` error is "`bubblewrap` inside a container". If it says it cannot
    resolve `github.com`: see "Network of the jobs". A warning about `RUCHE_UI_TRUSTED_PROXY` is
    expected until you set it.
 3. `RUCHE_PUBLIC_URL` in the container is the domain you see in the browser (the page "GitHub" shows
