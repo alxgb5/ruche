@@ -102,8 +102,16 @@ What it means:
 - Recent Ubuntu hosts set `kernel.apparmor_restrict_unprivileged_userns=1`, which refuses user
   namespaces to unconfined programs too: you may have to lift it on the host (not tried here).
 - `pasta` needs `/dev/net/tun` in the container (the compose file passes it). Without it use
-  `RUCHE_SANDBOX_NET=host`, with the limits that has (but the procfs of the jobs still needs the
-  options above).
+  `RUCHE_SANDBOX_NET=host`, with the limits that has (jobs reach the container's loopback, including
+  Ruche's own page).
+- **A fallback that needs no `systempaths=unconfined`**: the reviewer reproduced the failure by
+  imitating Docker's masking of `/proc`, and found that `pasta` with `bwrap` fails (`Couldn't mount
+  /proc: Operation not permitted`) while `bwrap` alone with the host network (`RUCHE_SANDBOX_NET=host`)
+  starts even with the masking. So on a host where you do not want to unmask `/proc`, remove the
+  `systempaths=unconfined` line from the compose file and set `RUCHE_SANDBOX_NET=host`: the jobs lose
+  their private network (see above) but the container keeps Docker's masking. Edit the file, not a
+  platform variable; `scripts/check-compose.sh` of this repository expects the shipped file, with the
+  option.
 - If your host forbids unprivileged user namespaces altogether (some hardened kernels), `bwrap` will
   fail at start. There is no safe fallback: `RUCHE_SANDBOX=none` exists for tests only and lets jobs
   read Ruche's secrets; run Ruche outside Docker on such a host.
@@ -114,7 +122,9 @@ What it means:
 the start-up self-test fails and the web page is configured (it is, in the compose file), Ruche starts
 with the **runners off** and says why: a **Runners are off** box at the top of the dashboard holds the
 reason, the first step of *Getting started* points at it, `/api/v1/status` carries it as
-`runtime_problem`, and the health check stays green because the page works. The log has the same
+`runtime_problem`, and the health check stays green because the page works (so **a green container
+does not mean the runners work**: look at the dashboard, or watch the log for "the runners are off";
+the status is behind the sign-in, so it is for a script that has a session). The log has the same
 reason. Nothing runs your jobs until you fix the cause and restart Ruche. Without a web page there is
 nobody to tell, so Ruche exits with the reason as before. To try the sandbox by hand inside a running
 container: `docker exec -it <container> ruche sandbox-exec /usr/bin/id`.
