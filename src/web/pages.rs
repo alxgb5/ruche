@@ -3,6 +3,7 @@
 use crate::config::Mode;
 use crate::ghauth;
 use crate::github::Repo;
+use crate::onboarding::{State as StepState, Step};
 use crate::prefs::Kind;
 use crate::reload::{FieldView, Source};
 use crate::repos::View;
@@ -118,6 +119,8 @@ pub struct Live<'a> {
     pub github: Option<&'a ghauth::View>,
     /// Name suggested for a new GitHub App.
     pub suggested_name: &'a str,
+    /// The "Getting started" list (empty: nothing to show).
+    pub getting_started: &'a [Step],
 }
 
 pub fn live(d: &Live<'_>) -> Markup {
@@ -130,8 +133,10 @@ pub fn live(d: &Live<'_>) -> Markup {
         update,
         github,
         suggested_name,
+        getting_started,
     } = *d;
     html! {
+        (getting_started_section(getting_started))
         @if let Some(g) = github {
             (github_section(csrf, g, suggested_name))
         }
@@ -153,6 +158,34 @@ pub fn live(d: &Live<'_>) -> Markup {
             }
         }
         (repo_section(csrf, repos, runners, persistent.is_some()))
+    }
+}
+
+/// The list that walks a new installation through its first steps. Plain text, no script.
+fn getting_started_section(steps: &[Step]) -> Markup {
+    html! {
+        @if !steps.is_empty() {
+            section id="getting-started" {
+                h2 { "Getting started" }
+                ol class="steps" {
+                    @for step in steps {
+                        @let (class, mark, word) = match step.state {
+                            StepState::Done => ("done", "\u{2713}", "done"),
+                            StepState::Current => ("current", "\u{2192}", "next"),
+                            StepState::Todo => ("todo", "\u{00b7}", "later"),
+                        };
+                        li class=(class) {
+                            span class="mark" aria-hidden="true" { (mark) }
+                            b { (step.title) }
+                            span class="sr" { " (" (word) ")" }
+                            @if !step.detail.is_empty() {
+                                " " span class="muted" { (step.detail) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

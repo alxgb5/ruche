@@ -493,6 +493,20 @@ async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
     let watch = state.runners.as_ref().and_then(|m| m.watch_view());
     let update = state.runners.as_ref().and_then(|m| m.update_view());
     let github = state.auth.as_ref().map(|a| a.view());
+    let getting_started = crate::onboarding::steps(&crate::onboarding::Inputs {
+        mode: state.settings.mode,
+        app: github.as_ref().map(|g| crate::onboarding::AppState {
+            slug: g.app_slug.as_deref(),
+            connected: g.connected,
+            login: g.login.as_deref(),
+        }),
+        repos_reachable: view
+            .as_ref()
+            .and_then(|v| v.snapshot.as_ref())
+            .map(|s| s.repos.len()),
+        repos_error: view.as_ref().and_then(|v| v.error.as_deref()),
+        connected: runners.as_deref().unwrap_or(&[]),
+    });
     pages::live(&pages::Live {
         csrf,
         repos: view.as_ref(),
@@ -502,6 +516,7 @@ async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
         update: update.as_ref(),
         github: github.as_ref(),
         suggested_name: &suggested_app_name(),
+        getting_started: &getting_started,
     })
 }
 

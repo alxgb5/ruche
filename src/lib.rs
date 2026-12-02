@@ -6,6 +6,7 @@ pub mod config;
 pub mod ghauth;
 pub mod github;
 pub mod log;
+pub mod onboarding;
 pub mod prefs;
 pub mod proc;
 pub mod procfs;

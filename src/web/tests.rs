@@ -891,6 +891,28 @@ mod runner_routes {
     }
 
     #[tokio::test]
+    async fn the_dashboard_lists_what_is_left_to_do_on_the_way_to_a_first_runner() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let html = dashboard(&e, &cookie).await;
+        assert!(html.contains("id=\"getting-started\""), "{html}");
+        // The repositories are reachable, none is connected: that is the next step.
+        assert!(
+            html.contains("<li class=\"current\"><span class=\"mark\" aria-hidden=\"true\">\u{2192}</span><b>Connect a repository</b>"),
+            "{html}"
+        );
+        assert!(html.contains("<li class=\"done\">") && html.contains("Set your password"));
+        // Connected, its runner is not online yet: the next step moves on.
+        e.manager.connect("o/r").await.unwrap();
+        let live = text(send(&e.app, Req::get("/live").cookie(&cookie)).await).await;
+        assert!(
+            live.contains("<b>A runner waits for jobs</b>") && live.contains("class=\"current\""),
+            "{live}"
+        );
+        assert!(!live.contains("<li class=\"current\"><span class=\"mark\" aria-hidden=\"true\">\u{2192}</span><b>Connect a repository"));
+    }
+
+    #[tokio::test]
     async fn status_is_json_with_counts_and_no_secret() {
         let e = env(None).await;
         let cookie = login(&e.app).await;
@@ -1682,6 +1704,52 @@ mod github_routes {
             "no cookie needed on the return"
         );
         (cookie, csrf)
+    }
+
+    #[tokio::test]
+    async fn the_first_steps_follow_the_github_app() {
+        let e = env().await;
+        let cookie = login(&e.app).await;
+        let html = dashboard(&e, &cookie).await;
+        assert!(
+            html.contains("<b>Create your GitHub App</b>") && html.contains("class=\"current\""),
+            "{html}"
+        );
+        // The App exists, nobody signed in: the next step is the sign-in.
+        let (cookie, _) = with_app(&e).await;
+        let html = dashboard(&e, &cookie).await;
+        assert!(
+            html.contains("<li class=\"current\"><span class=\"mark\" aria-hidden=\"true\">\u{2192}</span><b>Sign in with GitHub</b>"),
+            "{html}"
+        );
+        assert!(html.contains("The App my-ruche exists."), "{html}");
+    }
+
+    #[test]
+    fn what_the_steps_say_is_escaped_and_nothing_is_shown_without_steps() {
+        use crate::onboarding::{State, Step};
+        let steps = [Step {
+            title: "Do it",
+            state: State::Current,
+            detail: "<script>alert(1)</script>".to_string(),
+        }];
+        let live = |steps: &[Step]| {
+            pages::live(&pages::Live {
+                csrf: "c",
+                repos: None,
+                runners: None,
+                persistent: None,
+                watch: None,
+                update: None,
+                github: None,
+                suggested_name: "n",
+                getting_started: steps,
+            })
+            .into_string()
+        };
+        let html = live(&steps);
+        assert!(html.contains("&lt;script&gt;") && !html.contains("<script>alert"));
+        assert!(live(&[]).find("getting-started").is_none());
     }
 
     #[tokio::test]

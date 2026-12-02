@@ -23,6 +23,16 @@ single use and changes at each start. The password is stored as a salted slow ha
 Who can read the console or the container log can finish the setup before you: on a shared host set
 the password with `RUCHE_UI_PASSWORD_FILE` instead, or keep the UI on a loopback address.
 
+## After the password: the list of first steps
+
+In just-in-time mode the dashboard opens with a **Getting started** list: your password (done), the
+runner program (done), **create your GitHub App**, **sign in with GitHub**, **let Ruche reach your
+repositories** (install the App on the repositories to manage), **connect a repository**, and a last
+step that turns done when a runner is online. One step is marked as the next one and says what to do;
+the boxes below it are where you do it (`github-connection.md` has the details). The list moves on by
+itself and disappears when a runner is waiting for jobs. With a token instead of an App there is no
+App to create or sign in to. It is not shown in `persistent` mode.
+
 ## What the settings screen can change
 
 | Setting | When it is editable |
