@@ -347,6 +347,8 @@ fn a_masked_proc_is_named_with_the_way_out() {
     assert!(hint.contains("systempaths=unconfined"), "{hint}");
     assert!(hint.contains("RUCHE_SANDBOX_NET=host"), "{hint}");
     assert!(hint.contains("MaskedPaths"), "{hint}");
+    // A hint, not a diagnosis: the failure can have another reason.
+    assert!(hint.contains("may be the cause"), "{hint}");
 }
 
 #[test]

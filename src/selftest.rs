@@ -326,11 +326,11 @@ pub fn proc_masking_hint(proc_dir: &Path) -> Option<String> {
     }
     let shown: Vec<&str> = covered.iter().take(3).map(String::as_str).collect();
     Some(format!(
-        "Note: {n} path(s) under {proc} are mounted over ({list}{more}). In a container, its runtime masks or locks them, \
-         and the kernel then refuses the fresh {proc} that pasta and bwrap need in their namespaces. In Docker, \
-         security_opt systempaths=unconfined removes the masking (docker inspect <container> --format \
+        "Note: {n} path(s) under {proc} are mounted over ({list}{more}), which may be the cause. A container runtime can \
+         mask or lock them, and the kernel might then refuse the fresh {proc} that pasta and bwrap need in their \
+         namespaces. In Docker, security_opt systempaths=unconfined should remove the masking (docker inspect <container> --format \
          '{{{{.HostConfig.MaskedPaths}}}}' should then print an empty list); with the host network \
-         (RUCHE_SANDBOX_NET=host) bwrap keeps the container's {proc} and does not need it.",
+         (RUCHE_SANDBOX_NET=host) bwrap keeps the container's {proc} and should not need it.",
         n = covered.len(),
         proc = proc_dir.display(),
         list = shown.join(", "),
