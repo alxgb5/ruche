@@ -1,8 +1,15 @@
-# Weekly dependency updates for the Rust crates. There is no GitHub Actions workflow in this
-# repository yet: add a `github-actions` entry here when the first one lands.
+# Weekly updates: Rust crates, the actions pinned in the workflows, and the container base images.
 version: 2
 updates:
   - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "weekly"

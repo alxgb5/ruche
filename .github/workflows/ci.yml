@@ -1,0 +1,55 @@
+# The same gate a developer runs (scripts/check.sh), on every pull request and every push to main,
+# on GitHub-hosted runners: this repository is public, and a self-hosted runner would execute the
+# code of anybody's pull request on its owner's machine.
+#
+# Rules for this file: read-only token, no secret, never `pull_request_target`, third-party actions
+# pinned by commit.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # Advisories appear without a commit: the audit also runs every week.
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: check
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the commit check compares with origin/main
+          persist-credentials: false
+      - name: Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Gate
+        run: scripts/check.sh
+
+  # Kept apart from the gate and not meant to be required: a new advisory must not block an
+  # unrelated pull request.
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit Cargo.lock
+        run: cargo audit

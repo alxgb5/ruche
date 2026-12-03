@@ -20,9 +20,9 @@ API, runs each job in a sandbox, keeps them alive, limits what they use, and off
 to see and drive it all. It keeps the **official runner** (it never reimplements it) and idles at a
 few megabytes of memory.
 
-> **Status: pre-release.** Nothing is published, no release exists yet, and there is no continuous
-> integration yet (the local gate `scripts/check.sh` is run before every merge). It is built and
-> reviewed milestone by milestone (`SPEC.md` §11). Read "What is and is not proven" below before you
+> **Status: pre-release.** Nothing is published and no release exists yet. The gate
+> `scripts/check.sh` runs on every pull request and on `main`. It is built and reviewed milestone by
+> milestone (`SPEC.md` §11). Read "What is and is not proven" below before you
 > rely on it.
 
 ## Why Ruche
@@ -196,7 +196,7 @@ Issues and pull requests are welcome: see `CONTRIBUTING.md` (how to build, the g
 
 ## Developing
 
-`scripts/check.sh` is the gate (no CI yet): format, clippy with warnings as errors, the tests, and
+`scripts/check.sh` is the gate (run locally and by CI): format, clippy with warnings as errors, the tests, and
 checks that no value is hardcoded, that every variable is documented, that no personal data or secret
 is in the tree, that idle memory and the first page stay within budget, and a run of the release
 binary through start, reload, lock, shutdown and the setup. Real-GitHub runs are opt-in scripts
