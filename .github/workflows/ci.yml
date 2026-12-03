@@ -35,6 +35,9 @@ jobs:
       - name: Rust toolchain of rust-toolchain.toml
         run: rustup toolchain install
       - name: Gate
+        env:
+          # The commits of the pull request, not the merge commit made for this run.
+          CHECK_COMMIT_HEAD: ${{ github.event.pull_request.head.sha }}
         run: scripts/check.sh
 
   # Kept apart from the gate and not meant to be required: a new advisory must not block an
