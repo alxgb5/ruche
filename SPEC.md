@@ -756,8 +756,7 @@ default labels are added, and the behaviour of repositories that belong to an or
   read `VmRSS`, fail above the budget of section 0. It also times the first page, stops the process
   it started with `SIGTERM` and checks the exit code and that no secret reached the logs. In M1 no
   runner is supervised yet; the figure is re-measured with one idle runner from M4.
-- **No CI for now** (maintainer decision). The gate is `scripts/check.sh`, run locally before each
-  PR, and its output is pasted in the PR as proof. It runs `cargo fmt --check`,
+- The gate is `scripts/check.sh`, run locally before each PR and by CI. It runs `cargo fmt --check`,
   `cargo clippy -- -D warnings`, `cargo test` (once, not in a loop), and three repository checks:
   1. **Hardcode check** over `src/`: absolute paths, URLs, IPv4, port numbers, token-like strings.
      One closed exception: in `src/sandbox.rs` and nowhere else, a line carrying
@@ -769,9 +768,13 @@ default labels are added, and the behaviour of repositories that belong to an or
      set described in this file are the same (`RUCHE_TEST_*` names are documented but not read).
   3. **Privacy check**: no e-mail address, home-directory path or agent/internal id pattern anywhere
      in tracked files. Secret-pattern scan on the diff.
-- **Later:** CI will run on Ruche's own deployment (Ruche supervising the runner that builds
-  Ruche). Until then no workflow file is added and no hosted runner is used. The checks are written
-  as a script so they move into a workflow unchanged.
+- **CI** (maintainer decision, with the release process): `.github/workflows/ci.yml` runs the same
+  script on every pull request and every push to `main`, on GitHub-hosted runners (the repository is
+  public: a self-hosted runner would execute the code of anybody's pull request on its owner's
+  machine). Read-only token, no secret, never `pull_request_target`, actions pinned by commit. A
+  separate job runs `cargo audit` there and every week; it is not meant to be a required check.
+  `rust-toolchain.toml` fixes the compiler used here and in CI; `rust-version` in `Cargo.toml` stays
+  the oldest one that must work.
 
 ## 11. Milestones
 
@@ -811,7 +814,8 @@ Decisions by the maintainer (recorded as given):
   The exact command for the host is given to the maintainer when M4 starts.
 - JIT config assumed readable by jobs until a test proves otherwise; refusal of overlapping writable
   binds; documented token scope and SHA-256 limit.
-- **No CI for now** (CI later on Ruche's own deployment); the local `scripts/check.sh` is the gate.
+- **CI on GitHub-hosted runners** (replaces the earlier "no CI for now"): same gate,
+  `scripts/check.sh`.
 
 Still open, each before the milestone that needs it:
 1. **Reboot survival (M4).** User crontab `@reboot` plus a once-a-minute line; does the host keep

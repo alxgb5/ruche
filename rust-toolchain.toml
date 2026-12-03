@@ -1,0 +1,6 @@
+# The version rustup uses here, in CI and for releases, so that they all build the same way.
+# The oldest version that must still work is `rust-version` in Cargo.toml.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

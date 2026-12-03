@@ -38,9 +38,9 @@ start() { # port
 
 port=""
 for _ in 1 2 3 4 5; do
-  port=$((20000 + RANDOM % 40000))
+  port=$(scripts/free-port.sh)
   start "$port"
-  for _ in $(seq 1 50); do
+  for _ in $(seq 1 300); do
     if curl -fsS -o /dev/null "http://127.0.0.1:$port/health" 2>/dev/null; then break 2; fi
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.1

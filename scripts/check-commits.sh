@@ -10,21 +10,30 @@
 #                          for its bot); the name rule below always applies.
 #   CHECK_COMMIT_BASE      branch to compare with (default origin/main; when it does not exist the
 #                          check is skipped and says so)
-# The names that must not appear are in scripts/agent-names.regex (also used by the privacy check).
-# Only the allowed identity itself is not searched for those names, so a `Co-authored-by:` trailer
-# for an agent fails twice: it is not an allowed identity and it carries a forbidden name.
+#   CHECK_COMMIT_HEAD      last commit of the branch (default HEAD). CI sets it to the head of the pull
+#                          request: what it checks out is a merge commit that GitHub makes for the test,
+#                          signed by whoever opened the request, and is never part of the history.
+# The names that must not appear in a message are in scripts/agent-names.regex (also used by the
+# privacy check). An author or committer is searched for a shorter list kept in this script: agents and
+# internal ids. A person's own name is a normal identity, also when no allowed identity is set (CI).
+# The allowed identity itself is never searched, so a `Co-authored-by:` trailer for an agent fails
+# twice: it is not an allowed identity and it carries a forbidden name.
 # Usage: scripts/check-commits.sh      scripts/check-commits.sh --self-test
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 names=$(cat "$here/agent-names.regex")
+identity_names='(lucien|natsu|openbot|agent-[0-9a-f]{8})' # agents and internal ids only
 
 check_range() { # repo-dir base
-  local dir=$1 base=$2 status=0 line hash an ae cn ce msg allowed scrub
+  local dir=$1 base=$2 head=${CHECK_COMMIT_HEAD:-HEAD} status=0 line hash an ae cn ce msg allowed scrub who_scrub
   if ! git -C "$dir" rev-parse --verify -q "$base" >/dev/null; then
     echo "commit check: base '$base' not found, skipped"; return 0
   fi
   allowed=$(printf '%s' "${CHECK_COMMIT_IDENTITY:-}" | tr ';' '\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d')
   if [ -z "$allowed" ]; then echo "commit check: CHECK_COMMIT_IDENTITY not set, the identity rule is skipped"; fi
+  if ! git -C "$dir" rev-parse --verify -q "$head^{commit}" >/dev/null; then
+    echo "commit check: head '$head' not found" >&2; return 1
+  fi
   while IFS= read -r hash; do
     [ -n "$hash" ] || continue
     an=$(git -C "$dir" log -1 --format=%an "$hash"); ae=$(git -C "$dir" log -1 --format=%ae "$hash")
@@ -41,22 +50,23 @@ check_range() { # repo-dir base
         printf '%s\n' "$allowed" | grep -qxF "$who" || { echo "commit $hash: co-author '$who' is not the allowed identity" >&2; status=1; }
       done < <(printf '%s\n' "$msg" | grep -iE '^co-authored-by:' || true)
     fi
-    scrub="$an <$ae>
-$cn <$ce>
-$msg"
+    who_scrub="$an <$ae>
+$cn <$ce>"
+    scrub=$msg
     # The allowed identity itself may hold a forbidden word (a bot's name): it is not searched.
     while IFS= read -r line; do
-      [ -n "$line" ] && scrub=${scrub//"$line"/}
+      if [ -n "$line" ]; then scrub=${scrub//"$line"/}; who_scrub=${who_scrub//"$line"/}; fi
     done <<< "$allowed"
-    if printf '%s\n' "$scrub" | grep -qiE "$names"; then
+    if printf '%s\n' "$scrub" | grep -qiE "$names" || printf '%s\n' "$who_scrub" | grep -qiE "$identity_names"; then
       echo "commit $hash: an agent name or an internal id appears in its identity or message" >&2; status=1
     fi
-  done < <(git -C "$dir" rev-list "$base..HEAD")
+  done < <(git -C "$dir" rev-list "$base..$head")
   return $status
 }
 
 self_test() {
   local tmp ok='Test Bot <bot@users.noreply.example.test>' result=0
+  unset CHECK_COMMIT_HEAD # the cases below choose it themselves
   tmp=$(mktemp -d "${TMPDIR:-.}/commits-selftest.XXXXXX")
   trap 'rm -rf "$tmp"' RETURN
   git -C "$tmp" init -q -b main
@@ -104,6 +114,12 @@ Co-authored-by: Some Person <p@users.noreply.example.test>"
   expect "an agent name in the message fails" 1 "$ok"
   expect "an agent name in the message fails without an identity too" 1 ""
   git -C "$tmp" reset -q --hard HEAD~1
+  commit "Alexandre Brun-Giglio" "m@users.noreply.example.test" "by the maintainer"
+  expect "the maintainer's own name as author passes when no identity is required" 0 ""
+  git -C "$tmp" reset -q --hard HEAD~1
+  commit "Test Bot" "bot@users.noreply.example.test" "asked by Alexandre"
+  expect "the maintainer's name in a message still fails" 1 ""
+  git -C "$tmp" reset -q --hard HEAD~1
   commit "Natsu" "n@users.noreply.example.test" "named author"
   expect "an agent name as author fails" 1 ""
   git -C "$tmp" reset -q --hard HEAD~1
@@ -115,6 +131,13 @@ Co-authored-by: Some Person <p@users.noreply.example.test>"
   commit "openbotgit[bot]" "1+openbotgit[bot]@users.noreply.example.test" "by the bot"
   expect "a bot named like an agent is fine when it is the allowed identity" 0 "openbotgit[bot] <1+openbotgit[bot]@users.noreply.example.test>"
   expect "the same bot is refused when it is not the allowed identity" 1 "$ok"
+  git -C "$tmp" reset -q --hard main
+  commit "Test Bot" "bot@users.noreply.example.test" "the branch"
+  local branch_head; branch_head=$(git -C "$tmp" rev-parse HEAD)
+  commit "openbotgit[bot]" "1+openbotgit[bot]@users.noreply.example.test" "a merge made only for the test run"
+  expect "a commit above the named head is checked without CHECK_COMMIT_HEAD" 1 ""
+  CHECK_COMMIT_HEAD=$branch_head expect "and left alone when the head is named" 0 ""
+  CHECK_COMMIT_HEAD=no-such-commit expect "an unknown head fails" 1 ""
   local rc=0
   CHECK_COMMIT_IDENTITY=$ok check_range "$tmp" no-such-base >/dev/null 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then echo "commit check self-test: a missing base must be skipped (exit $rc)" >&2; result=1; fi

@@ -11,7 +11,8 @@ Thank you for looking. Ruche is small on purpose; the best contributions keep it
 
 ## Build and check
 
-You need a recent stable Rust (1.88 or newer), `bubblewrap` and `curl` for the full gate.
+You need Rust through `rustup` (`rust-toolchain.toml` picks the version; the oldest one that must
+work is `rust-version` in `Cargo.toml`), `bubblewrap`, `curl` and `python3` for the full gate.
 
 ```sh
 cargo build --release -j 2
@@ -54,7 +55,8 @@ must never pause or kill a process they did not start: use a fake process with a
 - Describe what, why, the proof (the output of `scripts/check.sh`, a real run if the change touches
   GitHub or the sandbox) and what is not proven.
 - Update `SPEC.md`, `.env.example` and the pages of `docs/` that the change touches.
-- Open it as a draft; mark it ready when `scripts/check.sh` passes. A change is merged after review and
+- Open it as a draft; mark it ready when `scripts/check.sh` passes. CI runs the same script on the
+  pull request. A change is merged after review and
   with the maintainer's approval, never with a failing check.
 - Commits and pull requests are written in English.
 
