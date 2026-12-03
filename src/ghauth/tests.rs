@@ -911,3 +911,99 @@ async fn the_rights_to_write_are_asked_only_when_chosen() {
         serde_json::json!({"metadata": "read", "actions": "read", "administration": "write", "contents": "write", "pull_requests": "write", "workflows": "write"}),
     );
 }
+
+#[tokio::test]
+async fn an_answer_without_the_apps_identity_keeps_nothing() {
+    let s = scene(Box::new(|_| {
+        json(201, serde_json::json!({"slug": "half-an-app"}))
+    }))
+    .await;
+    let form = s.auth.manifest_form("x", None, false).unwrap();
+    let e = s
+        .auth
+        .finish_manifest("good-code", &form.state)
+        .await
+        .unwrap_err();
+    assert!(!e.0.is_empty(), "{e}");
+    assert!(s.auth.view().app_slug.is_none());
+    assert!(
+        reopen(&s).unwrap().view().app_slug.is_none(),
+        "nothing stored"
+    );
+}
+
+#[tokio::test]
+async fn an_app_from_the_environment_or_with_a_bad_secret_is_not_typed_in() {
+    let from_env = scene_with(
+        github(Arc::new(AtomicUsize::new(0)), 3600),
+        Duration::from_secs(600),
+        Some(AppIdentity {
+            client_id: "Iv1.env".to_string(),
+            client_secret: Secret::new("env-secret".to_string()),
+            slug: "env-app".to_string(),
+        }),
+    )
+    .await;
+    let e = from_env
+        .auth
+        .set_app_identity("Iv1.other", "other", "typed")
+        .unwrap_err();
+    assert!(e.0.contains("environment"), "{e}");
+
+    let s = scene(github(Arc::new(AtomicUsize::new(0)), 3600)).await;
+    for secret in ["", "   ", "a\u{7}b"] {
+        let e = s
+            .auth
+            .set_app_identity("Iv1.typed", "typed", secret)
+            .unwrap_err();
+        assert!(e.0.contains("client secret"), "{secret:?}: {e}");
+    }
+    assert!(s.auth.view().app_slug.is_none());
+}
+
+#[tokio::test]
+async fn a_sign_in_code_that_is_not_plain_is_not_sent_to_github() {
+    let s = scene(github(Arc::new(AtomicUsize::new(0)), 3600)).await;
+    create_app(&s).await;
+    let asked = s.server.count();
+    for code in ["", "../x", "a b", &"a".repeat(201)] {
+        let url = s.auth.authorize_url().unwrap();
+        let e = s
+            .auth
+            .finish_authorize(code, &state_of(&url))
+            .await
+            .unwrap_err();
+        assert!(e.0.contains("not valid"), "{code:?}: {e}");
+    }
+    assert_eq!(s.server.count(), asked);
+}
+
+#[tokio::test]
+async fn a_sign_in_answer_without_a_token_connects_nothing() {
+    for (body, expected) in [
+        ("{}", "GitHub refused the request"),
+        (r#"{"access_token":""}"#, "holds no access token"),
+        ("<html>", "not what the API documents"),
+    ] {
+        let s = scene(Box::new(move |r| {
+            if r.request_line.starts_with("POST /app-manifests/") {
+                json(
+                    201,
+                    serde_json::json!({"slug": "a", "client_id": "Iv1.a", "client_secret": "s"}),
+                )
+            } else {
+                MockResponse::json(200, body)
+            }
+        }))
+        .await;
+        create_app(&s).await;
+        let url = s.auth.authorize_url().unwrap();
+        let e = s
+            .auth
+            .finish_authorize("good", &state_of(&url))
+            .await
+            .unwrap_err();
+        assert!(e.0.contains(expected), "{expected}: {e}");
+        assert!(!s.auth.view().connected && !s.client.is_connected());
+    }
+}

@@ -48,6 +48,26 @@ FROM ${RUNTIME_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bubblewrap passt ca-certificates curl git libicu76 libssl3t64 zlib1g \
     && apt-get clean
+# Optional, off by default (about 630 MB more): what jobs need to compile native code and to run a
+# headless Chromium that a tool such as Playwright downloads without installing system packages
+# itself (a job has no root). Turn it on with CI_TOOLS=true (compose: IMAGE_CI_TOOLS=true).
+# The libraries are the Debian 13 lists of Playwright for Chromium (its libraries, then its fonts
+# and virtual screen).
+ARG CI_TOOLS=false
+ARG CI_BUILD_PACKAGES="build-essential pkg-config python3 unzip xz-utils"
+ARG CI_BROWSER_PACKAGES="libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 \
+    libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 \
+    libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 \
+    libxrandr2 \
+    xvfb fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-scalable \
+    fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf"
+RUN case "$CI_TOOLS" in \
+      true) apt-get update \
+            && apt-get install -y --no-install-recommends $CI_BUILD_PACKAGES $CI_BROWSER_PACKAGES \
+            && apt-get clean ;; \
+      false|"") ;; \
+      *) echo "CI_TOOLS must be true or false, not: $CI_TOOLS" >&2; exit 1 ;; \
+    esac
 ARG RUCHE_UID=10001
 RUN useradd --uid "$RUCHE_UID" --create-home --shell /usr/sbin/nologin ruche \
     && mkdir -p /data /opt/ruche/runner && chown -R ruche:ruche /data /opt/ruche

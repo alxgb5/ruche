@@ -347,6 +347,8 @@ fn a_masked_proc_is_named_with_the_way_out() {
     assert!(hint.contains("systempaths=unconfined"), "{hint}");
     assert!(hint.contains("RUCHE_SANDBOX_NET=host"), "{hint}");
     assert!(hint.contains("MaskedPaths"), "{hint}");
+    // A hint, not a diagnosis: the failure can have another reason.
+    assert!(hint.contains("may be the cause"), "{hint}");
 }
 
 #[test]
@@ -358,6 +360,28 @@ fn nothing_is_said_when_nothing_is_mounted_over_proc() {
         "22 1 0:21 / / rw - overlay overlay rw\n23 22 0:5 / PROC rw - proc proc rw\n24 22 0:6 / PROC2/other rw - tmpfs t rw\n",
     );
     assert!(proc_masking_hint(&proc).is_none());
+}
+
+/// What an ordinary systemd host mounts under proc: an automount point and `binfmt_misc` on it.
+const HOST_MOUNTINFO: &str = "\
+23 22 0:5 / PROC rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n\
+31 23 0:28 / PROC/sys/fs/binfmt_misc rw,relatime shared:14 - autofs systemd-1 rw,direct\n\
+97 31 0:42 / PROC/sys/fs/binfmt_misc rw,nosuid,nodev,noexec,relatime shared:50 - binfmt_misc binfmt_misc rw\n";
+
+#[test]
+fn the_mounts_of_an_ordinary_host_are_not_masking() {
+    let t = TempDir::new();
+    let proc = fake_proc(&t, HOST_MOUNTINFO);
+    assert!(proc_masking_hint(&proc).is_none());
+}
+
+#[test]
+fn only_the_mounts_of_the_runtime_are_counted() {
+    let t = TempDir::new();
+    let proc = fake_proc(&t, &format!("{HOST_MOUNTINFO}{DOCKER_MOUNTINFO}"));
+    let hint = proc_masking_hint(&proc).expect("masked");
+    assert!(hint.contains("4 path(s)"), "{hint}");
+    assert!(!hint.contains("binfmt_misc"), "{hint}");
 }
 
 #[test]
@@ -387,4 +411,72 @@ fn a_short_output_is_not_cut() {
     assert_eq!(last_chars("abcdef", 3), "...def");
     // Characters, not bytes.
     assert_eq!(last_chars("ééééé", 2), "...éé");
+}
+
+// ---------------------------------------------------------------- `ruche sandbox-exec`
+
+/// A configuration without sandbox, as `sandbox-exec` receives it.
+fn plain_config(t: &TempDir) -> crate::config::Config {
+    use crate::config::vars;
+    t.file("runner/run.sh", "");
+    t.file("runner/.runner", "{}");
+    let env: HashMap<String, String> = [
+        (vars::DATA_DIR, t.dir("data").display().to_string()),
+        (vars::MODE, "persistent".to_string()),
+        (vars::LOG_LEVEL, "info".to_string()),
+        (vars::SHUTDOWN_GRACE_SECS, "3".to_string()),
+        (vars::RESTART_BACKOFF_MIN_SECS, "1".to_string()),
+        (vars::RESTART_BACKOFF_MAX_SECS, "2".to_string()),
+        (vars::RUNNER_DIR, t.dir("runner").display().to_string()),
+        (vars::RUNNER_ENTRYPOINT, "run.sh".to_string()),
+        (vars::SANDBOX, "none".to_string()),
+        (vars::SANDBOX_PATH, "/usr/bin:/bin".to_string()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect();
+    crate::config::Config::load(&env).unwrap().config
+}
+
+fn shell(script: &str) -> Vec<String> {
+    ["/bin/sh", "-c", script]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn sandbox_exec_gives_back_the_exit_code_and_removes_its_directories() {
+    let t = TempDir::new();
+    let config = plain_config(&t);
+    assert_eq!(exec(&config, &shell("exit 0")).await, Ok(0));
+    assert_eq!(exec(&config, &shell(": > made-here; exit 7")).await, Ok(7));
+    assert!(!config.core.data_dir.join(DIR_NAME).exists());
+}
+
+#[tokio::test]
+async fn sandbox_exec_builds_the_environment_from_scratch() {
+    let t = TempDir::new();
+    let config = plain_config(&t);
+    // Cargo sets this variable for the tests: a job must not see it, and its home is its own.
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+    let script =
+        "test -z \"$CARGO_MANIFEST_DIR\" && case \"$HOME\" in *selftest*) ;; *) exit 3 ;; esac";
+    assert_eq!(exec(&config, &shell(script)).await, Ok(0));
+}
+
+#[tokio::test]
+async fn sandbox_exec_says_what_is_wrong_with_the_command() {
+    let t = TempDir::new();
+    let config = plain_config(&t);
+    assert!(
+        exec(&config, &[])
+            .await
+            .unwrap_err()
+            .contains("give the command")
+    );
+    let missing = t.path().join("no-such-program").display().to_string();
+    let e = exec(&config, &[missing]).await.unwrap_err();
+    assert!(e.contains("cannot start"), "{e}");
+    assert!(!config.core.data_dir.join(DIR_NAME).exists());
 }

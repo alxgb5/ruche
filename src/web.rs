@@ -49,6 +49,7 @@ const STYLESHEET: &str = include_str!("../assets/app.css");
 const HTMX: &str = include_str!("../assets/htmx.min.js");
 const APP_SCRIPT: &str = include_str!("../assets/app.js");
 const COPY_SCRIPT: &str = include_str!("../assets/copy.js");
+const THEME_SCRIPT: &str = include_str!("../assets/theme.js");
 
 /// What the web part needs from the configuration.
 #[derive(Clone)]
@@ -242,6 +243,7 @@ pub fn router(state: Shared) -> Router {
         .route("/static/app.css", get(stylesheet))
         .route("/static/htmx.min.js", get(htmx_script))
         .route("/static/app.js", get(app_script))
+        .route("/static/theme.js", get(theme_script))
         .route("/setup", get(setup_page).post(setup_submit))
         .route("/login", get(login_page).post(login_submit))
         .route("/settings", get(settings_page))
@@ -419,6 +421,13 @@ async fn copy_script() -> impl IntoResponse {
     )
 }
 
+async fn theme_script() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        THEME_SCRIPT,
+    )
+}
+
 async fn login_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
     if current_session(&state, &headers).is_some() {
         return Redirect::to("/").into_response();
@@ -498,8 +507,9 @@ async fn logout(
     ([(SET_COOKIE, cookie)], Redirect::to("/login")).into_response()
 }
 
-/// The part of the dashboard that changes, built from the current state.
-async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
+/// The parts of the dashboard that change, built from the current state: the top one and the
+/// list of repositories (`swap`: as a piece of a live update).
+async fn live_parts(state: &Shared, csrf: &str, swap: bool) -> (maud::Markup, maud::Markup) {
     let view = match &state.repos {
         Some(cache) => Some(cache.get().await),
         None => None,
@@ -529,7 +539,7 @@ async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
         connected: runners.as_deref().unwrap_or(&[]),
         runtime_problem: state.runtime_problem.as_deref(),
     });
-    pages::live(&pages::Live {
+    let live = pages::Live {
         csrf,
         repos: view.as_ref(),
         runners: runners.as_deref(),
@@ -540,16 +550,26 @@ async fn live_part(state: &Shared, csrf: &str) -> maud::Markup {
         suggested_name: &suggested_app_name(),
         getting_started: &getting_started,
         runtime_problem: state.runtime_problem.as_deref(),
-    })
+    };
+    (pages::live(&live), pages::repositories(&live, swap))
 }
 
 async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
     let Some((_, csrf)) = current_session(&state, &headers) else {
         return Redirect::to("/login").into_response();
     };
-    let part = live_part(&state, &csrf).await;
-    let mut resp =
-        pages::dashboard(&csrf, state.settings.mode, state.settings.refresh, part).into_response();
+    let (top, repos) = live_parts(&state, &csrf, false).await;
+    // Connecting a repository only means something when Ruche manages runners per repository.
+    let connectable = state.runners.as_ref().is_some_and(|m| !m.is_persistent());
+    let mut resp = pages::dashboard(
+        &csrf,
+        state.settings.mode,
+        state.settings.refresh,
+        top,
+        repos,
+        connectable,
+    )
+    .into_response();
     // "Connect GitHub" posts to Ruche, which answers with a redirect to GitHub: browsers check that
     // redirect against the policy of the page that holds the form.
     if let Some(auth) = &state.auth {
@@ -581,7 +601,8 @@ async fn live_fragment(State(state): State<Shared>, headers: HeaderMap) -> Respo
     let Some((_, csrf)) = current_session(&state, &headers) else {
         return unauthorized();
     };
-    live_part(&state, &csrf).await.into_response()
+    let (top, repos) = live_parts(&state, &csrf, true).await;
+    maud::html! { (top) (repos) }.into_response()
 }
 
 /// Output of one slot: a fragment for the page script, a page otherwise.
