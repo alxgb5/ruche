@@ -18,6 +18,10 @@ cargo test -j 2 2>&1 | tee "$TMPDIR/test.log" | grep -E '^(test result|error|war
 step "hardcode check (self-test)";    scripts/check-hardcode.sh --self-test
 step "hardcode check";                scripts/check-hardcode.sh
 step "env doc check";                 scripts/check-env-doc.sh
+step "configuration reference (self-test)"; python3 -I scripts/config-reference.py --self-test
+step "configuration reference";       python3 -I scripts/config-reference.py --check
+step "site script (self-test)";       python3 -I scripts/site.py --self-test
+step "site sources";                  python3 -I scripts/site.py check-sources
 step "privacy check (self-test)";     scripts/check-privacy.sh --self-test
 step "privacy check";                 scripts/check-privacy.sh
 step "commit identities (self-test)"; scripts/check-commits.sh --self-test

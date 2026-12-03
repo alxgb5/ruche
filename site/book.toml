@@ -1,0 +1,12 @@
+# mdBook settings of the documentation. scripts/site.py copies this file next to the staged sources
+# and adds the addresses of the repository and of the site.
+[book]
+title = "Ruche documentation"
+language = "en"
+src = "src"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+smart-punctuation = false
+additional-css = ["ruche.css"]

@@ -12,6 +12,8 @@ Nothing has been released yet. This is what the first release will contain.
 
 ### Added
 
+- Installation guide, configuration reference (generated from `.env.example`) and the sources of a
+  public site with its build. The site is not published.
 - Just-in-time runners (`jit`): one disposable runner per job, and supervision of a runner configured
   by hand (`persistent`).
 - A `bubblewrap` sandbox for each runner and its jobs, with an optional private network (`pasta`).
