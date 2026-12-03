@@ -21,7 +21,8 @@ use tokio::process::Command;
 
 /// Directory of the throwaway slot inside the data directory (fixed internal name).
 const DIR_NAME: &str = "selftest";
-/// Longest part of the command's error output put in a message.
+/// Longest part of the command's output put in a message. A failure keeps the END of it: the
+/// reason a program stops is what it says last, after its warnings.
 const OUTPUT_MAX_CHARS: usize = 400;
 /// Name of the hidden command that tries one TCP connection (run inside the sandbox).
 pub const PROBE_COMMAND: &str = "net-probe";
@@ -233,10 +234,11 @@ async fn run_in(job: &Job<'_>) -> Result<String, String> {
             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
             text.push(' ');
             text.push_str(&String::from_utf8_lossy(&out.stderr));
-            let stderr: String = text.trim().chars().take(OUTPUT_MAX_CHARS).collect();
+            let text = text.trim();
             if out.status.success() {
-                Ok(stderr)
+                Ok(text.chars().take(OUTPUT_MAX_CHARS).collect())
             } else {
+                let stderr = last_chars(text, OUTPUT_MAX_CHARS);
                 let code = out
                     .status
                     .code()
@@ -257,6 +259,15 @@ async fn run_in(job: &Job<'_>) -> Result<String, String> {
             ))
         }
     }
+}
+
+/// The last `max` characters of `text`, marked when something was cut.
+fn last_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    format!("...{}", text.chars().skip(count - max).collect::<String>())
 }
 
 /// What the runner program in `dir` prints for its check arguments (its version), run like a job:

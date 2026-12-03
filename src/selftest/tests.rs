@@ -367,3 +367,24 @@ fn an_unreadable_mountinfo_says_nothing() {
     let proc = t.dir("empty-proc");
     assert!(proc_masking_hint(&proc).is_none());
 }
+
+#[tokio::test]
+async fn a_long_failure_keeps_its_end_where_the_reason_is() {
+    let t = TempDir::new();
+    let bwrap = exe(&t, "fake-bwrap", FAKE_BWRAP);
+    // Many warnings first, the reason last: as pasta and bwrap do in a container.
+    let script = "#!/bin/sh\nfor i in $(seq 1 40); do echo \"warning number $i: something harmless\" >&2; done\necho 'THE REASON: open /proc/2/ns/ns failed' >&2\nexit 1\n";
+    let s = settings(&t, script, bwrap, &["--version"]);
+    let e = run(&s).await.unwrap_err();
+    assert!(e.contains("THE REASON: open /proc/2/ns/ns failed"), "{e}");
+    assert!(e.contains("..."), "cut at the start, and said: {e}");
+    assert!(!e.contains("warning number 1:"), "{e}");
+}
+
+#[test]
+fn a_short_output_is_not_cut() {
+    assert_eq!(last_chars("abc", 10), "abc");
+    assert_eq!(last_chars("abcdef", 3), "...def");
+    // Characters, not bytes.
+    assert_eq!(last_chars("ééééé", 2), "...éé");
+}

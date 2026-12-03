@@ -340,7 +340,9 @@ fn run() -> ExitCode {
                 if ui.is_none() {
                     return Err(std::io::Error::other(message));
                 }
-                log_error!("{message}");
+                // One log line, whatever the program printed: a viewer or a search that shows the
+                // first line only would otherwise show a warning and hide the reason.
+                log_error!("{}", message.replace('\n', " | "));
                 log_error!(
                     "the runners are off: Ruche keeps serving its page with the reason; fix the cause and restart it"
                 );
