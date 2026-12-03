@@ -118,3 +118,33 @@ fn state_holds_only_names_and_numbers() {
         assert!(!text.to_lowercase().contains(word), "{word}");
     }
 }
+
+/// One directory of `tests/formats` per published version of Ruche (`docs/state-formats.md`).
+#[test]
+fn the_state_files_of_every_version_are_read() {
+    for (version, set) in crate::testutil::format_sets() {
+        let t = TempDir::new();
+        fs::copy(set.join(FILE_NAME), t.path().join(FILE_NAME)).unwrap();
+        let state = Store::new(t.path())
+            .load()
+            .unwrap_or_else(|e| panic!("{version}: {e}"));
+        assert_eq!(state.repos, ["example-owner/example-repo"], "{version}");
+        assert_eq!(state.slots[0].runner_id, 7, "{version}");
+        assert_eq!(state.pending[0].runner_id, 3, "{version}");
+    }
+}
+
+/// A change of what is written must come with a new format number and a new set of files.
+#[test]
+fn what_is_written_matches_the_newest_set() {
+    let (version, set) = crate::testutil::format_sets().pop().unwrap();
+    let expected: serde_json::Value =
+        serde_json::from_slice(&fs::read(set.join(FILE_NAME)).unwrap()).unwrap();
+    let t = TempDir::new();
+    fs::copy(set.join(FILE_NAME), t.path().join(FILE_NAME)).unwrap();
+    let store = Store::new(t.path());
+    store.save(&store.load().unwrap()).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+    assert_eq!(written, expected, "the format changed since {version}");
+}

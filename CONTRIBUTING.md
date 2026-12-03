@@ -55,6 +55,8 @@ must never pause or kill a process they did not start: use a fake process with a
 - Describe what, why, the proof (the output of `scripts/check.sh`, a real run if the change touches
   GitHub or the sandbox) and what is not proven.
 - Update `SPEC.md`, `.env.example` and the pages of `docs/` that the change touches.
+- Add a line under *Unreleased* in `CHANGELOG.md` for what a user would notice, and under
+  *Migration* for anything they must do or can no longer undo (`docs/state-formats.md`).
 - Open it as a draft; mark it ready when `scripts/check.sh` passes. CI runs the same script on the
   pull request. A change is merged after review and
   with the maintainer's approval, never with a failing check.

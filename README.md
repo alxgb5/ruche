@@ -74,7 +74,7 @@ runner, the sandbox) show the rest.
 
 ## What you need
 
-- A Linux host (x86-64 or arm64), a normal user, no root needed at run time. 8 GB of RAM is plenty.
+- A Linux x86-64 host, a normal user, no root needed at run time. 8 GB of RAM is plenty.
 - [`bubblewrap`](https://github.com/containers/bubblewrap) (`bwrap`) with user namespaces allowed, and
   optionally [`passt`](https://passt.top/) (`pasta`) for a private job network.
 - The **official runner**, extracted in a directory:
@@ -174,8 +174,8 @@ is in `SPEC.md` §8 and `docs/security-review.md`. Known limits, stated rather t
 ## What is and is not proven
 
 `docs/acceptance.md` lists each acceptance criterion with the test or run that shows it and what was
-not shown (for example: the GitHub App flow has been exercised against a mock, not yet against the
-real GitHub; the Docker files have not been run). Please read it before trusting a claim.
+not shown (for example: the renewal of the GitHub token after several hours has only been exercised
+against a mock, and the Docker deployment is little tested). Please read it before trusting a claim.
 
 ## Roadmap
 
@@ -184,10 +184,11 @@ list, connect and disconnect with just-in-time runners, supervision (limits, mem
 start-up self-test, `persistent` mode), live UI, runner updater, GitHub App connection, settings and
 first setup, redesign, documentation.
 
-Before a first release (not scheduled, not promised): a real run of the GitHub App flow, a run of the
-Docker files, a full scenario with real `bwrap` and `pasta` on a second host, a dependency scan, and
-continuous integration. Ideas not planned: opening a pull request that adds the workflow to a
-repository, scaling from webhooks, organization-level runners.
+Before the first release: a proven Docker and Coolify deployment, a security review of what changed
+since the last one, up-to-date documents, and a real renewal of the GitHub token. Changes are listed
+in [`CHANGELOG.md`](CHANGELOG.md); what a new version does with your data is in
+[state files and upgrades](docs/state-formats.md). Ideas not planned: scaling from webhooks,
+organization-level runners.
 
 ## Contributing
 

@@ -241,3 +241,55 @@ fn a_store_that_cannot_be_read_or_written_says_so_and_leaves_no_temporary_file()
     );
     assert!(nowhere.read().unwrap().is_none());
 }
+
+/// What `vault.bin` holds, sealed here with a key made for the test: no key is kept in the tree.
+fn seal(path: &Path, keyfile: &Path, plain: &[u8]) {
+    let key = Key::load(keyfile).unwrap();
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce).unwrap();
+    let mut buffer = plain.to_vec();
+    key.sealing_key()
+        .unwrap()
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(b"ruche vault v1"),
+            &mut buffer,
+        )
+        .unwrap();
+    let mut out = b"RGV1".to_vec();
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&buffer);
+    fs::write(path, out).unwrap();
+}
+
+/// One directory of `tests/formats` per published version of Ruche (`docs/state-formats.md`).
+/// The envelope (marker and associated data) is written out above on purpose: changing it in the
+/// code makes this fail.
+#[test]
+fn the_stores_of_every_version_are_read() {
+    for (version, set) in crate::testutil::format_sets() {
+        let t = TempDir::new();
+        let (v, keyfile) = vault(&t);
+        let plain = fs::read(set.join("vault.json")).unwrap();
+        seal(&t.path().join("vault.bin"), &keyfile, &plain);
+        let doc = v
+            .read()
+            .unwrap_or_else(|e| panic!("{version}: {e}"))
+            .unwrap();
+        assert_eq!(doc.app.unwrap().slug, "example-app", "{version}");
+        assert_eq!(doc.tokens.unwrap().access_expires, Some(1_000), "{version}");
+        assert_eq!(doc.password.unwrap().iterations, 7, "{version}");
+        assert!(doc.github_token.is_some(), "{version}");
+    }
+}
+
+/// A change of what is written must come with a new format number and a new set of files.
+#[test]
+fn what_is_written_matches_the_newest_set() {
+    let (version, set) = crate::testutil::format_sets().pop().unwrap();
+    let plain = fs::read(set.join("vault.json")).unwrap();
+    let expected: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_slice(&Document::from_json(&plain).unwrap().to_json().unwrap()).unwrap();
+    assert_eq!(written, expected, "the format changed since {version}");
+}

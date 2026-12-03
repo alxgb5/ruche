@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "repos": ["example-owner/example-repo"],
+  "slots": [
+    {
+      "id": "s1",
+      "repo": "example-owner/example-repo",
+      "runner_id": 7,
+      "runner_name": "example-s1"
+    }
+  ],
+  "pending": [{ "repo": "example-owner/example-repo", "runner_id": 3 }]
+}

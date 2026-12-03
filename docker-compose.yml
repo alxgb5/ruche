@@ -107,6 +107,9 @@ services:
       - apparmor=unconfined
       - systempaths=unconfined
     restart: unless-stopped
+    # Docker kills after 10 s unless told otherwise. Ruche waits RUCHE_SHUTDOWN_GRACE_SECS for its
+    # runners and then removes them from GitHub: this must stay well above it.
+    stop_grace_period: 60s
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
       interval: 30s

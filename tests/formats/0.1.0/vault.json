@@ -1,0 +1,16 @@
+{
+  "app": {
+    "client_id": "example-client-id",
+    "client_secret": "not-a-real-client-secret",
+    "slug": "example-app"
+  },
+  "tokens": {
+    "access": "not-a-real-token",
+    "access_expires": 1000,
+    "refresh": "not-a-real-refresh-token",
+    "refresh_expires": 2000,
+    "login": "example-owner"
+  },
+  "github_token": "not-a-real-token",
+  "password": { "salt": "0102", "iterations": 7, "hash": "090807" }
+}

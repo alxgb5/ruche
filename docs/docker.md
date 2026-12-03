@@ -1,9 +1,10 @@
 # Docker, Compose and Coolify
 
-> **Not tested by its author.** The development host has no Docker. `Dockerfile`,
-> `docker-compose.yml` and `docker-compose.local.yml` are written from the documented behaviour of
-> Docker, of Coolify and of `bubblewrap`; the first person to run them should expect to adjust
-> something and is asked to report it. What *is* checked on every change (`scripts/check-compose.sh`):
+> **Little tested.** The development host has no Docker. `Dockerfile`, `docker-compose.yml` and
+> `docker-compose.local.yml` are written from the documented behaviour of Docker, of Coolify and of
+> `bubblewrap`. The maintainer has deployed them on Coolify, which led to several fixes, and reports
+> that a workflow then succeeded there. Not reported: the `-ci` image, the volumes after a redeploy,
+> the live page behind the proxy, memory use. Expect to adjust something, and please report it. What *is* checked on every change (`scripts/check-compose.sh`):
 > every variable the compose file sets is documented, and the values it writes are a valid
 > configuration for the real binary. Everything else in Ruche is covered by `scripts/check.sh`.
 
@@ -67,8 +68,7 @@ To pin a version instead, give both values at build time (take them from the rel
 fresh volume: `docker build --build-arg RUNNER_VERSION=<x.y.z> --build-arg RUNNER_SHA256=<hash> -t ruche .`
 A volume that already exists keeps the runner it has (and the updater, which is on, keeps it current:
 set `RUCHE_RUNNER_AUTO_UPDATE: "false"` in the compose file to stop that). The archive name in the
-compose file is for `x64`; for `arm64` change `RUCHE_RUNNER_ASSET_PATTERN` and `/lib64` in the
-read-only binds.
+compose file is for `x64`. Only x86-64 is supported: nothing was tried on another architecture.
 
 ## Build tools and a headless browser (optional)
 
@@ -235,6 +235,9 @@ What to look at at the first deployment, and to report if it differs:
    the callback address it will give to GitHub).
 4. The health check turns healthy in under a minute.
 5. After a redeploy the password, the App and the runner are still there (the two volumes).
+
+Before upgrading to a new minor version, stop Ruche and copy the `ruche-data` volume
+([state files and upgrades](state-formats.md)).
 
 The `ruche-data` volume holds the state, the encrypted store **and the key of the store** (Ruche
 creates the key next to the data at the first start). That protects against a copy of the store file

@@ -60,6 +60,32 @@ impl Drop for TempDir {
     }
 }
 
+/// The sets of state files kept in `tests/formats`, one per version of Ruche, oldest first.
+pub fn format_sets() -> Vec<(String, PathBuf)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats");
+    let mut sets: Vec<(Vec<u64>, String, PathBuf)> = fs::read_dir(root)
+        .expect("tests/formats")
+        .map(|e| {
+            let path = e.expect("entry").path();
+            let name = path
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .to_string();
+            let number = name
+                .split('.')
+                .map(|n| n.parse().expect("a version"))
+                .collect();
+            (number, name, path)
+        })
+        .collect();
+    sets.sort();
+    assert!(!sets.is_empty());
+    sets.into_iter()
+        .map(|(_, name, path)| (name, path))
+        .collect()
+}
+
 /// What the mock server saw of a request.
 #[derive(Clone, Debug)]
 pub struct Recorded {
