@@ -167,6 +167,9 @@ user. Sandboxing reduces the risk, it does not remove it. The full threat model 
 is in `SPEC.md` §8 and `docs/security-review.md`. Known limits, stated rather than hidden:
 
 - With `RUCHE_SANDBOX_NET=host` a job can reach services on the host's loopback (use `pasta`).
+- `pasta` cuts off the loopback only: a job still reaches the local network, other containers of the
+  same Docker network and the cloud metadata address. Give Ruche a network with nothing else on it
+  and connect repositories you trust.
 - In `persistent` mode a job can read the runner's own credential files (use `jit`, which has none).
 - A key kept next to the data protects the encrypted store against a copy of the file only.
 - Nobody can promise that a sandbox escape does not exist: keep `bwrap` and the kernel updated.

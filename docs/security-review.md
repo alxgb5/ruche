@@ -16,7 +16,7 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 |---|---|---|---|
 | A job reads host files | `bwrap`: read-only system, cleared environment, only the slot directories writable | sandbox builder tests (every mount, every environment variable); a reviewer's runs with a real `bwrap` | the author's host forbids nested namespaces: the real-`bwrap` runs were done by the reviewer |
 | A job reads Ruche's secrets | not in the job environment; data directory, env file, log file, secret files and the store key refused as binds (read-only and writable, parent, same, child, through a link) | config tests for each case; release-binary check; a reviewer's real `bwrap` run showing the token unreachable | |
-| A job reaches the UI or local services | `RUCHE_SANDBOX_NET=pasta` (own loopback), start-up probe that a listener on the host loopback is NOT reachable | self-test tests with fake `pasta`; reviewer's real `pasta` runs | with `host` the loopback is reachable (warned at start) |
+| A job reaches the UI or local services | `RUCHE_SANDBOX_NET=pasta` (own loopback), start-up probe that a listener on the host loopback is NOT reachable | self-test tests with fake `pasta`; reviewer's real `pasta` runs | with `host` the loopback is reachable (warned at start). **`pasta` cuts off the loopback only**: a job still reaches everything else the host or container reaches, such as the other containers of its Docker network, the local network and the cloud metadata address (169.254.169.254). Give Ruche a network with nothing else on it and connect trusted repositories only |
 | A job steals the JIT configuration | single use, runner deleted after its job | tests of the lifecycle; real run | readable by the job during its life (documented) |
 | A job tampers with the runner or the next jobs | runner directory read-only, slot directories wiped | lifecycle tests; real runs; update keeps the old directory while a slot runs from it (reviewer's `bwrap` proof) | **`persistent` mode**: its work directory is shared by successive jobs and its credential files (`.credentials`, the private key) are readable by a job, so one job can tamper with the next and act as the runner: use it only for repositories you trust, or use `jit` |
 | A job exhausts RAM or CPU | cores, niceness, memory guard (pauses only job processes below our slots, never the listener), job time limit | watchdog and runner tests with fake processes; a real run showing the limits inherited | the guard was exercised with fake values and processes, not with a real memory squeeze |
@@ -61,3 +61,6 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 3. A proven Docker and Coolify deployment (`docs/docker.md` says what was not reported).
 4. A green dependency audit on `main` before the release. The archive and HTTP parsers have not
    been fuzzed.
+5. **For the maintainer, before any `v*` tag**: create the `release` environment with a required
+   reviewer (`docs/releasing.md`). It does not exist yet. That the release workflow can read its
+   rules with `actions: read` is not proven either: only a first tag will show it.
