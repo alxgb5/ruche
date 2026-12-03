@@ -69,6 +69,16 @@ PY
     grep -q -- "- $opt" "$1" || { echo "compose check: security_opt $opt is missing" >&2; status=1; }
   done
 
+  # Docker must not kill Ruche while it still waits for its runners.
+  local stop grace
+  stop=$(sed -n 's/^    stop_grace_period: *\([0-9][0-9]*\)s *$/\1/p' "$1" | head -n 1)
+  grace=$(awk -F'\t' '$1 == "RUCHE_SHUTDOWN_GRACE_SECS" { v = $2 } END { print v }' "$tmp/merged")
+  if [ -z "$stop" ]; then
+    echo "compose check: stop_grace_period (in seconds, as 60s) is missing" >&2; status=1
+  elif [[ "$grace" =~ ^[0-9]+$ ]] && [ "$stop" -le "$grace" ]; then
+    echo "compose check: stop_grace_period ($stop s) must exceed RUCHE_SHUTDOWN_GRACE_SECS ($grace s)" >&2; status=1
+  fi
+
   local documented; documented=$(grep -E '^RUCHE_[A-Z0-9_]+=' .env.example | cut -d= -f1 | sort -u)
   # The runner directory is EMPTY, as in a fresh container: Ruche installs the runner at its first start.
   mkdir -p "$tmp/data" "$tmp/opt/runner" "$tmp/bin"
@@ -131,6 +141,11 @@ self_test() {
   expect "a missing required variable fails" bad "$tmp/missing.yml"
   sed '/systempaths=unconfined/d' docker-compose.yml > "$tmp/no-systempaths.yml"
   expect "a compose file without systempaths=unconfined fails" bad "$tmp/no-systempaths.yml"
+  # Stopping: a missing or too short grace period of Docker.
+  sed '/^    stop_grace_period: /d' docker-compose.yml > "$tmp/no-grace.yml"
+  expect "a compose file without stop_grace_period fails" bad "$tmp/no-grace.yml"
+  sed 's/^    stop_grace_period: .*/    stop_grace_period: 10s/' docker-compose.yml > "$tmp/short-grace.yml"
+  expect "a stop_grace_period under Ruche's own delay fails" bad "$tmp/short-grace.yml"
   # The memory guard: the thresholds (set later on the settings page) need what the compose file gives.
   sed 's/^      RUCHE_MODE: jit$/      RUCHE_MODE: jit\n      RUCHE_RAM_LOW_MB: "512"\n      RUCHE_RAM_HIGH_MB: "1024"/' docker-compose.yml > "$tmp/ram.yml"
   expect "the memory thresholds are valid on top of the compose file" ok "$tmp/ram.yml"

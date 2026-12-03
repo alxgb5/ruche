@@ -1,0 +1,7 @@
+{
+  "format": 1,
+  "values": {
+    "RUCHE_IDLE_RUNNERS": "2",
+    "RUCHE_LOG_LEVEL": "debug"
+  }
+}

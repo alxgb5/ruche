@@ -1,6 +1,6 @@
 # Ruche specification
 
-Status: M0 to M5 are implemented and merged except M5d (this review, the packaging files, the README, the acceptance recap), which is in review. Nothing is released or published. What is and is not shown is in `docs/acceptance.md` and `docs/security-review.md`; the Docker files (`Dockerfile`, `docker-compose.yml`, `docs/docker.md`) have not been run.
+Status: M0 to M5 are implemented and merged. Nothing is released or published yet. What is and is not shown is in `docs/acceptance.md` and `docs/security-review.md`; the Docker deployment is little tested (`docs/docker.md`).
 
 Ruche is one small Rust binary that supervises **self-hosted GitHub Actions runners**. It keeps the
 official runner binary, registers runners through the GitHub API, runs each runner in a
@@ -355,7 +355,7 @@ page reached over plain HTTP on a non-loopback address (no secure cookie) shows 
 typed there can be read on the way.
 
 **The runner settings** (`POST /settings/runtime`, same checks) are the same screen's second part:
-the settings that bound the load, the limits and the behaviour of Ruche, kept in `settings.json` in the
+the settings that bound the load, the limits and the behaviour of Ruche, kept in `settings.json` (with a format number, `docs/state-formats.md`) in the
 data directory (no secret in it, mode 600, written atomically, read at start and at every reload).
 The list is **closed** (`prefs::FIELDS`, one test lists what must never be on it) and holds: the labels,
 the idle runners, the jobs at the same time, the poll interval and the runner group; the job limit, the

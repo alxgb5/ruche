@@ -22,6 +22,8 @@ use std::path::Path;
 
 /// Name of the file in the data directory (a fixed internal name).
 pub const FILE: &str = "settings.json";
+/// Version of the file format (`docs/state-formats.md`). A file without it is version 1.
+const FORMAT: u32 = 1;
 
 /// How a value is entered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +216,13 @@ pub fn applies_live(name: &str) -> bool {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
+    #[serde(default = "first_format")]
+    format: u32,
     values: BTreeMap<String, String>,
+}
+
+fn first_format() -> u32 {
+    1
 }
 
 /// The saved values. A missing file is no value at all; a file that is not valid, or that names a
@@ -226,8 +234,17 @@ pub fn read(data_dir: &Path) -> Result<BTreeMap<String, String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("cannot read {FILE}: {e}")),
     };
-    let doc: Document = serde_json::from_str(&text)
-        .map_err(|_| format!("{FILE} is not valid (delete it to forget the saved settings)"))?;
+    let invalid = || format!("{FILE} is not valid (delete it to forget the saved settings)");
+    // The format first: a newer file must be reported as such, not as a broken one.
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+    if let Some(format) = value.get("format").and_then(serde_json::Value::as_u64)
+        && format != u64::from(FORMAT)
+    {
+        return Err(format!(
+            "{FILE} has format {format}, which this Ruche cannot read: it was written by another version"
+        ));
+    }
+    let doc: Document = serde_json::from_value(value).map_err(|_| invalid())?;
     check_names(&doc.values)?;
     Ok(doc.values)
 }
@@ -247,6 +264,7 @@ pub fn check_names(values: &BTreeMap<String, String>) -> Result<(), String> {
 pub fn write(data_dir: &Path, values: &BTreeMap<String, String>) -> Result<(), String> {
     check_names(values)?;
     let text = serde_json::to_string_pretty(&Document {
+        format: FORMAT,
         values: values.clone(),
     })
     .map_err(|e| format!("cannot encode {FILE}: {e}"))?;

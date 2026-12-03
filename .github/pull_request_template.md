@@ -17,3 +17,4 @@
 - [ ] No value hardcoded: new settings are `RUCHE_*` variables in `.env.example` and `SPEC.md`
 - [ ] No secret and no personal data in the diff, the logs or the messages
 - [ ] `SPEC.md` and `docs/` updated where the change touches them
+- [ ] `CHANGELOG.md`: a line under Unreleased if a user would notice, with Migration if needed

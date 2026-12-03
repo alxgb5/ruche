@@ -679,9 +679,12 @@ fn slow_renewal(delay: Duration, tag: &'static str, revokes: Arc<AtomicUsize>) -
                 return json(200, serde_json::json!({"access_token": format!("renewed-{tag}"), "expires_in": 3600, "refresh_token": format!("refresh-{tag}")})).delayed(delay);
             }
             let code = body["code"].as_str().unwrap_or("");
+            // The second sign-in gets a long life: a renewal of the new connection would answer with
+            // the same text as the late one these tests look for.
+            let life = if code == "c2" { 3600 } else { 2 };
             return json(
                 200,
-                serde_json::json!({"access_token": format!("first-{code}"), "expires_in": 2, "refresh_token": format!("r-{code}")}),
+                serde_json::json!({"access_token": format!("first-{code}"), "expires_in": life, "refresh_token": format!("r-{code}")}),
             );
         }
         if line.starts_with("GET /user ") {

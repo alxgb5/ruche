@@ -161,3 +161,50 @@ fn the_help_texts_are_plain_text() {
         .unwrap();
     assert!(labels.help.contains("GitHub's own runners"));
 }
+
+#[test]
+fn a_file_of_another_format_is_refused_and_says_why() {
+    let t = TempDir::new();
+    let dir = t.dir("data");
+    // Whatever else a newer version put there.
+    t.file(
+        "data/settings.json",
+        r#"{"format":2,"values":{},"added":true}"#,
+    );
+    let e = read(&dir).unwrap_err();
+    assert!(
+        e.contains("format 2") && e.contains("another version"),
+        "{e}"
+    );
+}
+
+/// One directory of `tests/formats` per published version of Ruche (`docs/state-formats.md`).
+#[test]
+fn the_settings_files_of_every_version_are_read() {
+    for (version, set) in crate::testutil::format_sets() {
+        let t = TempDir::new();
+        let dir = t.dir("data");
+        let text = fs::read_to_string(set.join(FILE)).unwrap();
+        t.file("data/settings.json", &text);
+        let values = read(&dir).unwrap_or_else(|e| panic!("{version}: {e}"));
+        assert_eq!(
+            values.get(vars::IDLE_RUNNERS).map(String::as_str),
+            Some("2")
+        );
+    }
+}
+
+/// A change of what is written must come with a new format number and a new set of files.
+#[test]
+fn what_is_written_matches_the_newest_set() {
+    let (version, set) = crate::testutil::format_sets().pop().unwrap();
+    let expected: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(set.join(FILE)).unwrap()).unwrap();
+    let t = TempDir::new();
+    let dir = t.dir("data");
+    t.file("data/settings.json", &expected.to_string());
+    write(&dir, &read(&dir).unwrap()).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(FILE)).unwrap()).unwrap();
+    assert_eq!(written, expected, "the format changed since {version}");
+}

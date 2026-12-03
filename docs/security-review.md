@@ -41,14 +41,14 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
   redirect to another protocol; the GitHub client refuses `Link` headers outside the API address.
 - Archives are unpacked entry by entry (no absolute path, no `..`, no escaping link after real
   resolution, no hard link or device, bounded size).
-- **Not done**: a vulnerability scan of dependencies (`cargo audit` is not installed on the
-  development host) and a fuzzing run of the archive and HTTP parsers. Run `cargo audit` before any
-  release.
+- Dependencies are audited by the `dependency audit` job of the CI (every pull request and weekly).
+- **Not done**: a fuzzing run of the archive and HTTP parsers.
 
 ## Open items before a release
 
-1. Real run of the GitHub App flow (create the App from the UI, sign in, install, connect, a workflow
-   runs) on a throwaway account.
-2. A run of the Docker files.
-3. A full scenario with real `bwrap` and `pasta` on a second host.
-4. `cargo audit`.
+1. A review of what changed since this one: settings page, first runner installation, DNS of the
+   private network, the security options of the Compose file, "Prepare CI".
+2. A real renewal of the user token of the GitHub App (after several hours).
+3. A proven Docker and Coolify deployment (`docs/docker.md` says what was not reported).
+4. A green dependency audit on `main` before the release. The archive and HTTP parsers have not
+   been fuzzed.

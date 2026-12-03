@@ -14,9 +14,13 @@ on her own host (real `bubblewrap`, `pasta`, a real browser).
 - Shown by the reviewer, on her own host: `ruche run` in `persistent` mode with a **fake** runner (no
   GitHub) under a real `bwrap` and `pasta` (registration read-only, work directory kept, restart, nice
   inherited, clean stop), and three targeted proofs for the updater (see the table below).
-- **Not shown**: the full connect-and-run scenario with real `bwrap` by the author; the same
-  scenario through the **GitHub App** connection (the flow is tested against a mock only);
-  `docs/docker.md` files.
+- Shown by the reviewer on the real GitHub, through the **GitHub App**, with real `bwrap` and
+  `pasta`: App created from Ruche, sign-in, installation on one throwaway repository, an idle runner
+  in 6 s, a workflow succeeding in about 9 s, the disposable runner replaced; the first runner
+  installed from the real release (2.338.2).
+- Reported by the maintainer, without details: a workflow succeeded on a Coolify deployment.
+- **Not shown**: the full scenario by the author; the renewal of the user token of the App after
+  several hours (tested against a mock only).
 
 ## 2. Survives a reboot (no root, no systemd)
 
@@ -31,7 +35,8 @@ on her own host (real `bubblewrap`, `pasta`, a real browser).
 
 - Shown: real run, `Disconnect` leaves nothing on GitHub, nothing in the slot directories, nothing in
   the state file, nothing created again afterwards; tests of the failure paths (a runner that cannot
-  be deleted is kept and retried).
+  be deleted is kept and retried). With the App: no runner left on GitHub, slot directories empty,
+  token revoked.
 
 ## 4. Under 30 MB at idle, first page under 1 s
 
@@ -59,10 +64,11 @@ on her own host (real `bubblewrap`, `pasta`, a real browser).
 |---|---|---|
 | Live dashboard (event stream, htmx) | tests; a real Chromium replay by the reviewer (change appears without reload, no CSP violation) | long-running streams behind a buffering proxy |
 | Runner updater | real run: official runner 2.338.0 to 2.338.2 in 8 s, same registration, online again (sandbox off); the reviewer proved three points under a real `bwrap`: the old directory kept for a running job, the version read inside the sandbox with a cleared environment, a chained-link archive refused (by the unpacking code, not inside a sandbox) | a complete update under `bwrap`; an update while a real job runs |
-| GitHub App from the UI | tests against a mock (manifest, state, PKCE, renewal, races) | **the real GitHub** |
+| GitHub App from the UI | tests against a mock (manifest, state, PKCE, renewal, races); a real run by the reviewer (create, sign in, install, connect, disconnect) | a real renewal of the token |
 | Settings and first setup | tests, release-binary check, reviewer's real-browser replay | |
 | Redesign | every page looked at in a real browser by the reviewer in light; in dark the dashboard and the login page; on a 375 px mobile screen the dashboard | the other pages in dark and on mobile |
-| Docker / Coolify | nothing run | everything: see `docs/docker.md` |
+| Docker / Coolify | compose values checked on every change; deployed by the maintainer, who reports a successful workflow | a build or run by the author; the `-ci` image, volumes after a redeploy, the live page behind the proxy, memory: see `docs/docker.md` |
+| "Prepare CI" | tests against a mock | the real GitHub |
 
 ## Before a release
 
