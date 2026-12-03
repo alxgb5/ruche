@@ -775,6 +775,9 @@ default labels are added, and the behaviour of repositories that belong to an or
   separate job runs `cargo audit` there and every week; it is not meant to be a required check.
   `rust-toolchain.toml` fixes the compiler used here and in CI; `rust-version` in `Cargo.toml` stays
   the oldest one that must work.
+- **Releases** (`docs/releasing.md`): the maintainer alone puts a tag `vX.Y.Z`;
+  `.github/workflows/release.yml` checks it, builds, and prepares a draft release; the maintainer
+  publishes it.
 
 ## 11. Milestones
 
