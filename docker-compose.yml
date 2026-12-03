@@ -34,7 +34,8 @@ services:
       RUCHE_RUNNER_ARGS: run
       RUCHE_RUNNER_CHECK_ARGS: --version
       RUCHE_RUNNER_NAME_PREFIX: ruche-
-      RUCHE_RUNNER_LABELS: self-hosted,Linux,X64
+      # A variable of the platform: add your own label here to pick this instance in `runs-on`.
+      RUCHE_RUNNER_LABELS: ${RUCHE_RUNNER_LABELS:-self-hosted,Linux,X64}
       RUCHE_RUNNER_WORKER_NAME: Runner.Worker
       RUCHE_RUNNER_AUTO_UPDATE: "true"
       RUCHE_RUNNER_RELEASES_API_URL: https://api.github.com/repos/actions/runner/releases/latest

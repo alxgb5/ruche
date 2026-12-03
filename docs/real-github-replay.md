@@ -74,7 +74,7 @@ RUCHE_LOG_BUFFER_LINES=200
 | # | Step | Expected | Checked by |
 |---|---|---|---|
 | 1 | Dashboard, section GitHub: *Create my GitHub App*, a unique name, organization empty | GitHub's own page opens (the maintainer must be signed in to GitHub in this tab) | operator |
-| 2 | On GitHub's page the maintainer checks: name, **repository permissions Metadata read, Actions read, Administration read and write, nothing else**, no webhook, not public; creates the App | GitHub redirects the tab to `/github/app/callback`; Ruche says the App exists; the dashboard shows its slug and *Connect GitHub* | maintainer + operator |
+| 2 | On GitHub's page the maintainer checks: name, **repository permissions Metadata read, Actions read, Administration read and write, Contents read, nothing else**, no webhook, not public; creates the App | GitHub redirects the tab to `/github/app/callback`; Ruche says the App exists; the dashboard shows its slug and *Connect GitHub* | maintainer + operator |
 | 3 | In GitHub, the App's settings page: callback address is `<RUCHE_PUBLIC_URL>/github/callback`; webhook inactive; "Expire user authorization tokens" on | as stated; if "Expire" is off, note it and tell the author (the renewal path would not be exercised) | operator |
 | 4 | *Connect GitHub*, the maintainer authorizes on GitHub | back on Ruche: "GitHub connected", the dashboard says "Connected as <account>" | maintainer + operator |
 | 5 | *Choose the repositories the App can reach*: install on the maintainer's account, **Only select repositories, the sandbox repository only** | back on the dashboard, *Refresh*: the list holds the sandbox repository and nothing else | maintainer + operator |

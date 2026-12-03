@@ -53,6 +53,9 @@ the person with one machine (a home server, a small VPS) who wants disposable, s
   installation from the password to a first runner online.
 - **GitHub connection without a token in a file**: create your own GitHub App from the UI and sign in
   (`docs/github-connection.md`), or give a fine-grained token.
+- **Prepare CI** (on request): shows which jobs of a repository could move to your runners, by changing
+  `runs-on` only; with optional rights it opens a draft pull request. It never merges
+  ([details](docs/github-connection.md#prepare-ci)).
 - **Runner updates** (opt-in): newer official releases are checked against the SHA-256 in the release
   notes and installed.
 

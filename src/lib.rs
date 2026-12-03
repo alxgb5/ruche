@@ -2,6 +2,7 @@
 //! See `SPEC.md` for the design.
 
 pub mod admin;
+pub mod ci;
 pub mod config;
 pub mod ghauth;
 pub mod github;

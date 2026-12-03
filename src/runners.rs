@@ -1255,6 +1255,11 @@ impl Manager {
         v
     }
 
+    /// The labels given to the runners.
+    pub fn labels(&self) -> Vec<String> {
+        self.cfg().labels.clone()
+    }
+
     pub fn is_connected(&self, repo: &str) -> bool {
         lock(&self.inner).state.repos.iter().any(|r| r == repo)
     }

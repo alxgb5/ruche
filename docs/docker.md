@@ -35,7 +35,11 @@ variables of the platform and are not meant to be editable from the web page: th
 stolen session from running code outside the sandbox. To change one, edit the compose
 file.
 
-What bounds the load is set **on the settings page** instead (`docs/first-setup.md`): the labels, how
+The runner labels are a variable of the platform too: `RUCHE_RUNNER_LABELS` (default
+`self-hosted,Linux,X64`), a comma-separated list you can extend with a label of your own. They apply to
+every connected repository; redeploy to change them.
+
+What bounds the load is set **on the settings page** instead (`docs/first-setup.md`): how
 many runners wait and how many jobs run together, the poll interval, the limits (longest job, CPU
 cores, niceness, disk priority), the delays, the runner updates, the log level. The compose file gives
 the **memory guard** what it needs to read (`RUCHE_PROC_DIR`, `RUCHE_WATCHDOG_INTERVAL_SECS`), so

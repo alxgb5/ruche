@@ -158,3 +158,8 @@ ol.steps li.current .mark { color: var(--link); font-weight: 700; }
 ol.steps li.current { font-weight: 500; }
 ol.steps li.todo { color: var(--fg-muted); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* Prepare CI */
+textarea.file { display: block; width: 100%; font: 12px/1.45 var(--mono); padding: 0.75rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-subtle); color: var(--fg); white-space: pre; }
+label.check { font-weight: 600; }
+details { margin-top: 0.75rem; margin-bottom: 1rem; }

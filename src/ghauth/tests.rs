@@ -151,7 +151,7 @@ fn state_of(url: &str) -> String {
 }
 
 async fn create_app(s: &Scene) {
-    let form = s.auth.manifest_form("My Ruche", None).unwrap();
+    let form = s.auth.manifest_form("My Ruche", None, false).unwrap();
     s.auth
         .finish_manifest("good-code", &form.state)
         .await
@@ -200,7 +200,7 @@ fn values_put_in_an_address_are_encoded() {
 #[tokio::test]
 async fn the_manifest_asks_for_the_least_and_names_its_return_addresses() {
     let s = scene(github(Arc::new(AtomicUsize::new(0)), 3600)).await;
-    let form = s.auth.manifest_form("My Ruche", None).unwrap();
+    let form = s.auth.manifest_form("My Ruche", None, false).unwrap();
     assert!(
         form.action
             .starts_with(&format!("{}/settings/apps/new?state=", s.server.url())),
@@ -218,8 +218,8 @@ async fn the_manifest_asks_for_the_least_and_names_its_return_addresses() {
     assert_eq!(m["public"], false);
     assert_eq!(
         m["default_permissions"],
-        serde_json::json!({"metadata": "read", "actions": "read", "administration": "write"}),
-        "exactly the three repository permissions, nothing else"
+        serde_json::json!({"metadata": "read", "actions": "read", "administration": "write", "contents": "read"}),
+        "exactly these repository permissions, nothing that can change code"
     );
     assert_eq!(m["default_events"], serde_json::json!([]));
     assert!(m.get("hook_attributes").is_none(), "no webhook");
@@ -228,17 +228,17 @@ async fn the_manifest_asks_for_the_least_and_names_its_return_addresses() {
 #[tokio::test]
 async fn an_organization_has_its_own_address_and_bad_input_is_refused() {
     let s = scene(github(Arc::new(AtomicUsize::new(0)), 3600)).await;
-    let form = s.auth.manifest_form("x", Some("my-org")).unwrap();
+    let form = s.auth.manifest_form("x", Some("my-org"), false).unwrap();
     assert!(
         form.action
             .contains("/organizations/my-org/settings/apps/new?state="),
         "{}",
         form.action
     );
-    assert!(s.auth.manifest_form("x", Some("a/../b")).is_err());
-    assert!(s.auth.manifest_form("", None).is_err());
-    assert!(s.auth.manifest_form(&"n".repeat(35), None).is_err());
-    assert!(s.auth.manifest_form("bad\nname", None).is_err());
+    assert!(s.auth.manifest_form("x", Some("a/../b"), false).is_err());
+    assert!(s.auth.manifest_form("", None, false).is_err());
+    assert!(s.auth.manifest_form(&"n".repeat(35), None, false).is_err());
+    assert!(s.auth.manifest_form("bad\nname", None, false).is_err());
 }
 
 #[tokio::test]
@@ -272,13 +272,13 @@ async fn the_apps_identity_is_kept_and_its_private_key_and_webhook_secret_are_no
         );
     }
     // A second App cannot be made while one is set up.
-    assert!(s.auth.manifest_form("again", None).is_err());
+    assert!(s.auth.manifest_form("again", None, false).is_err());
 }
 
 #[tokio::test]
 async fn a_return_from_github_that_this_ruche_did_not_start_is_refused() {
     let s = scene(github(Arc::new(AtomicUsize::new(0)), 3600)).await;
-    let form = s.auth.manifest_form("x", None).unwrap();
+    let form = s.auth.manifest_form("x", None, false).unwrap();
     // Unknown state.
     assert!(s.auth.finish_manifest("good-code", "nope").await.is_err());
     // A bad code.
@@ -341,7 +341,7 @@ async fn a_state_expires() {
         None,
     )
     .await;
-    let form = s.auth.manifest_form("x", None).unwrap();
+    let form = s.auth.manifest_form("x", None, false).unwrap();
     tokio::time::sleep(Duration::from_millis(250)).await;
     let e = s
         .auth
@@ -357,7 +357,7 @@ async fn a_state_expires() {
 #[tokio::test]
 async fn a_refused_conversion_is_a_plain_error() {
     let s = scene(github(Arc::new(AtomicUsize::new(0)), 3600)).await;
-    let form = s.auth.manifest_form("x", None).unwrap();
+    let form = s.auth.manifest_form("x", None, false).unwrap();
     let e = s
         .auth
         .finish_manifest("expired-code", &form.state)
@@ -382,7 +382,10 @@ async fn an_app_given_by_the_environment_is_used_and_cannot_be_changed_here() {
     .await;
     let v = s.auth.view();
     assert!(v.app_from_env && v.app_slug.as_deref() == Some("env-app"));
-    assert!(s.auth.manifest_form("x", None).is_err(), "no second App");
+    assert!(
+        s.auth.manifest_form("x", None, false).is_err(),
+        "no second App"
+    );
     assert!(
         s.auth
             .forget_app()
@@ -895,4 +898,16 @@ async fn disconnecting_revokes_the_token_at_github_and_a_failure_to_do_so_change
     connect(&s).await;
     s.auth.disconnect().await.unwrap();
     assert!(!s.auth.view().connected && stored(&s).tokens.is_none());
+}
+
+#[tokio::test]
+async fn the_rights_to_write_are_asked_only_when_chosen() {
+    let s = scene(github(Arc::new(AtomicUsize::new(0)), 3600)).await;
+    let form = s.auth.manifest_form("x", None, true).unwrap();
+    assert!(form.write);
+    let m: serde_json::Value = serde_json::from_str(&form.manifest).unwrap();
+    assert_eq!(
+        m["default_permissions"],
+        serde_json::json!({"metadata": "read", "actions": "read", "administration": "write", "contents": "write", "pull_requests": "write", "workflows": "write"}),
+    );
 }

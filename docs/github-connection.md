@@ -17,7 +17,7 @@ anyone else's account.
 2. Resource owner: you (or the organization). Repository access: only the repositories you want to
    manage.
 3. Repository permissions: **Administration: Read and write**, **Actions: Read-only** (Metadata:
-   Read-only is added for you).
+   Read-only is added for you). Add **Contents: Read-only** for "Prepare CI" on private repositories.
 4. Put it in a file readable only by you (`chmod 600`) and set `RUCHE_GITHUB_AUTH=token` and
    `RUCHE_GITHUB_TOKEN_FILE=/path/to/that/file`, plus the other variables of `.env.example`.
 
@@ -44,7 +44,9 @@ anyone else's account.
 4. Start Ruche and sign in to the UI. In the **GitHub** section press **Create my GitHub App**, give
    the App a name (GitHub App names are unique across GitHub) and, for an organization, its name.
 5. GitHub shows a page to confirm: check the name and the permissions (Metadata read, Actions read,
-   Administration read and write; no webhook) and create it. GitHub sends you back to Ruche.
+   Administration read and write, Contents read; no webhook) and create it. GitHub sends you back to
+   Ruche. The optional box of the form also asks for the rights to write that "Prepare CI" can use
+   (see below); leave it unchecked if you do not want them.
 6. Press **Connect GitHub**, authorize on GitHub. You are back on the dashboard, connected.
 7. Press **Choose the repositories the App can reach** and install the App on the repositories you
    want (choose "Only select repositories"). The repository list in Ruche shows exactly those.
@@ -59,9 +61,47 @@ settings, Applications.
 
 Create a GitHub App (Settings, Developer settings, GitHub Apps, New): homepage `RUCHE_PUBLIC_URL`,
 callback address `{RUCHE_PUBLIC_URL}/github/callback`, "Expire user authorization tokens" on, webhook
-inactive, repository permissions Metadata read, Actions read, Administration read and write. Then set
+inactive, repository permissions Metadata read, Actions read, Administration read and write, Contents
+read. Then set
 `RUCHE_GITHUB_APP_CLIENT_ID`, `RUCHE_GITHUB_APP_SLUG` and `RUCHE_GITHUB_APP_CLIENT_SECRET` (or `_FILE`)
 together; the UI then skips the creation step.
+
+## Prepare CI
+
+On a connected repository, **Prepare CI** reads `.github/workflows` on the default branch and shows
+which jobs could run on Ruche. It only runs when you press it. The only thing it ever changes is the
+`runs-on` of a job, set to the labels of `RUCHE_RUNNER_LABELS`; a `runs-on` that is an expression, a
+runner group or a reusable workflow, and a job that needs Windows, macOS, ARM or Docker, are left to
+you. Steps likely to fail here (`sudo`, `apt`, Docker) are pointed out. Check the result before
+merging: a job can still miss a tool of the runner image (`docs/docker.md`).
+
+| Rights of the App on the repository | What you get |
+|---|---|
+| Metadata, Actions, Administration only | Public repositories can be read; private ones cannot. |
+| + Contents: Read-only (default for a new App) | The analysis, the new content of each file to copy, and a link to edit it on GitHub. |
+| Contents, Pull requests and Workflows: Read and write (optional) | The same, and a button that opens a **draft** pull request from a new `ruche/prepare-ci-...` branch. |
+
+Ruche never writes to the default branch and never merges. This is a promise of Ruche's code, not a
+limit of the permission: Contents and Workflows write let whoever holds Ruche's access change your
+code and your workflows. Protect your default branch, and grant them only if you want the button.
+
+**Public repositories.** GitHub advises against self-hosted runners on a public repository: a pull
+request from anyone can run code on your server. Ruche warns, and asks you to confirm before it opens
+a pull request.
+
+### Adding the permissions to an App that already exists
+
+No second App is needed.
+
+1. On GitHub, open the settings of the account or organization that owns the App: Developer settings,
+   GitHub Apps, **Edit**, **Permissions & events**.
+2. Under Repository permissions set **Contents** to Read-only. For the optional button set
+   **Contents**, **Pull requests** and **Workflows** to Read and write. Save changes.
+3. Each account where the App is installed must **approve** the new permissions (GitHub asks it by
+   e-mail and in the installation's settings). Until then the old ones stay, and Ruche keeps working.
+4. Open "Prepare CI" again. If GitHub still refuses, press *Disconnect* then *Connect GitHub*.
+
+In token mode Ruche only shows the changes, without a link to edit.
 
 ## What is kept, and where
 
