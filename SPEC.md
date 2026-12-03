@@ -451,7 +451,7 @@ Network (`RUCHE_SANDBOX_NET`):
   (a container), **`pasta` must be a 2025 release or newer**: from the source, the 2023 release (Debian
   12) clones with a new PID namespace but no mount namespace and mounts no `/proc`, so `bwrap`, process
   1 there, does not find its own child (`open /proc/2/ns/ns failed`); the 2025 release adds the mount
-  namespace and mounts `/proc`. The container image is Debian 13 for that reason. The self-test stops
+  namespace and mounts `/proc`. The container image is Debian 13 for that reason. An optional build setting (`CI_TOOLS`, off by default) adds compilers and the system libraries of a headless Chromium, since a job has no root to install them. The self-test stops
   on it like on any sandbox that cannot start.
 - Start-up network check with `pasta` (after the runner's check command): the Ruche program runs
   inside the sandbox (`ruche net-probe`) and must connect to the GitHub API host **by its name**

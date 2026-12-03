@@ -4,6 +4,7 @@
 # built-in default). What stays for you, each with a default you can leave alone:
 #   RUCHE_PUBLIC_URL        the address your browser uses. On Coolify it comes from the domain of the
 #                           service (the generated SERVICE_URL variable); elsewhere set it yourself.
+#   IMAGE_CI_TOOLS          true: a bigger image with build tools and browser libraries for the jobs.
 #   RUCHE_SANDBOX_NET       pasta (default: jobs get a network of their own) or host (see docs/docker.md).
 #   RUCHE_UI_TRUSTED_PROXY  the address of the reverse proxy in front, so that the login throttle sees
 #                           the real client (empty: every client looks like the proxy, and Ruche says so
@@ -14,6 +15,11 @@ services:
   ruche:
     build:
       context: .
+      args:
+        # IMAGE_CI_TOOLS=true adds compilers (make, g++) and the system libraries of a headless
+        # Chromium (Playwright) to the image, about 630 MB more: see docs/docker.md. Not a RUCHE_*
+        # name on purpose: Ruche refuses to start on a RUCHE_* variable it does not know.
+        CI_TOOLS: ${IMAGE_CI_TOOLS:-false}
     image: ruche:local
     # The UI listens on the container's own interface on 8080; Coolify's proxy reaches it there (the
     # SERVICE_URL variable below also tells Coolify which port to route to). Nothing is published on
