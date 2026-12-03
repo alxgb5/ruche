@@ -55,6 +55,8 @@
   }
 }
 * { box-sizing: border-box; }
+/* Whatever a rule below says of its layout, a hidden element stays hidden. */
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 var(--font); }
 a { color: var(--link); text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -99,6 +101,18 @@ tbody tr:hover { background: var(--bg-subtle); }
 td:first-child { font-weight: 600; word-break: break-word; }
 td form { display: inline; margin: 0; }
 
+/* A long list scrolls in its box, under its column titles; the search and filters stay above */
+.filters { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.75rem; margin-bottom: 0.75rem; }
+.filters input[type="search"] { flex: 1 1 14rem; width: auto; }
+.filters select { display: inline-block; flex: 0 0 auto; width: auto; }
+.filters p { margin: 0; font-size: 0.85rem; }
+.filters p:empty { display: none; }
+#repo-list { margin: 0; }
+#repo-list > :not(.repo-scroll) { margin-left: 1rem; margin-right: 1rem; }
+#repo-list > form:last-child, #repo-list > p:last-child { margin-bottom: 1rem; }
+.repo-scroll { max-height: min(32rem, 70vh); overflow: auto; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.repo-scroll thead th { position: sticky; top: 0; z-index: 1; border-bottom: 0; box-shadow: inset 0 -1px var(--border); }
+
 /* Badges and states */
 .badge { display: inline-block; padding: 0 0.5rem; border: 1px solid var(--border); border-radius: 2rem; font-size: 0.75rem; font-weight: 500; color: var(--fg-muted); line-height: 1.4rem; }
 .slot { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0 0.6rem; border: 1px solid var(--border); border-radius: 2rem; font-size: 0.8rem; font-weight: 500; line-height: 1.4rem; }
@@ -120,7 +134,7 @@ button.danger:hover { background: var(--danger); border-color: var(--danger); co
 button.small { margin: 0; padding: 0.1rem 0.5rem; font-size: 0.78rem; }
 label { display: block; margin: 0.75rem 0 0.25rem; font-weight: 600; font-size: 0.85rem; }
 select { display: block; width: 100%; max-width: 28rem; padding: 0.4rem 0.6rem; font: inherit; border: 1px solid var(--btn-border); border-radius: var(--radius); background: var(--bg); color: var(--fg); }
-input[type="text"], input[type="password"] { display: block; width: 100%; max-width: 28rem; padding: 0.4rem 0.6rem; font: inherit; border: 1px solid var(--btn-border); border-radius: var(--radius); background: var(--bg); color: var(--fg); }
+input[type="text"], input[type="password"], input[type="search"] { display: block; width: 100%; max-width: 28rem; padding: 0.4rem 0.6rem; font: inherit; border: 1px solid var(--btn-border); border-radius: var(--radius); background: var(--bg); color: var(--fg); }
 input[type="text"]:disabled { background: var(--bg-subtle); color: var(--fg-muted); cursor: not-allowed; }
 main.narrow input { max-width: none; }
 main.narrow button { width: 100%; margin-top: 1rem; padding: 0.45rem; }
@@ -144,6 +158,7 @@ pre { margin: 0; padding: 0.75rem 1rem; overflow: auto; font: 12px/1.45 var(--mo
   td { padding: 0.25rem 1rem; border: 0; }
   td:first-child { padding-top: 0.5rem; }
   header { gap: 0.5rem 1rem; }
+  .filters input[type="search"], .filters select { flex: 1 1 100%; max-width: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
   button, a { transition: background-color 0.1s, color 0.1s; }
