@@ -17,6 +17,15 @@ use std::time::Duration;
 /// history cache, requests to this site only.
 const HTMX_CONFIG: &str = r#"{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0,"selfRequestsOnly":true}"#;
 
+/// The themes of the page: the value kept by the browser (empty: the default) and its name. Each
+/// non-empty value has its block of variables in `app.css`; `theme.js` applies it.
+pub const THEMES: [(&str, &str); 4] = [
+    ("", "Classic"),
+    ("modern", "Modern"),
+    ("mono", "Mono"),
+    ("violet", "Violet"),
+];
+
 /// The mark: a hexagon (a honeycomb cell), drawn for Ruche.
 fn brand() -> Markup {
     html! {
@@ -32,6 +41,12 @@ fn topbar(csrf: &str) -> Markup {
             h1 { a href="/" { (brand()) } }
             a href="/settings" { "Settings" }
             a href="/config" { "Configuration" }
+            // Shown by `theme.js`: without the script there is nothing to choose.
+            select id="theme" aria-label="Theme" hidden {
+                @for (value, name) in THEMES {
+                    option value=(value) { "Theme: " (name) }
+                }
+            }
             form method="post" action="/logout" {
                 input type="hidden" name="csrf" value=(csrf);
                 button type="submit" { "Sign out" }
@@ -55,6 +70,8 @@ fn layout(title: &str, refresh: Option<Duration>, live: bool, body: Markup) -> M
                     script src="/static/htmx.min.js" defer {}
                     script src="/static/app.js" defer {}
                 }
+                // Not deferred: the chosen theme is set before anything is drawn.
+                script src="/static/theme.js" {}
                 title { (title) " - Ruche" }
                 link rel="stylesheet" href="/static/app.css";
             }

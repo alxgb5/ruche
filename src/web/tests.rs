@@ -198,7 +198,132 @@ async fn login_page_renders_a_form_without_inline_script() {
     assert_eq!(resp.status(), StatusCode::OK);
     let html = text(resp).await;
     assert!(html.contains("type=\"password\""));
-    assert!(!html.contains("<script"));
+    // The theme script only, from this site: no inline script, nothing else.
+    assert_eq!(html.matches("<script").count(), 1);
+    assert!(html.contains("<script src=\"/static/theme.js\"></script>"));
+}
+
+#[tokio::test]
+async fn the_theme_script_is_served_without_a_session() {
+    let app = app_with(settings());
+    let resp = send(&app, Req::get("/static/theme.js")).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        header(&resp, "content-type")
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+}
+
+/// The theme blocks of the stylesheet: (theme, dark, variables).
+fn theme_blocks(css: &str) -> Vec<(String, bool, std::collections::HashMap<String, String>)> {
+    let mut text = String::new();
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        text.push_str(&rest[..start]);
+        rest = &rest[start + rest[start..].find("*/").expect("closed comment") + 2..];
+    }
+    text.push_str(rest);
+    let (mut blocks, mut open, mut buffer) = (Vec::new(), Vec::<String>::new(), String::new());
+    for c in text.chars() {
+        match c {
+            '{' => {
+                open.push(buffer.trim().to_string());
+                buffer.clear();
+            }
+            '}' => {
+                let selector = open.pop().expect("balanced braces");
+                let theme = selector.strip_prefix(":root").map(|s| {
+                    s.trim_start_matches("[data-theme=\"")
+                        .trim_end_matches("\"]")
+                });
+                if let Some(theme) = theme {
+                    let vars = buffer
+                        .split(';')
+                        .filter_map(|d| d.trim().strip_prefix("--")?.split_once(':'))
+                        .map(|(k, v)| (k.to_string(), v.trim().to_string()))
+                        .collect();
+                    let dark = open
+                        .iter()
+                        .any(|s| s.contains("prefers-color-scheme: dark"));
+                    blocks.push((theme.to_string(), dark, vars));
+                }
+                buffer.clear();
+            }
+            _ => buffer.push(c),
+        }
+    }
+    blocks
+}
+
+/// Relative luminance of `#rrggbb` (WCAG).
+fn luminance(colour: &str) -> f64 {
+    let hex = colour.strip_prefix('#').expect("a hex colour");
+    assert_eq!(hex.len(), 6, "an opaque colour: {colour}");
+    let part = |i: usize| {
+        let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * part(0) + 0.7152 * part(2) + 0.0722 * part(4)
+}
+
+#[test]
+fn every_theme_is_defined_and_readable_in_light_and_dark() {
+    let blocks = theme_blocks(include_str!("../../assets/app.css"));
+    let find = |theme: &str, dark: bool| {
+        blocks
+            .iter()
+            .find(|(t, d, _)| t == theme && *d == dark)
+            .map(|(_, _, v)| v.clone())
+    };
+    // Text on its background: 4.5 to 1; states seen under the pointer: 3 to 1.
+    let pairs: [(&str, &str, f64); 17] = [
+        ("fg", "bg", 4.5),
+        ("fg", "card", 4.5),
+        ("fg", "bg-subtle", 4.5),
+        ("fg", "btn-bg", 4.5),
+        ("fg", "btn-hover", 4.5),
+        ("fg", "danger-bg", 4.5),
+        ("fg-muted", "bg", 4.5),
+        ("fg-muted", "card", 4.5),
+        ("fg-muted", "bg-subtle", 4.5),
+        ("link", "bg", 4.5),
+        ("link", "card", 4.5),
+        ("link", "bg-subtle", 4.5),
+        ("header-fg", "header-bg", 4.5),
+        ("primary-fg", "primary", 4.5),
+        ("primary-fg", "primary-hover", 3.0),
+        ("danger", "btn-bg", 4.0),
+        ("danger-fg", "danger", 3.0),
+    ];
+    for (theme, name) in pages::THEMES {
+        assert!(find(theme, false).is_some(), "{name} has no block");
+        for dark in [false, true] {
+            // As the browser cascades: the default, its dark half, the theme, its dark half.
+            let mut vars = find("", false).unwrap();
+            if dark {
+                vars.extend(find("", true).unwrap());
+            }
+            if !theme.is_empty() {
+                vars.extend(find(theme, false).unwrap());
+                if dark {
+                    vars.extend(find(theme, true).unwrap_or_default());
+                }
+            }
+            for (front, back, least) in pairs {
+                let (a, b) = (luminance(&vars[front]), luminance(&vars[back]));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(
+                    ratio >= least,
+                    "{name} (dark: {dark}): {front} on {back} is {ratio:.2}, under {least}"
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
