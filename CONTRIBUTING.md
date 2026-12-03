@@ -22,7 +22,10 @@ scripts/check.sh              # the gate: run it once before opening a pull requ
 `scripts/check.sh` runs formatting, `clippy` with warnings as errors, the tests, a check that no
 value is hardcoded in the source, that every `RUCHE_*` variable is documented in both `.env.example`
 and `SPEC.md`, that no personal data or secret is in the tree, the memory and speed budget, and a
-run of the release binary (start, reload, lock, shutdown, first setup). While you work, run only the
+run of the release binary (start, reload, lock, shutdown, first setup). It also checks that
+`docs/configuration.md` was regenerated after a change of `.env.example`
+(`scripts/config-reference.py`) and that every document has its place on the site
+(`site/README.md`). While you work, run only the
 tests of the module you change (`cargo test --lib -- module::`); do not loop the whole suite.
 
 It also checks the commits of your branch against `origin/main` (`scripts/check-commits.sh`): no commit

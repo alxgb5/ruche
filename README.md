@@ -87,11 +87,10 @@ runner, the sandbox) show the rest.
 ```sh
 git clone https://github.com/alxgb5/ruche && cd ruche
 cargo build --release          # the binary is target/release/ruche
-cp .env.example ruche.env      # every setting is a RUCHE_* variable, documented in this file
-chmod 600 ruche.env
+install -m 600 /dev/null ruche.env   # your settings; .env.example documents every RUCHE_* variable
 ```
 
-Fill `ruche.env`. A complete example for `jit` mode with a token, the UI on loopback and `bwrap`
+Fill `ruche.env` (do not copy `.env.example`: its placeholder values are refused). A complete example for `jit` mode with a token, the UI on loopback and `bwrap`
 (adapt the paths and **the list of system directories to the host**: every entry must exist, and a
 runner that cannot start inside the sandbox stops Ruche at start with the reason; the set below
 passes `ruche check-config` and the start-up self-test on an x86-64 Ubuntu, where `/lib64` exists):
@@ -145,6 +144,9 @@ With no `RUCHE_UI_PASSWORD`, Ruche prints a one-time **setup code** on its conso
 <http://127.0.0.1:8080>, enter the code and choose your password (`docs/first-setup.md`). Then connect
 a repository: a runner is online in seconds and your workflow's `runs-on` labels (`self-hosted`,
 `linux`, ...) select it. Ruche refuses to start with a message naming any variable that is missing.
+
+Step by step, with an uninstall: [installation](docs/installation.md). Every variable:
+[configuration reference](docs/configuration.md).
 
 Next steps: `docs/operations.md` (cron lines to survive a reboot, reload, limits, `pasta`, supervising
 an existing runner, updates), `docs/github-connection.md` (create your own GitHub App instead of a

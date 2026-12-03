@@ -1,0 +1,47 @@
+:root {
+  --paper: #f7f5ef;
+  --ink: #24262b;
+  --muted: #5f636b;
+  --amber: #f7c948;
+  --card: #ffffff;
+  --line: #e0dccf;
+  --link: #7a5a00;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #24262b;
+    --ink: #f7f5ef;
+    --muted: #d5d8de;
+    --card: #2d3036;
+    --line: #42464f;
+    --link: #f7c948;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1.0625rem/1.6 system-ui, sans-serif;
+}
+a { color: var(--link); }
+a:focus-visible { outline: 3px solid var(--amber); outline-offset: 2px; }
+.bar, main, footer { max-width: 62rem; margin: 0 auto; padding: 0 1.25rem; }
+.bar { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; justify-content: space-between; padding-top: 1rem; }
+.brand { display: flex; gap: .5rem; align-items: center; font-weight: 700; color: var(--ink); text-decoration: none; }
+nav { display: flex; gap: 1.25rem; }
+h1 { font-size: clamp(1.9rem, 5vw, 2.9rem); line-height: 1.15; margin: 3rem 0 1rem; }
+h2 { font-size: 1.25rem; line-height: 1.3; }
+.lead { font-size: 1.2rem; color: var(--muted); max-width: 44rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; }
+.button { padding: .6rem 1.1rem; border: 1px solid var(--line); border-radius: .4rem; color: var(--ink); text-decoration: none; background: var(--card); }
+.button.primary { background: var(--amber); border-color: var(--amber); color: #24262b; font-weight: 600; }
+.status { color: var(--muted); font-size: .95rem; }
+figure { margin: 2.5rem 0; }
+figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: .5rem; }
+figcaption { color: var(--muted); font-size: .9rem; margin-top: .5rem; }
+.cards { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(22rem, 100%), 1fr)); }
+.cards article { background: var(--card); border: 1px solid var(--line); border-radius: .5rem; padding: 0 1.25rem; }
+.steps li, .limits li { margin-bottom: .6rem; }
+code { font-size: .92em; overflow-wrap: anywhere; }
+footer { border-top: 1px solid var(--line); margin-top: 3rem; padding-top: 1rem; padding-bottom: 2rem; color: var(--muted); font-size: .9rem; }

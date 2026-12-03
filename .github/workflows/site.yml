@@ -1,0 +1,52 @@
+# Builds the public site (site/README.md) and checks its links. It deploys nothing and uploads
+# nothing: publishing it is a separate decision, with a workflow of its own.
+name: Site
+
+on:
+  pull_request:
+    paths:
+      - "site/**"
+      - "docs/**"
+      - "*.md"
+      - ".env.example"
+      - "scripts/site.py"
+      - "scripts/config-reference.py"
+      - ".github/workflows/site.yml"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: site build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: mdBook, at a fixed version and hash
+        env:
+          VERSION: "0.5.4"
+          SHA256: 5222beabd3e37dc5be0d18ff99b79058469354db5c220153a1b92db5ba12be89
+        run: |
+          mkdir "$RUNNER_TEMP/mdbook" && cd "$RUNNER_TEMP/mdbook"
+          curl -fsSL -o mdbook.tar.gz "https://github.com/rust-lang/mdBook/releases/download/v$VERSION/mdbook-v$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  mdbook.tar.gz" | sha256sum -c
+          tar -xzf mdbook.tar.gz
+          echo "MDBOOK=$PWD/mdbook" >> "$GITHUB_ENV"
+      - name: Build and check
+        env:
+          SITE_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          SITE_REF: ${{ github.event.repository.default_branch }}
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+        run: |
+          python3 -I scripts/config-reference.py --check
+          python3 -I scripts/site.py build "$RUNNER_TEMP/site"
+          python3 -I scripts/site.py check "$RUNNER_TEMP/site"

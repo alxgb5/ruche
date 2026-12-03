@@ -1,0 +1,5 @@
+/* The palette of the Ruche artwork, on top of the mdBook themes. */
+.light { --links: #7a5a00; --sidebar-active: #7a5a00; }
+.navy { --links: #f7c948; --sidebar-active: #f7c948; }
+.sidebar .sidebar-scrollbox a.active { font-weight: 600; }
+.content table { display: block; overflow-x: auto; }

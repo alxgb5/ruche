@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Ruche: supervise self-hosted GitHub Actions runners</title>
+  <meta name="description" content="A small Rust supervisor for self-hosted GitHub Actions runners on one Linux host: disposable runners, a sandbox for each, resource limits and a web page. No root needed.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Ruche">
+  <meta property="og:description" content="Supervise your self-hosted GitHub Actions runners on one Linux host, without root.">
+  <meta property="og:url" content="@SITE_URL@">
+  <meta property="og:image" content="@SITE_URL@assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="assets/logo-512.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="./"><img src="assets/logo-512.png" alt="" width="28" height="28"> Ruche</a>
+    <nav aria-label="Main">
+      <a href="docs/index.html">Documentation</a>
+      <a href="@REPO_URL@">GitHub</a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <h1>Your own GitHub Actions runners, looked after</h1>
+      <p class="lead">Ruche is a small supervisor, written in Rust, for self-hosted runners on one Linux host. It keeps the official runner, runs jobs in a sandbox, restarts what stops and limits what jobs use. It runs as a normal user, with no Docker required.</p>
+      <p class="actions">
+        <a class="button primary" href="docs/installation.html">Install Ruche</a>
+        <a class="button" href="@REPO_URL@">Read the source</a>
+      </p>
+      <p class="status">Pre-release: no version is published yet. You build it from source. MIT licence.</p>
+    </section>
+    <figure>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/dashboard-dark.png">
+        <img src="assets/dashboard-light.png" width="1100" height="640" alt="The Ruche dashboard: a list of repositories, two of them with an idle runner, the others with a Connect button.">
+      </picture>
+      <figcaption>The dashboard, with made-up repositories.</figcaption>
+    </figure>
+    <section class="cards" aria-label="What it does">
+      <article>
+        <h2>Disposable runners</h2>
+        <p>In the recommended mode, one runner per job: registered through the GitHub API, removed when the job ends, its directories wiped. Or keep one runner you configured yourself.</p>
+      </article>
+      <article>
+        <h2>A sandbox for each</h2>
+        <p>Every runner and its jobs run in <code>bubblewrap</code>: read-only system, cleared environment, only their own directories writable, and optionally a network of their own.</p>
+      </article>
+      <article>
+        <h2>Kind to a small machine</h2>
+        <p>One binary, a few megabytes of memory when idle. Job time limit, priorities, CPU cores, and a guard that pauses jobs when memory runs low.</p>
+      </article>
+      <article>
+        <h2>A page to drive it</h2>
+        <p>Connect repositories, watch runners and their output, restart them, change limits. Protected by a password, with nothing loaded from elsewhere.</p>
+      </article>
+    </section>
+    <section>
+      <h2>Start in three steps</h2>
+      <ol class="steps">
+        <li><strong>Build Ruche and get the official runner.</strong> A Linux x86-64 host, <code>bubblewrap</code> and a Rust toolchain.</li>
+        <li><strong>Write your settings.</strong> Every value is a <code>RUCHE_*</code> variable; nothing is built in, and <code>ruche check-config</code> names what is missing.</li>
+        <li><strong>Run it and connect a repository.</strong> Choose your password in the page, connect, and point your workflow's <code>runs-on</code> at your labels.</li>
+      </ol>
+      <p><a href="docs/installation.html">Installation guide</a> · <a href="docs/configuration.html">Configuration reference</a></p>
+    </section>
+    <section class="limits">
+      <h2>Know the limits first</h2>
+      <ul>
+        <li>One Linux x86-64 host. It is not a fleet manager.</li>
+        <li>A runner executes the code of your workflows. A sandbox reduces that risk, it does not remove it. Use it for private repositories, or require approval for outside contributors.</li>
+        <li>The private network of a job cuts off the host's loopback only: a job still reaches your local network and neighbouring containers.</li>
+        <li>The Docker and Coolify deployment is little tested.</li>
+        <li>Not everything has been shown against the real GitHub: <a href="docs/acceptance.html">what is and is not proven</a>.</li>
+      </ul>
+    </section>
+  </main>
+  <footer>
+    <p><a href="docs/security-policy.html">Security policy</a> · <a href="docs/changelog.html">Changelog</a> · <a href="docs/contributing.html">Contributing</a> · <a href="@REPO_URL@">GitHub</a></p>
+    <p>Free software under the MIT licence. This site sets no cookie and loads nothing from other servers. Ruche is not affiliated with GitHub.</p>
+  </footer>
+</body>
+</html>
