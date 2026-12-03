@@ -5,6 +5,6 @@
   npm package `htmx.org@2.0.8` (`dist/htmx.min.js`) and on the jsDelivr copy of it. To update:
   download the new file from the npm package, compare it with a second source, replace it and
   record the version and hash here.
-- `app.js`, `app.css`: written for Ruche.
+- `app.js`, `theme.js`, `app.css`: written for Ruche.
 
 Everything is embedded in the binary; the page loads nothing from another site.

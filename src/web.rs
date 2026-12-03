@@ -47,6 +47,7 @@ const CSP: &str = "default-src 'self'; base-uri 'none'; form-action 'self'; fram
 const STYLESHEET: &str = include_str!("../assets/app.css");
 const HTMX: &str = include_str!("../assets/htmx.min.js");
 const APP_SCRIPT: &str = include_str!("../assets/app.js");
+const THEME_SCRIPT: &str = include_str!("../assets/theme.js");
 
 /// What the web part needs from the configuration.
 #[derive(Clone)]
@@ -240,6 +241,7 @@ pub fn router(state: Shared) -> Router {
         .route("/static/app.css", get(stylesheet))
         .route("/static/htmx.min.js", get(htmx_script))
         .route("/static/app.js", get(app_script))
+        .route("/static/theme.js", get(theme_script))
         .route("/setup", get(setup_page).post(setup_submit))
         .route("/login", get(login_page).post(login_submit))
         .route("/settings", get(settings_page))
@@ -401,6 +403,13 @@ async fn app_script() -> impl IntoResponse {
     (
         [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
         APP_SCRIPT,
+    )
+}
+
+async fn theme_script() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        THEME_SCRIPT,
     )
 }
 
