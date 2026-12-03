@@ -921,3 +921,168 @@ async fn an_unreachable_release_address_stops_the_first_install_plainly() {
     assert!(e.0.contains("cannot read the latest release"), "{e}");
     assert!(!s.runner.exists());
 }
+
+// ---------------------------------------------------------------- what a release can get wrong
+
+/// Points the updater of `s` at a release address whose answers the test chooses: the status and
+/// JSON of the release (made from the address of the server), and the status of the download.
+async fn answer_with(
+    s: &mut Scene,
+    status: u16,
+    release: impl Fn(&str) -> serde_json::Value + Send + Sync + 'static,
+    download: u16,
+) -> MockServer {
+    let server = MockServer::start_with_url(move |base| {
+        move |r: &crate::testutil::Recorded| {
+            if r.request_line.starts_with("GET /release") {
+                MockResponse::json(status, &release(&base).to_string())
+            } else {
+                MockResponse::bytes(download, vec![1, 2, 3])
+            }
+        }
+    })
+    .await;
+    s.updater.settings.releases_api_url = format!("{}/release", server.url());
+    server
+}
+
+const ASSET: &str = "runner-linux-x64-2.9.0.tar.gz";
+
+/// A release 2.9.0 with the archive of this platform, three bytes at `url`.
+fn release_at(url: String) -> serde_json::Value {
+    serde_json::json!({
+        "tag_name": "v2.9.0",
+        "body": format!("- {ASSET} {SHA_A}"),
+        "assets": [{"name": ASSET, "browser_download_url": url, "size": 3}],
+    })
+}
+
+/// The first install fails with `expected`, and leaves neither a runner nor a leftover.
+async fn first_install_fails(s: &Scene, expected: &str) {
+    let e = s.updater.install_first(&Fake::new()).await.unwrap_err();
+    assert!(e.0.contains(expected), "{expected}: {e}");
+    assert!(!s.runner.exists(), "{expected}: no runner");
+    assert!(leftovers(s).is_empty(), "{expected}: {:?}", leftovers(s));
+}
+
+async fn empty_scene() -> Scene {
+    let s = scene("2.8.0", "2.9.0", false, |_, _, _| {}).await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    s
+}
+
+#[tokio::test]
+async fn a_release_address_that_answers_an_error_installs_nothing() {
+    let mut s = empty_scene().await;
+    let _server = answer_with(&mut s, 503, |_| serde_json::json!({}), 200).await;
+    first_install_fails(&s, "the release address answered 503").await;
+}
+
+#[tokio::test]
+async fn a_release_answer_that_is_not_a_release_installs_nothing() {
+    let mut s = empty_scene().await;
+    let _server = answer_with(&mut s, 200, |_| serde_json::json!([1]), 200).await;
+    first_install_fails(&s, "the release answer is not valid").await;
+}
+
+#[tokio::test]
+async fn a_draft_or_a_pre_release_is_never_installed() {
+    for flag in ["draft", "prerelease"] {
+        let mut s = empty_scene().await;
+        let _server = answer_with(
+            &mut s,
+            200,
+            move |base| {
+                let mut r = release_at(format!("{base}/a"));
+                r[flag] = true.into();
+                r
+            },
+            200,
+        )
+        .await;
+        first_install_fails(&s, "draft or a pre-release").await;
+
+        // An installed runner is simply left as it is.
+        let mut s = scene("2.8.0", "2.9.0", false, |_, _, _| {}).await;
+        let _server = answer_with(
+            &mut s,
+            200,
+            move |base| {
+                let mut r = release_at(format!("{base}/a"));
+                r[flag] = true.into();
+                r
+            },
+            200,
+        )
+        .await;
+        assert_eq!(
+            s.updater.run_once(&Fake::new()).await.unwrap(),
+            Outcome::UpToDate("2.8.0".into()),
+            "{flag}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_release_without_a_version_or_without_this_archive_installs_nothing() {
+    let mut s = empty_scene().await;
+    let _server = answer_with(
+        &mut s,
+        200,
+        |base| {
+            let mut r = release_at(format!("{base}/a"));
+            r["tag_name"] = "nightly".into();
+            r
+        },
+        200,
+    )
+    .await;
+    first_install_fails(&s, "no usable version").await;
+
+    let mut s = empty_scene().await;
+    let _server = answer_with(
+        &mut s,
+        200,
+        |base| {
+            let mut r = release_at(format!("{base}/a"));
+            r["assets"][0]["name"] = "runner-for-another-platform.tar.gz".into();
+            r
+        },
+        200,
+    )
+    .await;
+    first_install_fails(&s, &format!("no archive named {ASSET}")).await;
+}
+
+#[tokio::test]
+async fn an_archive_offered_over_another_protocol_is_not_asked_for() {
+    let mut s = empty_scene().await;
+    let server = answer_with(
+        &mut s,
+        200,
+        |base| release_at(format!("{}/a", base.replacen("http", "https", 1))),
+        200,
+    )
+    .await;
+    first_install_fails(&s, "same protocol").await;
+    assert_eq!(server.count(), 1, "only the release was asked for");
+}
+
+#[tokio::test]
+async fn a_download_that_github_refuses_installs_nothing() {
+    let mut s = empty_scene().await;
+    let _server = answer_with(&mut s, 200, |base| release_at(format!("{base}/a")), 404).await;
+    first_install_fails(&s, "the download answered 404").await;
+}
+
+#[tokio::test]
+async fn a_new_runner_that_does_not_start_is_not_installed() {
+    let s = scene("2.8.0", "2.9.0", false, |a, hash, _| {
+        // The program is not executable.
+        *a = targz(|b| add_file(b, "bin/Runner.Listener", 0o644, b"#!/bin/bash\n"));
+        *hash = sha_of(a);
+    })
+    .await;
+    fs::remove_dir_all(&s.runner).unwrap();
+    first_install_fails(&s, "does not start").await;
+}

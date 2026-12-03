@@ -198,3 +198,46 @@ fn delete_removes_the_store_and_is_harmless_twice() {
     assert!(v.read().unwrap().is_none());
     v.delete().unwrap();
 }
+
+#[test]
+fn a_well_sealed_store_with_unreadable_content_is_refused() {
+    let t = TempDir::new();
+    let (v, _) = vault(&t);
+    // Sealed with the right key and purpose, but not what Ruche writes.
+    let key = v.key.sealing_key().unwrap();
+    let mut buf = b"not json".to_vec();
+    let nonce = Nonce::assume_unique_for_key([9u8; NONCE_LEN]);
+    key.seal_in_place_append_tag(nonce, Aad::from(AAD), &mut buf)
+        .unwrap();
+    let mut file = MAGIC.to_vec();
+    file.extend_from_slice(&[9u8; NONCE_LEN]);
+    file.extend_from_slice(&buf);
+    fs::write(t.path().join("vault.bin"), file).unwrap();
+    let e = v.read().unwrap_err();
+    assert!(e.0.contains("not valid"), "{e}");
+}
+
+#[test]
+fn a_store_that_cannot_be_read_or_written_says_so_and_leaves_no_temporary_file() {
+    let t = TempDir::new();
+    let keyfile = t.path().join("key");
+    let (key, _) = Key::load_or_create(&keyfile).unwrap();
+    // A directory where the file should be.
+    let there = Vault::new(t.dir("vault.bin"), key);
+    assert!(there.read().unwrap_err().0.contains("cannot read"));
+    let e = there.write(&doc()).unwrap_err();
+    assert!(e.0.contains("cannot write"), "{e}");
+    assert!(!t.path().join("vault.tmp").exists());
+    assert!(there.delete().unwrap_err().0.contains("cannot remove"));
+    // A parent directory that does not exist.
+    let (key, _) = Key::load_or_create(&keyfile).unwrap();
+    let nowhere = Vault::new(t.path().join("absent/vault.bin"), key);
+    assert!(
+        nowhere
+            .write(&doc())
+            .unwrap_err()
+            .0
+            .contains("cannot write")
+    );
+    assert!(nowhere.read().unwrap().is_none());
+}

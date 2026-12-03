@@ -199,6 +199,29 @@ is in the tree, that idle memory and the first page stay within budget, and a ru
 binary through start, reload, lock, shutdown and the setup. Real-GitHub runs are opt-in scripts
 (`scripts/e2e-real-*.sh`) that take a throwaway repository and a token from variables.
 
+## Tests
+
+```bash
+mkdir -p .tmp && TMPDIR="$PWD/.tmp" cargo test -j 2          # everything that needs no account
+TMPDIR="$PWD/.tmp" cargo test -j 2 --lib -- updater::        # one module while you work on it
+TMPDIR="$PWD/.tmp" cargo test -j 2 --test log                # the logger, in a program of its own
+scripts/check.sh                                             # the whole gate, before a pull request
+scripts/coverage.sh                                          # optional: line coverage per file
+```
+
+| Where | What it covers |
+|---|---|
+| `src/<module>/tests.rs` | Each module: configuration, sandbox command line and `sandbox-exec`, runners, first install and updates, GitHub client and connection (against a local mock), encrypted store, web routes and settings. |
+| `tests/log.rs` | The process-wide logger: level, secrets hidden. |
+| `tests/real_github.rs` | Real GitHub API, ignored by default (see the head of the file). |
+| `scripts/check-*.sh` | The release binary (start, reload, lock, memory) and the repository rules. |
+
+The tests need Linux, `bash` and `/bin/sh`, and no network, account or real `bwrap`: GitHub is a
+local mock and the sandbox program a stand-in. So they do not prove that a real sandbox isolates or
+that the real GitHub answers as the mock does (`docs/acceptance.md`). Temporary directories come from
+`src/testutil.rs`, which removes them; keep it that way, and never signal a process a test did not
+start.
+
 ## License
 
 MIT, see `LICENSE`.

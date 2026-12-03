@@ -2593,6 +2593,82 @@ mod settings_routes {
     }
 
     #[tokio::test]
+    async fn with_an_app_the_token_is_not_set_in_the_settings() {
+        let (e, _server) = env_with(|_| {}, true).await;
+        let cookie = do_setup(&e).await;
+        let csrf = csrf_of(&e, &cookie).await;
+        for (uri, body, why) in [
+            ("/settings/github-token", "token=abc", "not set here"),
+            ("/settings/github-token/clear", "", "no stored token"),
+        ] {
+            let resp = send(
+                &e.app,
+                Req::post(uri, &format!("csrf={csrf}&{body}")).cookie(&cookie),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
+            assert!(text(resp).await.contains(why), "{uri}");
+        }
+        assert!(e.store.read().unwrap().github_token.is_none());
+        assert!(!e.client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn what_needs_an_app_or_runners_says_so_without_them() {
+        let e = env().await;
+        let cookie = do_setup(&e).await;
+        let csrf = csrf_of(&e, &cookie).await;
+        let app = send(
+            &e.app,
+            Req::post(
+                "/settings/app",
+                &format!("csrf={csrf}&client_id=a&slug=b&client_secret=c"),
+            )
+            .cookie(&cookie),
+        )
+        .await;
+        assert_eq!(app.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(text(app).await.contains("not connected through an App"));
+        let restart = send(
+            &e.app,
+            Req::post("/slots/x/restart", &format!("csrf={csrf}")).cookie(&cookie),
+        )
+        .await;
+        assert_eq!(restart.status(), StatusCode::CONFLICT);
+        let events = send(&e.app, Req::get("/events").cookie(&cookie)).await;
+        assert_eq!(events.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_return_from_github_with_missing_parts_is_a_bad_request() {
+        let (e, server) = env_with(|_| {}, true).await;
+        for uri in [
+            "/github/app/callback",
+            "/github/app/callback?code=x",
+            "/github/callback",
+            "/github/callback?state=x",
+        ] {
+            // The first setup comes first: no return is taken before it.
+            assert!(
+                send(&e.app, Req::get(uri)).await.status().is_redirection(),
+                "{uri}"
+            );
+        }
+        do_setup(&e).await;
+        for uri in [
+            "/github/app/callback",
+            "/github/app/callback?code=x",
+            "/github/callback",
+            "/github/callback?state=x",
+        ] {
+            let resp = send(&e.app, Req::get(uri)).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert!(text(resp).await.contains("did not send what was expected"));
+        }
+        assert_eq!(server.unwrap().count(), 0, "GitHub was not asked");
+    }
+
+    #[tokio::test]
     async fn plain_http_on_a_non_loopback_address_is_warned_about() {
         let (e, _) = env_with(|s| s.bind_loopback = false, false).await;
         let setup = text(send(&e.app, Req::get("/setup")).await).await;
