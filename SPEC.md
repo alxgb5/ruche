@@ -445,6 +445,12 @@ Network (`RUCHE_SANDBOX_NET`):
   gateway is still not mapped to the host and no port is forwarded. Without the variable, show the
   real resolver list with `RUCHE_SANDBOX_RO_MOUNTS`, for example the file of the real upstream
   servers shown as the resolver file (see `docs/operations.md`). No effect with `host`.
+- `pasta` starts the program in a new PID namespace. When Ruche itself runs inside a PID namespace
+  (a container), **`pasta` must be a 2025 release or newer**: from the source, the 2023 release (Debian
+  12) clones with a new PID namespace but no mount namespace and mounts no `/proc`, so `bwrap`, process
+  1 there, does not find its own child (`open /proc/2/ns/ns failed`); the 2025 release adds the mount
+  namespace and mounts `/proc`. The container image is Debian 13 for that reason. The self-test stops
+  on it like on any sandbox that cannot start.
 - Start-up network check with `pasta` (after the runner's check command): the Ruche program runs
   inside the sandbox (`ruche net-probe`) and must connect to the GitHub API host **by its name**
   (address, route and resolver work), and must NOT connect to a listener that the check itself

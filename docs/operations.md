@@ -164,6 +164,9 @@ Ruche says why: it exits with the reason when there is no web page, and **keeps 
 the runners off** when there is one (a *Runners are off* box with the reason, the same reason in the
 log and in `/api/v1/status`), so that nobody has to read a crash loop. Fix the cause and restart. To look by hand at what a job can see or reach:
 
+This needs an installed runner (with an empty runner directory it only says so). Inside a container,
+`pasta` must be a 2025 release or newer (`docs/docker.md`).
+
 ```
 RUCHE_ENV_FILE=/path/to/ruche.env /path/to/ruche sandbox-exec /usr/bin/id
 RUCHE_ENV_FILE=/path/to/ruche.env /path/to/ruche sandbox-exec /usr/bin/curl http://127.0.0.1:<port>
