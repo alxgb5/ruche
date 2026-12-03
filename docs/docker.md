@@ -154,8 +154,8 @@ What it means:
 **When the sandbox does not work, Ruche does not exit.** If the first runner cannot be installed or
 the start-up self-test fails and the web page is configured (it is, in the compose file), Ruche starts
 with the **runners off** and says why: a **Runners are off** box at the top of the dashboard holds the
-reason (when paths of `/proc` are mounted over, as Docker's masking does, a **Note** line says so and
-gives the way out), the first step of *Getting started* points at it, `/api/v1/status` carries it as
+reason (when paths of `/proc` are mounted over, as Docker's masking does, a **Note** line says it may be
+the cause and gives the way out), the first step of *Getting started* points at it, `/api/v1/status` carries it as
 `runtime_problem`, and the health check stays green because the page works (so **a green container
 does not mean the runners work**: look at the dashboard, or watch the log for "the runners are off";
 the status is behind the sign-in, so it is for a script that has a session). The log has the same

@@ -347,6 +347,8 @@ fn a_masked_proc_is_named_with_the_way_out() {
     assert!(hint.contains("systempaths=unconfined"), "{hint}");
     assert!(hint.contains("RUCHE_SANDBOX_NET=host"), "{hint}");
     assert!(hint.contains("MaskedPaths"), "{hint}");
+    // A hint, not a diagnosis: the failure can have another reason.
+    assert!(hint.contains("may be the cause"), "{hint}");
 }
 
 #[test]
@@ -358,6 +360,28 @@ fn nothing_is_said_when_nothing_is_mounted_over_proc() {
         "22 1 0:21 / / rw - overlay overlay rw\n23 22 0:5 / PROC rw - proc proc rw\n24 22 0:6 / PROC2/other rw - tmpfs t rw\n",
     );
     assert!(proc_masking_hint(&proc).is_none());
+}
+
+/// What an ordinary systemd host mounts under proc: an automount point and `binfmt_misc` on it.
+const HOST_MOUNTINFO: &str = "\
+23 22 0:5 / PROC rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n\
+31 23 0:28 / PROC/sys/fs/binfmt_misc rw,relatime shared:14 - autofs systemd-1 rw,direct\n\
+97 31 0:42 / PROC/sys/fs/binfmt_misc rw,nosuid,nodev,noexec,relatime shared:50 - binfmt_misc binfmt_misc rw\n";
+
+#[test]
+fn the_mounts_of_an_ordinary_host_are_not_masking() {
+    let t = TempDir::new();
+    let proc = fake_proc(&t, HOST_MOUNTINFO);
+    assert!(proc_masking_hint(&proc).is_none());
+}
+
+#[test]
+fn only_the_mounts_of_the_runtime_are_counted() {
+    let t = TempDir::new();
+    let proc = fake_proc(&t, &format!("{HOST_MOUNTINFO}{DOCKER_MOUNTINFO}"));
+    let hint = proc_masking_hint(&proc).expect("masked");
+    assert!(hint.contains("4 path(s)"), "{hint}");
+    assert!(!hint.contains("binfmt_misc"), "{hint}");
 }
 
 #[test]
