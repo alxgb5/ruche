@@ -6,6 +6,7 @@
 #                           service (the generated SERVICE_URL variable); elsewhere set it yourself.
 #   IMAGE_CI_TOOLS          true: a bigger image with build tools and browser libraries for the jobs.
 #   RUCHE_SANDBOX_NET       pasta (default: jobs get a network of their own) or host (see docs/docker.md).
+#   RUCHE_RELEASES_API_URL  off: do not look for newer releases of Ruche.
 #   RUCHE_UI_TRUSTED_PROXY  the address of the reverse proxy in front, so that the login throttle sees
 #                           the real client (empty: every client looks like the proxy, and Ruche says so
 #                           in its log at start).
@@ -89,6 +90,10 @@ services:
       RUCHE_UI_SSE_KEEPALIVE_SECS: "15"
       RUCHE_UI_SSE_MAX_STREAMS: "8"
       RUCHE_LOG_BUFFER_LINES: "200"
+      # --- Say on the page when a newer Ruche is published (nothing is installed). Set the variable of
+      # the platform to off to turn it off.
+      RUCHE_RELEASES_API_URL: ${RUCHE_RELEASES_API_URL:-https://api.github.com/repos/alxgb5/ruche/releases/latest}
+      RUCHE_UPDATE_CHECK_INTERVAL_SECS: "86400"
     volumes:
       # State, encrypted store and its key (created next to it at the first start: see docs/docker.md).
       - ruche-data:/data

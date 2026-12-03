@@ -260,6 +260,12 @@ error. The directory must not be a mount point (it is removed and re-created by 
 mount the volume on its parent. The hash comes from the notes of the same release over TLS; it
 protects against a corrupted download, not against someone who controls the release.
 
+**Release of Ruche itself.** With `RUCHE_RELEASES_API_URL` set, Ruche reads that address at start and
+every `RUCHE_UPDATE_CHECK_INTERVAL_SECS`. A published release (not a draft or a pre-release) newer in
+the order of Semantic Versioning is shown on the dashboard with a link to its notes (only a link of
+the same protocol as the address), and in the status. "Not found" means no release yet. Nothing is
+downloaded or installed; the Compose file turns the check on, `off` turns it off.
+
 ### 4.5 GitHub connection from the UI (M5e)
 
 `RUCHE_GITHUB_AUTH` chooses how Ruche gets its GitHub credential: `token` (a fine-grained token in a
@@ -605,6 +611,8 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_UI_SSE_KEEPALIVE_SECS` | UI on | Heartbeat period of the live update stream. |
 | `RUCHE_UI_SSE_MAX_STREAMS` | UI on | Live update streams open at the same time (one per open dashboard); more get 503. |
 | `RUCHE_LOG_BUFFER_LINES` | UI on | Runner log lines kept in memory per slot for the UI. |
+| `RUCHE_RELEASES_API_URL` | optional | Address of the latest release of Ruche. Set (and not `off`): Ruche says on the dashboard and in the status when a newer one is published. Read only, no credential sent. |
+| `RUCHE_UPDATE_CHECK_INTERVAL_SECS` | release check on | Delay between two looks. |
 
 ### Test only (never read by the binary)
 
@@ -664,7 +672,7 @@ Auth and CSRF:
 | `GET /repos/{owner}/{name}/ci` | "Prepare CI", connected repositories only: reads the workflows of the default branch, shows per job what would change (`runs-on` only) or why it is left to the person, the new content of each file, and in `app` mode with the rights to write a form. Changes nothing. Warns on public repositories. |
 | `POST /repos/{owner}/{name}/ci/pull-request` | Session, CSRF token, Origin. Reads everything again; 409 and no write when the rights are missing, a file or the labels changed since the page, a job cannot be changed, or a public repository is not confirmed. Then: new branch `ruche/prepare-ci-<random>`, one commit per file, draft pull request. Never the default branch, never a merge. A failure after the branch exists names it. |
 | `GET /events` | M5a. SSE stream: `event: changed` when a runner, a phase or a repository changed, a comment as heartbeat every `RUCHE_UI_SSE_KEEPALIVE_SECS`. Limited to `RUCHE_UI_SSE_MAX_STREAMS` at once (503 beyond). Ends with the session and when Ruche stops. The page script (`/static/app.js`) turns each event into a request for `/live`. |
-| `GET /api/v1/status` | M5a. Read-only JSON for monitoring: version, mode, counts of runners by phase, connected repositories, memory guard. Same session as the pages. |
+| `GET /api/v1/status` | M5a. Read-only JSON for monitoring: version, mode, counts of runners by phase, connected repositories, memory guard, a newer release of Ruche when the check found one (`newer_release`). Same session as the pages. |
 | `GET /static/htmx.min.js`, `/static/app.js`, `/static/theme.js`, `/static/copy.js`, `/static/app.css` | Vendored htmx (see `assets/README.md`), a small script (live updates, search and filters), the theme script, the copy script, the stylesheet. No external load, no session needed. Themes: Classic (default), Modern, Mono, Violet; one stylesheet for the components, each theme only sets variables (system fonts, no brand logo or font); chosen in the top bar, kept in the browser (`localStorage`); light and dark follow the browser, Violet is always dark; without scripts, Classic. A test checks the contrast of each. |
 | `GET /config` | Effective config; secrets shown only as `set` or `unset`. |
 | `POST /reload` | Same as `SIGHUP`. Invalid: 422 with every problem (variable names, never values), nothing changes. Valid: what can change live is applied, every other changed variable is listed as needing a restart (and is not applied). |
@@ -731,6 +739,7 @@ relative to `RUCHE_GITHUB_API_URL`.
 | Create the App (M5e, `app` mode) | `POST /app-manifests/{code}/conversions`, no credential | none |
 | User access token (M5e, `app` mode) | `POST {web}/login/oauth/access_token` (code, then refresh), `GET /user` (account name) | the App's |
 | Runner release, auto update only (M5b) | `GET RUCHE_RUNNER_RELEASES_API_URL`, then the archive address it names | none (no credential is sent) |
+| Release of Ruche itself, only when asked | `GET RUCHE_RELEASES_API_URL` | none (no credential is sent) |
 
 To verify with the real API: exact JIT body (`labels`, `runner_group_id`, `work_folder`), whether
 default labels are added, and the behaviour of repositories that belong to an organisation.

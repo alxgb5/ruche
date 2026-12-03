@@ -83,6 +83,8 @@ pub const UI_LOGIN_LOCK_SECS: &str = "RUCHE_UI_LOGIN_LOCK_SECS";
 pub const UI_SSE_KEEPALIVE_SECS: &str = "RUCHE_UI_SSE_KEEPALIVE_SECS";
 pub const UI_SSE_MAX_STREAMS: &str = "RUCHE_UI_SSE_MAX_STREAMS";
 pub const LOG_BUFFER_LINES: &str = "RUCHE_LOG_BUFFER_LINES";
+pub const RELEASES_API_URL: &str = "RUCHE_RELEASES_API_URL";
+pub const UPDATE_CHECK_INTERVAL_SECS: &str = "RUCHE_UPDATE_CHECK_INTERVAL_SECS";
 
 /// Every variable the binary reads, in documentation order.
 pub const ALL: &[&str] = &[
@@ -164,6 +166,8 @@ pub const ALL: &[&str] = &[
     UI_SSE_KEEPALIVE_SECS,
     UI_SSE_MAX_STREAMS,
     LOG_BUFFER_LINES,
+    RELEASES_API_URL,
+    UPDATE_CHECK_INTERVAL_SECS,
 ];
 
 /// Variables whose value is a secret: shown as `set` or `unset`, never printed.

@@ -157,6 +157,20 @@ describes every check). What to know:
 - With the updater off, a runner that wants to update itself (exit code 3 or 4) is reported, and you
   replace the directory yourself.
 
+## Hearing about a new release of Ruche
+
+Off unless asked. Set both, then restart:
+
+```sh
+RUCHE_RELEASES_API_URL=https://api.github.com/repos/alxgb5/ruche/releases/latest
+RUCHE_UPDATE_CHECK_INTERVAL_SECS=86400
+```
+
+The dashboard then shows a line with a link to the notes when a newer release is published, and
+`/api/v1/status` carries it as `newer_release`. Nothing is downloaded or installed. The request holds
+no credential; like any request, it tells the server your address and the version of Ruche. The
+Compose file has it on: set `RUCHE_RELEASES_API_URL=off` to turn it off.
+
 ## Checking the sandbox
 
 At start Ruche runs `RUCHE_RUNNER_CHECK_ARGS` in the sandbox. If that fails no runner is started and

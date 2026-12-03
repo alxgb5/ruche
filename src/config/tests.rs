@@ -1403,3 +1403,28 @@ fn a_candidate_replaces_the_file_when_the_page_checks_before_saving() {
         vec![crate::prefs::FILE]
     );
 }
+
+#[test]
+fn the_release_check_is_off_unless_an_address_is_given_and_then_needs_a_delay() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    let check = |e: &Env| Config::load(e).map(|l| l.config.ui.unwrap().release_check);
+    assert!(check(&e).unwrap().is_none());
+    set(&mut e, vars::RELEASES_API_URL, "off");
+    assert!(check(&e).unwrap().is_none(), "off says no");
+    set(
+        &mut e,
+        vars::RELEASES_API_URL,
+        "https://api.example.test/latest",
+    );
+    assert_eq!(
+        vars_in(&check(&e).unwrap_err()),
+        [vars::UPDATE_CHECK_INTERVAL_SECS]
+    );
+    set(&mut e, vars::UPDATE_CHECK_INTERVAL_SECS, "86400");
+    let on = check(&e).unwrap().unwrap();
+    assert_eq!(on.interval, std::time::Duration::from_secs(86400));
+    set(&mut e, vars::RELEASES_API_URL, "not an address");
+    assert_eq!(vars_in(&check(&e).unwrap_err()), [vars::RELEASES_API_URL]);
+}

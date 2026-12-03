@@ -187,6 +187,14 @@ pub struct Ui {
     pub sse_keepalive: Duration,
     pub sse_max_streams: usize,
     pub log_buffer_lines: usize,
+    /// Looking for a newer release of Ruche. `None`: off.
+    pub release_check: Option<ReleaseCheck>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReleaseCheck {
+    pub url: String,
+    pub interval: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -637,6 +645,23 @@ fn check_overlaps(
             }
         }
     }
+}
+
+/// On when an address is given; `off` says no where a platform cannot leave a variable unset.
+fn build_release_check(r: &mut Reader) -> Option<ReleaseCheck> {
+    let url = r
+        .raw(vars::RELEASES_API_URL)
+        .filter(|u| *u != "off")?
+        .to_string();
+    let interval = r.seconds(
+        vars::UPDATE_CHECK_INTERVAL_SECS,
+        Need::When(true, "when the release check is on"),
+    );
+    check_url(r, vars::RELEASES_API_URL, &url);
+    Some(ReleaseCheck {
+        url,
+        interval: interval?,
+    })
 }
 
 fn build_auto_update(r: &mut Reader) -> Option<AutoUpdate> {
@@ -1227,6 +1252,7 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
         Some((p, f)) => (Some(p), f),
         None => (None, None),
     };
+    let release_check = build_release_check(r);
     Some(Ui {
         bind: bind?,
         password,
@@ -1242,6 +1268,7 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
         sse_keepalive: sse_keepalive?,
         sse_max_streams: sse_max_streams?,
         log_buffer_lines: log_buffer_lines?,
+        release_check,
     })
 }
 

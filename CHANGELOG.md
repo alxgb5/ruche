@@ -22,6 +22,8 @@ Nothing has been released yet. This is what the first release will contain.
 - "Prepare CI": which jobs of a repository could move to your runners, and an optional draft pull
   request that changes `runs-on` only.
 - Updates of the official runner, checked against the SHA-256 of its release notes.
+- Optional notice of a newer release of Ruche on the dashboard and in `/api/v1/status`
+  (`RUCHE_RELEASES_API_URL`); nothing is installed.
 - Dockerfile and Compose file, with an optional image variant for jobs that build or run a browser.
 - Release artifacts: a static x86-64 binary with `SHA256SUMS`, container images `X.Y.Z` and
   `X.Y.Z-ci`, and a provenance attestation for each.

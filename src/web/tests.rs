@@ -1917,6 +1917,7 @@ mod github_routes {
                 client: None,
                 token_from_env: true,
                 runtime_problem: Some(problem.to_string()),
+                releases: None,
             },
         ))
     }
@@ -1972,6 +1973,68 @@ mod github_routes {
         assert!(v["runtime_problem"].is_null());
     }
 
+    #[tokio::test]
+    async fn a_newer_release_is_announced_on_the_page_and_in_the_status() {
+        let server = crate::testutil::MockServer::start(|_: &crate::testutil::Recorded| {
+            crate::testutil::MockResponse::json(
+                200,
+                r#"{"tag_name":"v999.0.0","html_url":"http://example.test/<notes>"}"#,
+            )
+        })
+        .await;
+        let watch = crate::newrelease::Watch::new(crate::newrelease::Settings {
+            url: format!("{}/latest", server.url()),
+            interval: std::time::Duration::from_secs(3600),
+            timeout: std::time::Duration::from_secs(5),
+            user_agent: "ruche-test".to_string(),
+            current: env!("CARGO_PKG_VERSION").to_string(),
+        })
+        .unwrap();
+        watch.check().await.unwrap();
+        let s = settings();
+        let admin = crate::admin::Admin::new(crate::admin::Settings {
+            env: s.password.clone(),
+            store: None,
+            iterations: None,
+            min_chars: None,
+        })
+        .unwrap();
+        let app = router(AppState::with_parts(
+            s,
+            None,
+            None,
+            None,
+            None,
+            Parts {
+                admin,
+                store: None,
+                client: None,
+                token_from_env: true,
+                runtime_problem: None,
+                releases: Some(watch),
+            },
+        ));
+        let cookie = login(&app).await;
+        for page in ["/", "/live"] {
+            let html = text(send(&app, Req::get(page).cookie(&cookie)).await).await;
+            assert!(
+                html.contains("Ruche 999.0.0 is available"),
+                "{page}: {html}"
+            );
+            assert!(html.contains("example.test/&lt;notes&gt;"), "{page}");
+        }
+        let v: serde_json::Value = serde_json::from_str(
+            &text(send(&app, Req::get("/api/v1/status").cookie(&cookie)).await).await,
+        )
+        .unwrap();
+        assert_eq!(v["newer_release"]["version"], "999.0.0");
+        // Without a check there is neither.
+        let app = app_with(settings());
+        let cookie = login(&app).await;
+        let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        assert!(!html.contains("newer-release"));
+    }
+
     #[test]
     fn what_the_steps_say_is_escaped_and_nothing_is_shown_without_steps() {
         use crate::onboarding::{State, Step};
@@ -1992,6 +2055,7 @@ mod github_routes {
                 suggested_name: "n",
                 getting_started: steps,
                 runtime_problem: None,
+                newer: None,
             })
             .into_string()
         };
@@ -2361,6 +2425,7 @@ mod settings_routes {
                 client: Some(client.clone()),
                 token_from_env: false,
                 runtime_problem: None,
+                releases: None,
             },
         );
         (
