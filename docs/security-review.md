@@ -31,6 +31,14 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 | Stolen store file | ChaCha20-Poly1305, key in its own file | store tests (no clear text, wrong key, tampering) | a key generated next to the data protects against a copy of the file only |
 | Race that undoes a disconnection | one lock for every store change, generation checked under it | tests that fail without the lock, replayed by the reviewer | |
 | First setup taken by someone else | console-only code, single use, throttled | setup tests, release-binary check | anyone who reads the console or container log |
+| The settings page used to run or open something | a closed list of load and limit variables; a name outside it is refused at write and at read; the environment wins | settings tests, release-binary check (a forged post, a hand-made file) | |
+| The first runner installed is not the official one | same check as the updater (SHA-256 of the release notes, safe unpacking), nothing is kept on failure | updater tests, release-binary check, a reviewer's real installation | same limit as a compromised runner release, here on by default when the runner directory is empty |
+| A job uses the DNS forwarding to reach something else | one address given by the environment, forwarded by `pasta` to the host's resolver | sandbox builder tests | a job can ask the host's resolver anything it answers, internal names included |
+| The container is easier to leave than a default one | not privileged, no added capability; jobs still run in `bwrap` | the Compose check requires the options, so that they are not changed unnoticed | `seccomp`, `apparmor` and `systempaths` are `unconfined`: dedicate the host to CI (`docs/docker.md`) |
+| "Prepare CI" changes more than asked | only `runs-on` is rewritten and the result parsed again; writes only to a branch Ruche names; draft pull request; never merges; same CSRF protection | rewrite tests (an unsafe change is refused as a whole), branch tests, page tests | never run against the real GitHub; the optional rights let the App write workflow files |
+| "Prepare CI" sends outside contributors' code to your machine | warning on a public repository and an explicit box to accept it, checked again on the server | page tests | the choice stays yours: GitHub advises against self-hosted runners on public repositories |
+| The notice of a new release misleads | off unless an address is given; reads only, no credential, bounded answer; the link must use the protocol of that address; nothing is installed | release check tests | whoever controls that address chooses the version and link shown |
+| A release built or replaced by someone else | tags `v*` reserved by a repository rule; write access only in the job that waits for a reviewer; actions pinned by commit; provenance attestations; draft until published | release script self-test; the builds run on pull requests | **the publishing path has never run**; whatever acts in the maintainer's name (a token, a connected tool) has the maintainer's rights; attestations say where a file was built, not that its source is safe |
 
 ## Code and dependencies
 
@@ -46,8 +54,9 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 
 ## Open items before a release
 
-1. A review of what changed since this one: settings page, first runner installation, DNS of the
-   private network, the security options of the Compose file, "Prepare CI".
+1. The independent review of the rows added since the first review (settings page, first runner
+   installation, DNS forwarding, the Compose security options, "Prepare CI", release notice, release
+   chain).
 2. A real renewal of the user token of the GitHub App (after several hours).
 3. A proven Docker and Coolify deployment (`docs/docker.md` says what was not reported).
 4. A green dependency audit on `main` before the release. The archive and HTTP parsers have not

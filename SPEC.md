@@ -710,6 +710,9 @@ secrets visible to jobs, the repository settings reachable through the token.
 | Secret typed in a page read on the way | Warning when the UI is reached over plain HTTP on a non-loopback address; HTTPS through a proxy advised; fields never refilled, answers `no-store`. |
 | Settings form turned into code execution | The list of editable settings is closed to credentials and identity; paths, sandbox, binds and limits are environment-only. |
 | Orphan runners on GitHub after a crash | Pending-cleanup list in `state.json`, reconciliation at start. |
+| "Prepare CI" changes more than asked, or opens a public repository to outside code | `runs-on` only, result parsed again, own branch, draft pull request, never a merge; public repositories need an explicit acceptance. |
+| Misleading release notice | Off unless asked; read only, no credential, link of the same protocol, nothing installed. |
+| Release built or replaced by someone else | Tag rule, one write job behind a reviewer, actions pinned by commit, provenance attestations, draft until published (`docs/releasing.md`). |
 
 Out of scope: kernel or `bwrap` vulnerabilities, a hostile host owner, organisation-level runners.
 

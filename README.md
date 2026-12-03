@@ -184,7 +184,7 @@ list, connect and disconnect with just-in-time runners, supervision (limits, mem
 start-up self-test, `persistent` mode), live UI, runner updater, GitHub App connection, settings and
 first setup, redesign, documentation.
 
-Before the first release: a proven Docker and Coolify deployment, a security review of what changed
+Before the first release: a proven Docker and Coolify deployment, an independent review of what changed
 since the last one, up-to-date documents, and a real renewal of the GitHub token. Changes are listed
 in [`CHANGELOG.md`](CHANGELOG.md); what a new version does with your data is in
 [state files and upgrades](docs/state-formats.md). Ideas not planned: scaling from webhooks,
