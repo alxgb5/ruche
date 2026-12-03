@@ -84,10 +84,18 @@ each one in `security_opt`:
   bwrap: open /proc/<n>/ns/...: No such file or directory
   ```
 
-  This was the first failure seen on a real Docker deployment of these files. The cause is deduced
-  from Docker's documented behaviour and from these messages (the author has no Docker): if the
-  dashboard still shows it after this option, report the exact lines. There is **no narrower Docker
-  option**: `systempaths=unconfined` is all or nothing for these paths.
+  This was seen on the first real Docker deployment of these files. There is **no narrower Docker
+  option**: `systempaths=unconfined` is all or nothing for these paths. To check that it is applied:
+  `docker inspect <container> --format '{{.HostConfig.MaskedPaths}} {{.HostConfig.ReadonlyPaths}}'`
+  prints `[] []` (`SecurityOpt` does not list `systempaths`, the two empty lists are the check).
+
+- **A `pasta` of 2025 or newer (the image is Debian 13).** `pasta` starts the job in a new PID
+  namespace. The releases before 2025 (Debian 12's `0.0~git20230309`) do so **without a fresh
+  `/proc`**: `bwrap` is then process 1 of a namespace whose `/proc` it does not have, and stops with
+  `bwrap: open /proc/2/ns/ns failed: No such file or directory`, whatever Docker masks or not. Seen on
+  a real deployment with the masking lifted: `bwrap` alone worked, `pasta` alone worked, the two
+  together failed. The 2025 release mounts the `/proc` of the new namespace. (On a plain host the
+  same old `pasta` does not show it, because process 2 exists there and `bwrap` reads the wrong one.)
 
 What it means:
 
@@ -121,28 +129,45 @@ What it means:
 **When the sandbox does not work, Ruche does not exit.** If the first runner cannot be installed or
 the start-up self-test fails and the web page is configured (it is, in the compose file), Ruche starts
 with the **runners off** and says why: a **Runners are off** box at the top of the dashboard holds the
-reason, the first step of *Getting started* points at it, `/api/v1/status` carries it as
+reason (when paths of `/proc` are mounted over, as Docker's masking does, a **Note** line says so and
+gives the way out), the first step of *Getting started* points at it, `/api/v1/status` carries it as
 `runtime_problem`, and the health check stays green because the page works (so **a green container
 does not mean the runners work**: look at the dashboard, or watch the log for "the runners are off";
 the status is behind the sign-in, so it is for a script that has a session). The log has the same
 reason. Nothing runs your jobs until you fix the cause and restart Ruche. Without a web page there is
 nobody to tell, so Ruche exits with the reason as before. To try the sandbox by hand inside a running
-container: `docker exec -it <container> ruche sandbox-exec /usr/bin/id`.
+container: `docker exec -it <container> ruche sandbox-exec /usr/bin/id`. **This needs a runner that is
+already installed**: while the first install fails it only says `the runner directory is empty` and
+tests nothing; try the tools by themselves and together then:
+
+```sh
+B='bwrap --unshare-pid --die-with-parent --ro-bind / / --proc /proc --dev /dev /usr/bin/id'
+docker exec <container> $B
+docker exec <container> pasta --config-net --no-map-gw -- /usr/bin/id
+docker exec <container> pasta --config-net --no-map-gw -- $B
+```
 
 ### Network of the jobs
 
-With `pasta` each job gets a network of its own. `pasta` copies the resolver list of the container,
-and inside a Docker user-defined network (Coolify's) that list is Docker's embedded resolver on a
-loopback address, which a network of its own cannot reach. The compose file therefore sets
-`RUCHE_SANDBOX_DNS_FORWARD`: `pasta` answers at that address (a link-local one nothing else uses),
-asks the container's resolver for the job, and each job's resolver file names the address. The
-isolation from the container's loopback is unchanged and still checked at start.
+With `pasta` (the default) each job gets a network of its own: the container's loopback, Ruche's page
+included, is out of its reach, and the start-up self-test checks it. `pasta` copies the resolver list
+of the container, and inside a Docker user-defined network (Coolify's) that list is Docker's embedded
+resolver on a loopback address, which a network of its own cannot reach. The compose file therefore
+sets `RUCHE_SANDBOX_DNS_FORWARD`: `pasta` answers at that address (a link-local one nothing else
+uses), asks the container's resolver for the job, and each job's resolver file names the address.
+`Couldn't get any nameserver address`, `No external routable interface for IPv6` and `Failed to send
+... to syslog` are warnings of `pasta`, not failures. The author has not run this under Docker: if the
+self-test says it cannot resolve `github.com`, report it.
 
-**If the start-up self-test still says it cannot resolve `github.com`**, set `RUCHE_SANDBOX_NET=host`
-(it is one of the three variables of the platform). Then jobs share the container's network and can
-reach every service on its loopback address, including Ruche's own web page (it asks for the
-password, and the first-setup code is never on the network); the container's network is already
-apart from the host's. Neither way was run under Docker by the author.
+**A job still reaches the other containers of the same Docker network** and the cloud metadata
+address, with `pasta` too: a job runs the code of anybody who can open a pull request on a connected
+repository. **Give Ruche a Docker network of its own with nothing else on it** (on Coolify, not the
+shared `coolify` network) and connect repositories you trust only.
+
+**Fallback: `RUCHE_SANDBOX_NET=host`** (one of the variables of the platform). The jobs then share the
+container's network: no `pasta`, names resolve as in the container, and on top of the above they
+reach the container's own loopback, Ruche's page included (it asks for the password, throttles
+failures and checks the origin of every change; the first-setup code is never on the network).
 
 ## The web page
 

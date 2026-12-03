@@ -328,11 +328,21 @@ fn run() -> ExitCode {
                 Ok(())
             }
             .await;
-            if let Err(message) = outcome {
+            if let Err(mut message) = outcome {
+                // The usual cause in a container, said where the reader will look.
+                if let Some(hint) = settings
+                    .proc_dir
+                    .as_deref()
+                    .and_then(selftest::proc_masking_hint)
+                {
+                    message = format!("{message}\n{hint}");
+                }
                 if ui.is_none() {
                     return Err(std::io::Error::other(message));
                 }
-                log_error!("{message}");
+                // One log line, whatever the program printed: a viewer or a search that shows the
+                // first line only would otherwise show a warning and hide the reason.
+                log_error!("{}", message.replace('\n', " | "));
                 log_error!(
                     "the runners are off: Ruche keeps serving its page with the reason; fix the cause and restart it"
                 );

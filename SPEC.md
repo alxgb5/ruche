@@ -416,7 +416,9 @@ Rules:
   Ruche exits with the reason. **With a web page it keeps running with the runners off**: the
   dashboard opens with a *Runners are off* box holding the reason, the first of the *Getting started*
   steps points at it, `/api/v1/status` carries it as `runtime_problem` (null otherwise) and the log
-  has it; the health check stays green because the page works; nothing runs jobs until the cause is
+  has it, with a **note** when paths of the proc file system are mounted over (what a container runtime
+  does with its masking, read from `<RUCHE_PROC_DIR>/self/mountinfo`) and how to lift it; the health
+  check stays green because the page works; nothing runs jobs until the cause is
   fixed and Ruche restarted. The reason is why: a container that exits restarts in a loop and shows
   nobody anything. The same holds for the first install of the runner (section 4.4) and for the
   network check below. `ruche sandbox-exec <command>` runs any command in the configured sandbox,
@@ -445,6 +447,12 @@ Network (`RUCHE_SANDBOX_NET`):
   gateway is still not mapped to the host and no port is forwarded. Without the variable, show the
   real resolver list with `RUCHE_SANDBOX_RO_MOUNTS`, for example the file of the real upstream
   servers shown as the resolver file (see `docs/operations.md`). No effect with `host`.
+- `pasta` starts the program in a new PID namespace. When Ruche itself runs inside a PID namespace
+  (a container), **`pasta` must be a 2025 release or newer**: from the source, the 2023 release (Debian
+  12) clones with a new PID namespace but no mount namespace and mounts no `/proc`, so `bwrap`, process
+  1 there, does not find its own child (`open /proc/2/ns/ns failed`); the 2025 release adds the mount
+  namespace and mounts `/proc`. The container image is Debian 13 for that reason. The self-test stops
+  on it like on any sandbox that cannot start.
 - Start-up network check with `pasta` (after the runner's check command): the Ruche program runs
   inside the sandbox (`ruche net-probe`) and must connect to the GitHub API host **by its name**
   (address, route and resolver work), and must NOT connect to a listener that the check itself

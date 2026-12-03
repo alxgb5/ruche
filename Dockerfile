@@ -10,7 +10,10 @@
 #   docker build --build-arg RUNNER_VERSION=<x.y.z> --build-arg RUNNER_SHA256=<hash> -t ruche .
 
 ARG RUST_IMAGE=rust:1-bookworm
-ARG RUNTIME_IMAGE=debian:bookworm-slim
+# Debian 13 (trixie) at least: its passt (2025) gives the program it starts a /proc of its new PID
+# namespace. Debian 12's does not, and bwrap then fails inside a container with
+# "open /proc/2/ns/ns failed" (see docs/docker.md).
+ARG RUNTIME_IMAGE=debian:trixie-slim
 
 # ---- Ruche itself
 FROM ${RUST_IMAGE} AS build
@@ -43,7 +46,7 @@ FROM ${RUNTIME_IMAGE}
 # bubblewrap isolates each job; passt (pasta) gives it its own network; libicu and the others are
 # what the official runner needs. Add what your jobs need (git, a toolchain) here.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        bubblewrap passt ca-certificates curl git libicu72 libssl3 zlib1g \
+        bubblewrap passt ca-certificates curl git libicu76 libssl3t64 zlib1g \
     && apt-get clean
 ARG RUCHE_UID=10001
 RUN useradd --uid "$RUCHE_UID" --create-home --shell /usr/sbin/nologin ruche \

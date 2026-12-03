@@ -21,7 +21,8 @@ use tokio::process::Command;
 
 /// Directory of the throwaway slot inside the data directory (fixed internal name).
 const DIR_NAME: &str = "selftest";
-/// Longest part of the command's error output put in a message.
+/// Longest part of the command's output put in a message. A failure keeps the END of it: the
+/// reason a program stops is what it says last, after its warnings.
 const OUTPUT_MAX_CHARS: usize = 400;
 /// Name of the hidden command that tries one TCP connection (run inside the sandbox).
 pub const PROBE_COMMAND: &str = "net-probe";
@@ -233,10 +234,11 @@ async fn run_in(job: &Job<'_>) -> Result<String, String> {
             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
             text.push(' ');
             text.push_str(&String::from_utf8_lossy(&out.stderr));
-            let stderr: String = text.trim().chars().take(OUTPUT_MAX_CHARS).collect();
+            let text = text.trim();
             if out.status.success() {
-                Ok(stderr)
+                Ok(text.chars().take(OUTPUT_MAX_CHARS).collect())
             } else {
+                let stderr = last_chars(text, OUTPUT_MAX_CHARS);
                 let code = out
                     .status
                     .code()
@@ -257,6 +259,15 @@ async fn run_in(job: &Job<'_>) -> Result<String, String> {
             ))
         }
     }
+}
+
+/// The last `max` characters of `text`, marked when something was cut.
+fn last_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    format!("...{}", text.chars().skip(count - max).collect::<String>())
 }
 
 /// What the runner program in `dir` prints for its check arguments (its version), run like a job:
@@ -284,6 +295,44 @@ pub async fn version_output(s: &Settings, dir: &Path, limit: Duration) -> Result
     let result = run_in(&job).await;
     let _ = remove_tree(&work);
     result
+}
+
+/// When the sandbox cannot start, whether the container hides parts of the proc file system: a
+/// runtime such as Docker mounts over some of its paths (to mask or to lock them), and the kernel
+/// then refuses the fresh proc file system that `pasta` and `bwrap` mount in their namespaces.
+/// Reads the mounts of the process (`<proc_dir>/self/mountinfo`); `None` when nothing is mounted
+/// under `proc_dir` or the file cannot be read.
+pub fn proc_masking_hint(proc_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(proc_dir.join("self/mountinfo")).ok()?;
+    let under = format!("{}/", proc_dir.display());
+    let mut covered: Vec<String> = text
+        .lines()
+        // Fifth field: the mount point, with spaces and the like written as octal escapes.
+        .filter_map(|line| line.split(' ').nth(4))
+        .filter(|mount_point| mount_point.starts_with(&under))
+        .map(str::to_string)
+        .collect();
+    covered.sort();
+    covered.dedup();
+    if covered.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = covered.iter().take(3).map(String::as_str).collect();
+    Some(format!(
+        "Note: {n} path(s) under {proc} are mounted over ({list}{more}). In a container, its runtime masks or locks them, \
+         and the kernel then refuses the fresh {proc} that pasta and bwrap need in their namespaces. In Docker, \
+         security_opt systempaths=unconfined removes the masking (docker inspect <container> --format \
+         '{{{{.HostConfig.MaskedPaths}}}}' should then print an empty list); with the host network \
+         (RUCHE_SANDBOX_NET=host) bwrap keeps the container's {proc} and does not need it.",
+        n = covered.len(),
+        proc = proc_dir.display(),
+        list = shown.join(", "),
+        more = if covered.len() > shown.len() {
+            ", ..."
+        } else {
+            ""
+        },
+    ))
 }
 
 /// Tries a TCP connection to `host:port` (the name is resolved) within `timeout`.
