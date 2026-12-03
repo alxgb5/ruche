@@ -125,3 +125,56 @@ async fn no_release_yet_is_not_an_error_and_a_failure_keeps_what_was_known() {
     assert!(w.check().await.unwrap_err().contains("version number"));
     assert_eq!(w.newer().unwrap().version, "0.2.0");
 }
+
+#[tokio::test]
+async fn the_version_shown_carries_no_build_metadata() {
+    let s = answering(200, r#"{"tag_name":"v0.2.0+visit another site"}"#).await;
+    let w = watch(&s.url(), "0.1.0");
+    w.check().await.unwrap();
+    assert_eq!(w.newer().unwrap().version, "0.2.0");
+}
+
+#[tokio::test]
+async fn a_redirect_is_followed_in_the_same_protocol_only() {
+    let s = MockServer::start(|r: &Recorded| {
+        if r.request_line.starts_with("GET /latest ") {
+            MockResponse::json(302, "{}").header("location", "/moved")
+        } else {
+            MockResponse::json(200, r#"{"tag_name":"v0.2.0"}"#)
+        }
+    })
+    .await;
+    let w = watch(&s.url(), "0.1.0");
+    w.check().await.unwrap();
+    assert_eq!(w.newer().unwrap().version, "0.2.0");
+
+    // The other protocol is refused before anything is sent: nothing listens there, and the error
+    // would otherwise be a failed connection.
+    let s = MockServer::start(|_: &Recorded| {
+        MockResponse::json(302, "{}").header("location", "https://127.0.0.1:1/latest")
+    })
+    .await;
+    let w = watch(&s.url(), "0.1.0");
+    let error = w.check().await.unwrap_err();
+    assert!(error.contains("redirected to another protocol"), "{error}");
+
+    let s = MockServer::start(|_: &Recorded| {
+        MockResponse::json(302, "{}").header("location", "/latest")
+    })
+    .await;
+    let w = watch(&s.url(), "0.1.0");
+    let error = w.check().await.unwrap_err();
+    assert!(error.contains("too many times"), "{error}");
+}
+
+#[tokio::test]
+async fn an_answer_that_is_too_big_is_not_read_to_the_end() {
+    let s = MockServer::start(|_: &Recorded| {
+        let notes = "x".repeat(MAX_ANSWER);
+        MockResponse::json(200, &format!(r#"{{"tag_name":"v9.0.0","body":"{notes}"}}"#))
+    })
+    .await;
+    let w = watch(&s.url(), "0.1.0");
+    assert!(w.check().await.unwrap_err().contains("too big"));
+    assert!(w.newer().is_none());
+}

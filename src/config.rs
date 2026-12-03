@@ -658,6 +658,12 @@ fn build_release_check(r: &mut Reader) -> Option<ReleaseCheck> {
         Need::When(true, "when the release check is on"),
     );
     check_url(r, vars::RELEASES_API_URL, &url);
+    check_secure_url(
+        r,
+        vars::RELEASES_API_URL,
+        &url,
+        "what is shown comes from there",
+    );
     Some(ReleaseCheck {
         url,
         interval: interval?,
@@ -675,6 +681,12 @@ fn build_auto_update(r: &mut Reader) -> Option<AutoUpdate> {
     let timeout = r.seconds(vars::RUNNER_UPDATE_TIMEOUT_SECS, Need::When(on, why));
     if let Some(u) = &url {
         check_url(r, vars::RUNNER_RELEASES_API_URL, u);
+        check_secure_url(
+            r,
+            vars::RUNNER_RELEASES_API_URL,
+            u,
+            "the program to run and its hash come from there",
+        );
     }
     if let Some(p) = &pattern
         && !p.contains("{version}")
@@ -715,7 +727,7 @@ fn check_url(r: &mut Reader, name: &str, value: &str) {
 
 /// The token travels to this address: it must be https, except for a loopback address (tests,
 /// a local proxy).
-fn check_secure_url(r: &mut Reader, name: &str, value: &str) {
+fn check_secure_url(r: &mut Reader, name: &str, value: &str, why: &str) {
     let Some((scheme, rest)) = value.split_once("://") else {
         return;
     };
@@ -731,7 +743,7 @@ fn check_secure_url(r: &mut Reader, name: &str, value: &str) {
     if !(scheme == "http" && loopback) {
         r.error(
             name,
-            "the token is sent there: use https (http is only accepted for a loopback address)",
+            format!("{why}: use https (http is only accepted for a loopback address)"),
         );
     }
 }
@@ -741,7 +753,7 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool, ui_on: bool) -> Github
     let api_url = r.text(vars::GITHUB_API_URL, Need::When(api_use, why_api));
     if let Some(u) = &api_url {
         check_url(r, vars::GITHUB_API_URL, u);
-        check_secure_url(r, vars::GITHUB_API_URL, u);
+        check_secure_url(r, vars::GITHUB_API_URL, u, "the token is sent there");
     }
     let auth = r.choice(
         vars::GITHUB_AUTH,
@@ -763,7 +775,7 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool, ui_on: bool) -> Github
     if let Some(u) = &web_url {
         check_url(r, vars::GITHUB_WEB_URL, u);
         if app_mode {
-            check_secure_url(r, vars::GITHUB_WEB_URL, u);
+            check_secure_url(r, vars::GITHUB_WEB_URL, u, "the sign-in goes there");
         }
     }
     let app = if app_mode { build_app_auth(r) } else { None };

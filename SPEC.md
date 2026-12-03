@@ -539,7 +539,7 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_RUNNER_LABELS` | `jit` | Labels sent to GitHub, including the default ones you want (to verify, see section 12). Optional otherwise. |
 | `RUCHE_RUNNER_WORKER_NAME` | watchdog on | Exact process name (`comm`, at most 15 characters) of the job process. Matched only among descendants of the supervised process. |
 | `RUCHE_RUNNER_AUTO_UPDATE` | optional | `true` enables the updater. Unset means off. |
-| `RUCHE_RUNNER_RELEASES_API_URL` | auto update | API URL of the latest runner release. |
+| `RUCHE_RUNNER_RELEASES_API_URL` | auto update | API URL of the latest runner release. Must be `https`; `http` is only accepted for a loopback address. |
 | `RUCHE_RUNNER_ASSET_PATTERN` | auto update | Release asset name with a `{version}` placeholder, for the host architecture. |
 | `RUCHE_RUNNER_UPDATE_INTERVAL_SECS` | auto update | Delay between release checks. |
 | `RUCHE_RUNNER_UPDATE_MAX_DOWNLOAD_MB` | auto update | Largest archive accepted (also bounds the release answer). |
@@ -616,7 +616,7 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_UI_SSE_KEEPALIVE_SECS` | UI on | Heartbeat period of the live update stream. |
 | `RUCHE_UI_SSE_MAX_STREAMS` | UI on | Live update streams open at the same time (one per open dashboard); more get 503. |
 | `RUCHE_LOG_BUFFER_LINES` | UI on | Runner log lines kept in memory per slot for the UI. |
-| `RUCHE_RELEASES_API_URL` | optional | Address of the latest release of Ruche. Set (and not `off`): Ruche says on the dashboard and in the status when a newer one is published. Read only, no credential sent. |
+| `RUCHE_RELEASES_API_URL` | optional | Address of the latest release of Ruche. Set (and not `off`): Ruche says on the dashboard and in the status when a newer one is published. Read only, no credential sent. Must be `https` (`http` for a loopback address only); a redirect to another protocol is refused. |
 | `RUCHE_UPDATE_CHECK_INTERVAL_SECS` | release check on | Delay between two looks. |
 
 ### Test only (never read by the binary)

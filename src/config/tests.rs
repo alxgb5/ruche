@@ -747,6 +747,17 @@ fn auto_update_requires_its_variables() {
         vars_in(&Config::load(&e).unwrap_err()),
         vec![vars::RUNNER_ASSET_PATTERN]
     );
+    // The program and its hash both come from this address: not over plain http.
+    set(&mut e, vars::RUNNER_ASSET_PATTERN, "runner-{version}.tgz");
+    set(
+        &mut e,
+        vars::RUNNER_RELEASES_API_URL,
+        "http://api.example.test/latest",
+    );
+    assert_eq!(
+        vars_in(&Config::load(&e).unwrap_err()),
+        vec![vars::RUNNER_RELEASES_API_URL]
+    );
 }
 
 #[test]
@@ -1427,4 +1438,12 @@ fn the_release_check_is_off_unless_an_address_is_given_and_then_needs_a_delay() 
     assert_eq!(on.interval, std::time::Duration::from_secs(86400));
     set(&mut e, vars::RELEASES_API_URL, "not an address");
     assert_eq!(vars_in(&check(&e).unwrap_err()), [vars::RELEASES_API_URL]);
+    set(
+        &mut e,
+        vars::RELEASES_API_URL,
+        "http://api.example.test/latest",
+    );
+    assert_eq!(vars_in(&check(&e).unwrap_err()), [vars::RELEASES_API_URL]);
+    set(&mut e, vars::RELEASES_API_URL, "http://127.0.0.1:9/latest");
+    assert!(check(&e).unwrap().is_some(), "plain http on the loopback");
 }

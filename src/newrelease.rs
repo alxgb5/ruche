@@ -8,6 +8,7 @@ use std::time::Duration;
 
 /// Largest answer read: a release with its notes is a few kilobytes.
 const MAX_ANSWER: usize = 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
 
 pub struct Settings {
     /// The address that answers with the latest release.
@@ -72,6 +73,21 @@ fn scheme(url: &str) -> Option<&str> {
     url.split_once("://").map(|(s, _)| s)
 }
 
+/// Follows a few redirects, and none that leaves the protocol of the address asked: such a hop is
+/// refused before anything is sent to it.
+fn same_protocol(url: &str) -> reqwest::redirect::Policy {
+    let wanted = scheme(url).unwrap_or_default().to_ascii_lowercase();
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.url().scheme() != wanted {
+            attempt.error("redirected to another protocol")
+        } else if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 pub struct Watch {
     settings: Settings,
     client: reqwest::Client,
@@ -83,7 +99,7 @@ impl Watch {
         let client = reqwest::Client::builder()
             .user_agent(&settings.user_agent)
             .timeout(settings.timeout)
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(same_protocol(&settings.url))
             .build()
             .map_err(|e| format!("cannot build the HTTP client: {e}"))?;
         Ok(Arc::new(Watch {
@@ -144,7 +160,13 @@ impl Watch {
         }
         let url = &self.settings.url;
         // The address is not repeated in an error: it may carry something private.
-        let unreachable = |e: reqwest::Error| e.without_url().to_string();
+        let unreachable = |e: reqwest::Error| {
+            if e.is_redirect() {
+                "redirected to another protocol, or too many times".to_string()
+            } else {
+                e.without_url().to_string()
+            }
+        };
         let mut response = self
             .client
             .get(url)
@@ -152,9 +174,6 @@ impl Watch {
             .send()
             .await
             .map_err(unreachable)?;
-        if Some(response.url().scheme()) != scheme(url) {
-            return Err("redirected to another protocol".to_string());
-        }
         // No release published yet.
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -179,12 +198,14 @@ impl Watch {
         else {
             return Err("the release has no version number".to_string());
         };
+        // Shown without "v" and without build metadata, which the order ignores and nothing checks.
+        let tag = release
+            .tag_name
+            .strip_prefix('v')
+            .unwrap_or(&release.tag_name);
+        let shown = tag.split_once('+').map_or(tag, |(version, _)| version);
         Ok((latest > current).then(|| Newer {
-            version: release
-                .tag_name
-                .strip_prefix('v')
-                .unwrap_or(&release.tag_name)
-                .to_string(),
+            version: shown.to_string(),
             notes_url: release.html_url.filter(|link| scheme(link) == scheme(url)),
         }))
     }
