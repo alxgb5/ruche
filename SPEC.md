@@ -81,6 +81,7 @@ flowchart LR
 | `watchdog` | RAM guard: pauses (`SIGSTOP`) the job process tree under pressure, resumes it (`SIGCONT`) with hysteresis. |
 | `procfs` | Readers for `/proc/meminfo` and the process tree of a given PID. |
 | `pool` | Turns connected repositories into slots: creates JIT runners, cleans up, reconciles with GitHub. |
+| `ci` | "Prepare CI": reads a workflow, says which jobs can move and rewrites their `runs-on` only, checked by parsing the result again. |
 | `store` | `state.json`: connected repositories and slots (names, runner ids, never secrets). Atomic writes, mode `0600`. |
 | `web` | HTTP server (axum): session auth, CSRF, server-rendered pages (maud) and fragments for htmx, SSE stream, embedded assets. |
 | `main` | Subcommands: `run`, `check-config` (validates env, prints the redacted effective config), `update-runner`. |
@@ -91,6 +92,8 @@ Stack (final crate versions and features chosen in M1 with the size and RAM budg
 - `maud` for HTML templates (compile-time, no template files), `htmx` vendored into the binary
   (MIT, no CDN, no external request), SSE for live updates (slot states, logs, memory).
 - `serde`/`serde_json`, `libc` or `nix` for signals and process groups.
+- `saphyr-parser` (MIT or Apache-2.0, pure Rust): YAML events with their positions, so "Prepare CI"
+  changes one value of a workflow and leaves every other byte.
 - Criteria: MIT/Apache compatible, one static binary, no C build dependency, no `unsafe` outside a
   small wrapped signal module. Memory budget is measured by `scripts/check.sh` (acceptance 4); if a dependency
   breaks it, M1 changes the dependency, not the budget.
@@ -272,8 +275,9 @@ it is the public address; on one machine it is `http://127.0.0.1:<port>`.
 **Creating the App (manifest flow).** The *Create my GitHub App* form (name, optional organization)
 posts a manifest from the administrator's browser to `{web}/settings/apps/new` (personal account) or
 `{web}/organizations/{org}/settings/apps/new`. The manifest asks for the repository permissions
-Metadata (read), Actions (read) and Administration (read and write), no webhook, no event, a private
-App, and the two return addresses below. GitHub shows its own confirmation page; then it sends the
+Metadata (read), Actions (read), Administration (read and write) and Contents (read), plus Contents,
+Pull requests and Workflows (write) only when the form's optional box is checked, no webhook, no
+event, a private App, and the two return addresses below. GitHub shows its own confirmation page; then it sends the
 browser to `GET /github/app/callback?code&state`. Ruche exchanges the one-time code
 (`POST {api}/app-manifests/{code}/conversions`, no credential) and keeps the App's client id, slug
 and client secret in the encrypted store. **The private key and the webhook secret in the same answer
@@ -657,9 +661,11 @@ Auth and CSRF:
 | `GET /live` | M5a. Fragment: the part of the dashboard that changes (memory notice, the runner or the runners with their state, and the repository list, sent as a piece that replaces the one of the page). The page asks for it again on each event. Without a session: 401 (never the login page). |
 | `POST /slots/{id}/restart` | M5a. Restart a runner (form with the CSRF token; 404 unknown, 409 while a job runs unless `force` is sent, 409 already stopping). In `jit` mode the pool replaces it, in `persistent` mode it is started again at once, no penalty. |
 | `GET /slots/{id}/logs` | M5a. Last runner output lines as escaped text (untrusted data): a fragment for the page script, a page without it. 404 unknown. |
+| `GET /repos/{owner}/{name}/ci` | "Prepare CI", connected repositories only: reads the workflows of the default branch, shows per job what would change (`runs-on` only) or why it is left to the person, the new content of each file, and in `app` mode with the rights to write a form. Changes nothing. Warns on public repositories. |
+| `POST /repos/{owner}/{name}/ci/pull-request` | Session, CSRF token, Origin. Reads everything again; 409 and no write when the rights are missing, a file or the labels changed since the page, a job cannot be changed, or a public repository is not confirmed. Then: new branch `ruche/prepare-ci-<random>`, one commit per file, draft pull request. Never the default branch, never a merge. A failure after the branch exists names it. |
 | `GET /events` | M5a. SSE stream: `event: changed` when a runner, a phase or a repository changed, a comment as heartbeat every `RUCHE_UI_SSE_KEEPALIVE_SECS`. Limited to `RUCHE_UI_SSE_MAX_STREAMS` at once (503 beyond). Ends with the session and when Ruche stops. The page script (`/static/app.js`) turns each event into a request for `/live`. |
 | `GET /api/v1/status` | M5a. Read-only JSON for monitoring: version, mode, counts of runners by phase, connected repositories, memory guard. Same session as the pages. |
-| `GET /static/htmx.min.js`, `/static/app.js`, `/static/theme.js`, `/static/app.css` | Vendored htmx (see `assets/README.md`), a small script (live updates, search and filters), the theme script, the stylesheet. No external load, no session needed. Themes: Classic (default), Modern, Mono, Violet; one stylesheet for the components, each theme only sets variables (system fonts, no brand logo or font); chosen in the top bar, kept in the browser (`localStorage`); light and dark follow the browser, Violet is always dark; without scripts, Classic. A test checks the contrast of each. |
+| `GET /static/htmx.min.js`, `/static/app.js`, `/static/theme.js`, `/static/copy.js`, `/static/app.css` | Vendored htmx (see `assets/README.md`), a small script (live updates, search and filters), the theme script, the copy script, the stylesheet. No external load, no session needed. Themes: Classic (default), Modern, Mono, Violet; one stylesheet for the components, each theme only sets variables (system fonts, no brand logo or font); chosen in the top bar, kept in the browser (`localStorage`); light and dark follow the browser, Violet is always dark; without scripts, Classic. A test checks the contrast of each. |
 | `GET /config` | Effective config; secrets shown only as `set` or `unset`. |
 | `POST /reload` | Same as `SIGHUP`. Invalid: 422 with every problem (variable names, never values), nothing changes. Valid: what can change live is applied, every other changed variable is listed as needing a restart (and is not applied). |
 | `GET /config` | The configuration in force (not the file's), secrets shown as `set`/`unset`. |
@@ -720,6 +726,8 @@ relative to `RUCHE_GITHUB_API_URL`.
 | List runners, find stale ones (M3) | `GET /repos/{o}/{r}/actions/runners` | Administration: read |
 | Delete a runner (M3) | `DELETE /repos/{o}/{r}/actions/runners/{id}` | Administration: write |
 | See queued jobs (M3) | `GET /repos/{o}/{r}/actions/runs?status=queued`, then `GET .../runs/{id}/jobs` | Actions: read |
+| Read the workflows ("Prepare CI") | `GET /repos/{o}/{r}`, `GET .../contents/.github/workflows[/{file}]` | Metadata: read; Contents: read |
+| Open a draft pull request (optional) | `GET .../git/ref/heads/{branch}`, `POST .../git/refs`, `PUT .../contents/{path}`, `POST .../pulls` | Contents, Workflows, Pull requests: write |
 | Create the App (M5e, `app` mode) | `POST /app-manifests/{code}/conversions`, no credential | none |
 | User access token (M5e, `app` mode) | `POST {web}/login/oauth/access_token` (code, then refresh), `GET /user` (account name) | the App's |
 | Runner release, auto update only (M5b) | `GET RUCHE_RUNNER_RELEASES_API_URL`, then the archive address it names | none (no credential is sent) |

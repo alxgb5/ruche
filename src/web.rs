@@ -3,6 +3,7 @@
 
 mod auth;
 mod pages;
+mod prepare;
 
 pub use auth::{Sessions, Throttle, constant_time_eq};
 
@@ -47,6 +48,7 @@ const CSP: &str = "default-src 'self'; base-uri 'none'; form-action 'self'; fram
 const STYLESHEET: &str = include_str!("../assets/app.css");
 const HTMX: &str = include_str!("../assets/htmx.min.js");
 const APP_SCRIPT: &str = include_str!("../assets/app.js");
+const COPY_SCRIPT: &str = include_str!("../assets/copy.js");
 const THEME_SCRIPT: &str = include_str!("../assets/theme.js");
 
 /// What the web part needs from the configuration.
@@ -254,6 +256,12 @@ pub fn router(state: Shared) -> Router {
         .route("/config", get(config_page))
         .route("/reload", post(reload_config))
         .route("/repos/refresh", post(refresh_repos))
+        .route("/static/copy.js", get(copy_script))
+        .route("/repos/{owner}/{name}/ci", get(prepare::show))
+        .route(
+            "/repos/{owner}/{name}/ci/pull-request",
+            post(prepare::open_pull_request),
+        )
         .route("/repos/{owner}/{name}/connect", post(connect_repo))
         .route("/repos/{owner}/{name}/disconnect", post(disconnect_repo))
         .route("/github/app/new", post(github_app_new))
@@ -403,6 +411,13 @@ async fn app_script() -> impl IntoResponse {
     (
         [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
         APP_SCRIPT,
+    )
+}
+
+async fn copy_script() -> impl IntoResponse {
+    (
+        [(CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        COPY_SCRIPT,
     )
 }
 
@@ -1049,6 +1064,9 @@ struct AppForm {
     name: String,
     #[serde(default)]
     org: String,
+    /// Checked: ask for the rights to open pull requests that change workflows.
+    #[serde(default)]
+    write: Option<String>,
 }
 
 /// Builds the manifest and shows the page that posts it to GitHub.
@@ -1063,7 +1081,7 @@ async fn github_app_new(
     let Some(auth) = &state.auth else {
         return no_auth();
     };
-    match auth.manifest_form(&form.name, Some(&form.org)) {
+    match auth.manifest_form(&form.name, Some(&form.org), form.write.is_some()) {
         Ok(f) => {
             let mut resp = pages::github_app_form(&f).into_response();
             allow_forms_to_github(&mut resp, auth);
@@ -1438,4 +1456,4 @@ async fn disconnect_repo(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

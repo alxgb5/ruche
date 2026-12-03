@@ -8,6 +8,8 @@
 //! - Errors are short sentences. They never hold the token (the body of an error answer is
 //!   redacted and truncated).
 
+pub mod contents;
+
 use crate::secret::{Redactor, Secret};
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{StatusCode, redirect};

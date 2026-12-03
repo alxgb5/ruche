@@ -50,6 +50,11 @@ impl RepoCache {
         }
     }
 
+    /// The GitHub client the list is read with.
+    pub fn client(&self) -> &Arc<Client> {
+        &self.client
+    }
+
     fn view(&self) -> View {
         View {
             snapshot: lock(&self.snapshot).clone(),

@@ -32,12 +32,21 @@ use tokio::sync::Notify;
 pub const APP_CALLBACK_PATH: &str = "/github/app/callback";
 pub const AUTH_CALLBACK_PATH: &str = "/github/callback";
 
-/// Repository permissions asked in the manifest: the least that creating and removing runners
-/// and counting queued jobs needs.
+/// Repository permissions asked in the manifest: creating and removing runners, counting queued
+/// jobs, and reading the workflows ("Prepare CI"). Nothing here can change code.
 const PERMISSIONS: &[(&str, &str)] = &[
     ("metadata", "read"),
     ("actions", "read"),
     ("administration", "write"),
+    ("contents", "read"),
+];
+
+/// Added only when the administrator asks for it: what opening a pull request that changes
+/// workflows needs.
+const WRITE_PERMISSIONS: &[(&str, &str)] = &[
+    ("contents", "write"),
+    ("pull_requests", "write"),
+    ("workflows", "write"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +134,8 @@ pub struct ManifestForm {
     pub action: String,
     pub manifest: String,
     pub state: String,
+    /// The rights to write were asked for.
+    pub write: bool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -289,6 +300,11 @@ impl Auth {
         }
     }
 
+    /// GitHub's web address, without a trailing slash.
+    pub fn web_url(&self) -> &str {
+        self.web()
+    }
+
     /// `scheme://host[:port]` of GitHub's web site: the one place a form may be posted to.
     pub fn web_origin(&self) -> String {
         let web = self.web();
@@ -362,7 +378,12 @@ impl Auth {
     // ------------------------------------------------------------ the App
 
     /// The form that creates the App. `org` empty means a personal account.
-    pub fn manifest_form(&self, name: &str, org: Option<&str>) -> Result<ManifestForm, Error> {
+    pub fn manifest_form(
+        &self,
+        name: &str,
+        org: Option<&str>,
+        write: bool,
+    ) -> Result<ManifestForm, Error> {
         if lock(&self.inner).app.is_some() {
             return err("an App is already set up");
         }
@@ -377,7 +398,8 @@ impl Auth {
             None => "/settings/apps/new".to_string(),
         };
         let mut permissions = serde_json::Map::new();
-        for (k, v) in PERMISSIONS {
+        let extra = if write { WRITE_PERMISSIONS } else { &[] };
+        for (k, v) in PERMISSIONS.iter().chain(extra) {
             permissions.insert((*k).to_string(), serde_json::json!(v));
         }
         let manifest = serde_json::json!({
@@ -396,6 +418,7 @@ impl Auth {
             action: format!("{}{path}?state={state}", self.web()),
             manifest: manifest.to_string(),
             state,
+            write,
         })
     }
 

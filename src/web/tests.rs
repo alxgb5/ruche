@@ -6,7 +6,7 @@ use tower::ServiceExt;
 const PASSWORD: &str = "correct horse";
 const HOST_VALUE: &str = "ruche.test";
 
-fn settings() -> Settings {
+pub(crate) fn settings() -> Settings {
     Settings {
         password: Some(Secret::new(PASSWORD.to_string())),
         cookie_secure: false,
@@ -124,7 +124,7 @@ fn header<'a>(resp: &'a Response, name: &str) -> Option<&'a str> {
 }
 
 /// Logs in and returns the cookie pair to send back.
-async fn login(app: &Router) -> String {
+pub(crate) async fn login(app: &Router) -> String {
     let resp = send(
         app,
         Req::post("/login", &format!("password={}", "correct+horse")),
@@ -135,7 +135,7 @@ async fn login(app: &Router) -> String {
     set.split(';').next().unwrap().to_string()
 }
 
-fn csrf_in(html: &str) -> String {
+pub(crate) fn csrf_in(html: &str) -> String {
     let marker = "name=\"csrf\" value=\"";
     let start = html.find(marker).expect("csrf field") + marker.len();
     html[start..].split('"').next().unwrap().to_string()

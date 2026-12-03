@@ -253,6 +253,10 @@ fn github_section(csrf: &str, g: &ghauth::View, suggested_name: &str) -> Markup 
                     input id="app-name" name="name" type="text" value=(suggested_name) maxlength="34" required;
                     label for="app-org" { "Organization (empty for your personal account)" }
                     input id="app-org" name="org" type="text" maxlength="64" autocomplete="off";
+                    label class="check" {
+                        input type="checkbox" name="write" value="yes";
+                        " Optional: let \"Prepare CI\" open draft pull requests (write access to code and workflows)"
+                    }
                     button type="submit" class="primary" { "Create my GitHub App" }
                 }
             } @else if !g.connected {
@@ -526,7 +530,11 @@ pub fn github_app_form(form: &ghauth::ManifestForm) -> Markup {
         html! {
             header { h1 { a href="/" { (brand()) } } a href="/" { "Back" } }
             main {
-                p { "GitHub will show a page to confirm the name and create the App. It gets only these repository permissions: Metadata (read), Actions (read), Administration (read and write). No webhook." }
+                p {
+                    "GitHub will show a page to confirm the name and create the App. It gets only these repository permissions: Metadata (read), Actions (read), Administration (read and write), "
+                    @if form.write { "Contents, Pull requests and Workflows (read and write)" } @else { "Contents (read)" }
+                    ". No webhook."
+                }
                 form method="post" action=(form.action) {
                     input type="hidden" name="manifest" value=(form.manifest);
                     button type="submit" class="primary" { "Continue to GitHub" }
@@ -702,6 +710,7 @@ fn runner_cell(
                     @if let Some(wait) = view.retry_in { " (next try in " (age(wait)) ")" }
                 }
             }
+            p { a href={"/repos/" (repo.full_name) "/ci"} { "Prepare CI" } }
             form method="post" action={"/repos/" (repo.full_name) "/disconnect"} {
                 input type="hidden" name="csrf" value=(csrf);
                 button type="submit" class="danger" { "Disconnect" }
@@ -815,6 +824,20 @@ pub fn logs_page(id: &str, lines: &[String]) -> Markup {
         html! {
             header { h1 { a href="/" { (brand()) } } a href="/" { "Back" } }
             main { (logs_fragment(id, lines)) }
+        },
+    )
+}
+
+/// The frame of the "Prepare CI" pages.
+pub(super) fn prepare(csrf: &str, body: Markup) -> Markup {
+    layout(
+        "Prepare CI",
+        None,
+        false,
+        html! {
+            (topbar(csrf))
+            main { p { a href="/" { "Back to the dashboard" } } (body) }
+            script src="/static/copy.js" defer {}
         },
     )
 }
