@@ -649,16 +649,16 @@ Auth and CSRF:
 |---|---|
 | `GET /health` | Liveness, no detail: `ok`. |
 | `GET /login`, `POST /login`, `POST /logout` | Login form, session start, session end. |
-| `GET /` | Dashboard: your repositories (connected or not), slot states, memory. First paint without JS. |
+| `GET /` | Dashboard: your repositories (connected or not), slot states, memory. First paint without JS. The list scrolls in a box of its own; the script adds a search by name and filters by visibility and (just-in-time mode) connection, done in the browser and kept for the tab. |
 | `POST /repos/{owner}/{name}/connect` | M3. Connects a repository (session, CSRF token, Origin; 404 unknown, 409 archived or not administrator). |
 | `POST /repos/{owner}/{name}/disconnect` | M3. Stops its runners, deletes them on GitHub, wipes their directories, removes it from the state. |
 | `POST /repos/refresh` | M2. Asks GitHub for the repository list again now (CSRF token needed), then redirects to `/`. |
-| `GET /live` | M5a. Fragment: the part of the dashboard that changes (memory notice, the runner or the runners with their state, repository list). The page asks for it again on each event. Without a session: 401 (never the login page). |
+| `GET /live` | M5a. Fragment: the part of the dashboard that changes (memory notice, the runner or the runners with their state, and the repository list, sent as a piece that replaces the one of the page). The page asks for it again on each event. Without a session: 401 (never the login page). |
 | `POST /slots/{id}/restart` | M5a. Restart a runner (form with the CSRF token; 404 unknown, 409 while a job runs unless `force` is sent, 409 already stopping). In `jit` mode the pool replaces it, in `persistent` mode it is started again at once, no penalty. |
 | `GET /slots/{id}/logs` | M5a. Last runner output lines as escaped text (untrusted data): a fragment for the page script, a page without it. 404 unknown. |
 | `GET /events` | M5a. SSE stream: `event: changed` when a runner, a phase or a repository changed, a comment as heartbeat every `RUCHE_UI_SSE_KEEPALIVE_SECS`. Limited to `RUCHE_UI_SSE_MAX_STREAMS` at once (503 beyond). Ends with the session and when Ruche stops. The page script (`/static/app.js`) turns each event into a request for `/live`. |
 | `GET /api/v1/status` | M5a. Read-only JSON for monitoring: version, mode, counts of runners by phase, connected repositories, memory guard. Same session as the pages. |
-| `GET /static/htmx.min.js`, `/static/app.js`, `/static/app.css` | Vendored htmx (see `assets/README.md`), a 10-line script, the stylesheet. No external load. |
+| `GET /static/htmx.min.js`, `/static/app.js`, `/static/app.css` | Vendored htmx (see `assets/README.md`), a small script (live updates, search and filters), the stylesheet. No external load. |
 | `GET /config` | Effective config; secrets shown only as `set` or `unset`. |
 | `POST /reload` | Same as `SIGHUP`. Invalid: 422 with every problem (variable names, never values), nothing changes. Valid: what can change live is applied, every other changed variable is listed as needing a restart (and is not applied). |
 | `GET /config` | The configuration in force (not the file's), secrets shown as `set`/`unset`. |

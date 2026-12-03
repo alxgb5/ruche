@@ -84,9 +84,17 @@ pub fn login(notice: Option<&str>) -> Markup {
     )
 }
 
-/// The dashboard page: a header and the live part, which the server sends again whenever
-/// something changes (`GET /live`, triggered by the event stream).
-pub fn dashboard(csrf: &str, mode: Mode, refresh: Option<Duration>, live_part: Markup) -> Markup {
+/// The dashboard page: a header, the live part and the repositories. The server sends the last two
+/// again whenever something changes (`GET /live`, triggered by the event stream); the search and
+/// the filters of the list stay outside what is replaced, so they keep their value and the focus.
+pub fn dashboard(
+    csrf: &str,
+    mode: Mode,
+    refresh: Option<Duration>,
+    live_part: Markup,
+    repo_list: Markup,
+    connectable: bool,
+) -> Markup {
     let mode_label = match mode {
         Mode::Persistent => "persistent",
         Mode::Jit => "jit",
@@ -101,6 +109,11 @@ pub fn dashboard(csrf: &str, mode: Mode, refresh: Option<Duration>, live_part: M
                 p class="muted" { "Version " (env!("CARGO_PKG_VERSION")) ", mode " (mode_label) "." }
                 div id="live" hx-get="/live" hx-trigger="ruche:changed from:body" hx-swap="innerHTML" {
                     (live_part)
+                }
+                section id="repos" {
+                    h2 { "Repositories" }
+                    (repo_filters(connectable))
+                    (repo_list)
                 }
                 section id="logs" {}
             }
@@ -128,8 +141,6 @@ pub struct Live<'a> {
 pub fn live(d: &Live<'_>) -> Markup {
     let Live {
         csrf,
-        repos,
-        runners,
         persistent,
         watch,
         update,
@@ -137,6 +148,7 @@ pub fn live(d: &Live<'_>) -> Markup {
         suggested_name,
         getting_started,
         runtime_problem,
+        ..
     } = *d;
     html! {
         @if let Some(problem) = runtime_problem { (runners_off_section(problem)) }
@@ -161,7 +173,6 @@ pub fn live(d: &Live<'_>) -> Markup {
                 "Runner program: " (u.text) ", checked " (age(u.age)) " ago."
             }
         }
-        (repo_section(csrf, repos, runners, persistent.is_some()))
     }
 }
 
@@ -570,18 +581,37 @@ fn persistent_section(csrf: &str, p: &PersistentView) -> Markup {
     }
 }
 
-fn repo_section(
-    csrf: &str,
-    view: Option<&View>,
-    runners: Option<&[RepoView]>,
-    persistent: bool,
-) -> Markup {
+/// The search and filters of the list. They work in the browser (`app.js`), which shows them:
+/// without the script they stay hidden and the whole list is there.
+fn repo_filters(connectable: bool) -> Markup {
     html! {
-        section {
-            h2 { "Repositories" }
-            @match view {
+        div id="repo-filters" class="filters" hidden {
+            input type="search" id="repo-search" aria-label="Find a repository" placeholder="Find a repository\u{2026}" autocomplete="off";
+            select id="repo-visibility" aria-label="Visibility" {
+                option value="" { "Visibility: all" }
+                option value="public" { "Public" }
+                option value="private" { "Private" }
+            }
+            @if connectable {
+                select id="repo-connection" aria-label="Connection" {
+                    option value="" { "Connection: all" }
+                    option value="connected" { "Connected" }
+                    option value="disconnected" { "Not connected" }
+                }
+            }
+            p id="repo-shown" class="muted" role="status" {}
+        }
+    }
+}
+
+/// The part of the Repositories box that the server sends again. `swap`: it is sent as a piece of
+/// a live update, to replace the one of the page.
+pub fn repositories(d: &Live<'_>, swap: bool) -> Markup {
+    html! {
+        div id="repo-list" hx-swap-oob=[swap.then_some("true")] {
+            @match d.repos {
                 None => p class="muted" { "GitHub access is not configured." },
-                Some(view) => (repo_list(csrf, view, runners, persistent)),
+                Some(view) => (repo_list(d.csrf, view, d.runners, d.persistent.is_some())),
             }
         }
     }
@@ -598,23 +628,28 @@ fn repo_list(csrf: &str, view: &View, runners: Option<&[RepoView]>, persistent: 
                 (snapshot.repos.len()) " repositories, " (manageable)
                 " where runners can be connected. Updated " (age(snapshot.fetched.elapsed())) " ago."
             }
-            table {
-                thead { tr { th { "Repository" } th { "Visibility" } th { "Notes" } th { "Runners" } } }
-                tbody {
-                    @for repo in &snapshot.repos {
-                        @let connected = runners.and_then(|rs| rs.iter().find(|r| r.name == repo.full_name));
-                        tr {
-                            td { (repo.full_name) }
-                            td { span class="badge" { @if repo.private { "private" } @else { "public" } } }
-                            td {
-                                @if repo.archived { span class="badge" { "archived" } " " }
-                                @if repo.fork { span class="badge" { "fork" } }
+            div class="repo-scroll" tabindex="0" role="region" aria-label="Repository list" {
+                table {
+                    thead { tr { th { "Repository" } th { "Visibility" } th { "Notes" } th { "Runners" } } }
+                    tbody {
+                        @for repo in &snapshot.repos {
+                            @let connected = runners.and_then(|rs| rs.iter().find(|r| r.name == repo.full_name));
+                            @let visibility = if repo.private { "private" } else { "public" };
+                            tr data-repo=(repo.full_name) data-visibility=(visibility)
+                                data-connection=(if connected.is_some() { "connected" } else { "disconnected" }) {
+                                td { (repo.full_name) }
+                                td { span class="badge" { (visibility) } }
+                                td {
+                                    @if repo.archived { span class="badge" { "archived" } " " }
+                                    @if repo.fork { span class="badge" { "fork" } }
+                                }
+                                td { (runner_cell(csrf, repo, connected, runners.is_some(), persistent)) }
                             }
-                            td { (runner_cell(csrf, repo, connected, runners.is_some(), persistent)) }
                         }
                     }
                 }
             }
+            p id="repo-none" class="muted" hidden { "No repository matches the search and filters." }
         } @else if view.error.is_none() {
             p class="muted" { "No repository yet." }
         }

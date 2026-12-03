@@ -672,6 +672,35 @@ mod repo_list {
     }
 
     #[tokio::test]
+    async fn the_search_and_filters_stay_outside_what_a_live_update_replaces() {
+        let server = MockServer::start(|_| MockResponse::json(200, REPOS)).await;
+        let app = app_for(&server.url());
+        let cookie = login(&app).await;
+        let page = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        let filters = page.find("id=\"repo-filters\"").expect("filters");
+        let list = page.find("id=\"repo-list\"").expect("list");
+        let live = page.find("id=\"live\"").expect("live part");
+        assert!(live < filters && filters < list, "{page}");
+        assert!(page.contains("id=\"repo-search\"") && page.contains("id=\"repo-visibility\""));
+        // Hidden until the script shows them; nothing inline (the policy forbids it).
+        assert!(page.contains("class=\"filters\" hidden"), "{page}");
+        assert!(!page.contains(" style=") && !page.contains(" oninput="));
+        // No repository is managed here: there is no connection to filter on.
+        assert!(!page.contains("id=\"repo-connection\""));
+        assert!(page.contains(
+            "data-repo=\"o/secret-one\" data-visibility=\"private\" data-connection=\"disconnected\""
+        ));
+        assert!(!page.contains("hx-swap-oob"));
+
+        let fragment = text(send(&app, Req::get("/live").cookie(&cookie)).await).await;
+        assert!(
+            fragment.contains("<div id=\"repo-list\" hx-swap-oob=\"true\">"),
+            "{fragment}"
+        );
+        assert!(!fragment.contains("repo-filters"), "{fragment}");
+    }
+
+    #[tokio::test]
     async fn dashboard_without_github_access_says_so() {
         let app = app_with(settings());
         let cookie = login(&app).await;
@@ -846,6 +875,22 @@ mod runner_routes {
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
             assert!(!text(resp).await.contains("<form"), "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_connected_repository_can_be_filtered_as_such() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        dashboard(&e, &cookie).await; // the list is read once
+        e.manager.connect("o/r").await.unwrap();
+        let page = dashboard(&e, &cookie).await;
+        assert!(page.contains("id=\"repo-connection\""), "{page}");
+        assert!(page.contains(
+            "data-repo=\"o/r\" data-visibility=\"private\" data-connection=\"connected\""
+        ));
+        assert!(page.contains(
+            "data-repo=\"o/other\" data-visibility=\"private\" data-connection=\"disconnected\""
+        ));
     }
 
     #[tokio::test]
