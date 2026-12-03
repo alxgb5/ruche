@@ -9,14 +9,15 @@
 # https://github.com/actions/runner/releases (for your platform) and give both:
 #   docker build --build-arg RUNNER_VERSION=<x.y.z> --build-arg RUNNER_SHA256=<hash> -t ruche .
 
-ARG RUST_IMAGE=rust:1-bookworm
-# Debian 13 (trixie) at least: its passt (2025) gives the program it starts a /proc of its new PID
-# namespace. Debian 12's does not, and bwrap then fails inside a container with
-# "open /proc/2/ns/ns failed" (see docs/docker.md).
-ARG RUNTIME_IMAGE=debian:trixie-slim
+# The base images are pinned by digest, so that a release can be rebuilt from the same ones;
+# Dependabot proposes the updates. Debian 13 (trixie) at least for the runtime: its passt (2025)
+# gives the program it starts a /proc of its new PID namespace. Debian 12's does not, and bwrap then
+# fails inside a container with "open /proc/2/ns/ns failed" (see docs/docker.md).
+FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS rust-base
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-base
 
 # ---- Ruche itself
-FROM ${RUST_IMAGE} AS build
+FROM rust-base AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -24,7 +25,7 @@ COPY assets ./assets
 RUN cargo build --release --locked
 
 # ---- The official runner, only when you give a version and its hash (checked against it)
-FROM ${RUNTIME_IMAGE} AS runner
+FROM runtime-base AS runner
 ARG RUNNER_VERSION=
 ARG RUNNER_SHA256=
 ARG RUNNER_ASSET_PATTERN=actions-runner-linux-x64-%s.tar.gz
@@ -42,7 +43,7 @@ RUN if [ -n "$RUNNER_VERSION$RUNNER_SHA256" ]; then \
     fi
 
 # ---- What runs
-FROM ${RUNTIME_IMAGE}
+FROM runtime-base
 # bubblewrap isolates each job; passt (pasta) gives it its own network; libicu and the others are
 # what the official runner needs. Add what your jobs need (git, a toolchain) here.
 RUN apt-get update && apt-get install -y --no-install-recommends \

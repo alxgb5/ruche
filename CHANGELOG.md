@@ -23,6 +23,8 @@ Nothing has been released yet. This is what the first release will contain.
   request that changes `runs-on` only.
 - Updates of the official runner, checked against the SHA-256 of its release notes.
 - Dockerfile and Compose file, with an optional image variant for jobs that build or run a browser.
+- Release artifacts: a static x86-64 binary with `SHA256SUMS`, container images `X.Y.Z` and
+  `X.Y.Z-ci`, and a provenance attestation for each.
 
 ### Changed
 

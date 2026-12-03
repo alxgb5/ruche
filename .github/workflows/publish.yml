@@ -1,0 +1,45 @@
+# When the maintainer publishes a release (not a release candidate), the floating image tag X.Y (and
+# X.Y-ci) moves to it, unless a newer patch of the same minor is already published.
+# Rules for this file: no secret of its own, actions pinned by commit.
+name: Publish
+
+on:
+  release:
+    types: [released]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  floating-tags:
+    name: floating image tags
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Move X.Y
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=${TAG#v}
+          published=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+            --limit 200 --json tagName --jq '.[].tagName')
+          if ! printf '%s\n' "$published" | scripts/release.sh newest-patch "$version"; then
+            echo "a newer patch of this minor is published: nothing moves"
+            exit 0
+          fi
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for variant in "" -ci; do
+            docker buildx imagetools create -t "$image:${version%.*}$variant" "$image:$version$variant"
+          done
