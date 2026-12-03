@@ -468,3 +468,32 @@ fn the_resolver_is_mounted_on_the_link_target_when_the_whole_etc_is_bound() {
         && w[1] == slot.resolv.to_string_lossy()
         && w[2] == inside.to_string_lossy()));
 }
+
+#[test]
+fn bwrap_without_a_network_mode_is_reported() {
+    let mut cfg = config(SandboxKind::Bwrap);
+    cfg.net = None;
+    let slot = SlotDirs::under(Path::new("/d/slots/s1"));
+    let Err(Error::Missing(why)) = build(&spec(&cfg, &slot, &["bin".to_string()], &[])) else {
+        panic!("a missing network mode must be refused");
+    };
+    assert!(why.contains("network mode"), "{why}");
+}
+
+#[test]
+fn the_plain_copy_keeps_links_as_links_and_says_when_an_entry_cannot_be_copied() {
+    let t = TempDir::new();
+    let runner = t.dir("runner");
+    t.file("runner/bin/real", "x");
+    std::os::unix::fs::symlink("real", runner.join("bin/alias")).unwrap();
+    let root = t.path().join("slot/root");
+    prepare_plain_root(&runner, &["bin".to_string()], &root).unwrap();
+    assert_eq!(
+        std::fs::read_link(root.join("bin/alias")).unwrap(),
+        Path::new("real")
+    );
+    let Err(Error::Io(why)) = prepare_plain_root(&runner, &["absent".to_string()], &root) else {
+        panic!("a missing entry must be reported");
+    };
+    assert!(why.contains("cannot link the runner files"), "{why}");
+}
