@@ -64,7 +64,7 @@ ARG CI_BROWSER_PACKAGES="libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 liba
 RUN case "$CI_TOOLS" in \
       true) apt-get update \
             && apt-get install -y --no-install-recommends $CI_BUILD_PACKAGES $CI_BROWSER_PACKAGES \
-            && apt-get clean && rm -rf /var/lib/apt/lists/* ;; \
+            && apt-get clean ;; \
       false|"") ;; \
       *) echo "CI_TOOLS must be true or false, not: $CI_TOOLS" >&2; exit 1 ;; \
     esac
