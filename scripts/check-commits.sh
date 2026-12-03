@@ -10,16 +10,19 @@
 #                          for its bot); the name rule below always applies.
 #   CHECK_COMMIT_BASE      branch to compare with (default origin/main; when it does not exist the
 #                          check is skipped and says so)
-# The names that must not appear are in scripts/agent-names.regex (also used by the privacy check).
-# Only the allowed identity itself is not searched for those names, so a `Co-authored-by:` trailer
-# for an agent fails twice: it is not an allowed identity and it carries a forbidden name.
+# The names that must not appear in a message are in scripts/agent-names.regex (also used by the
+# privacy check). An author or committer is searched for a shorter list kept in this script: agents and
+# internal ids. A person's own name is a normal identity, also when no allowed identity is set (CI).
+# The allowed identity itself is never searched, so a `Co-authored-by:` trailer for an agent fails
+# twice: it is not an allowed identity and it carries a forbidden name.
 # Usage: scripts/check-commits.sh      scripts/check-commits.sh --self-test
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 names=$(cat "$here/agent-names.regex")
+identity_names='(lucien|natsu|openbot|agent-[0-9a-f]{8})' # agents and internal ids only
 
 check_range() { # repo-dir base
-  local dir=$1 base=$2 status=0 line hash an ae cn ce msg allowed scrub
+  local dir=$1 base=$2 status=0 line hash an ae cn ce msg allowed scrub who_scrub
   if ! git -C "$dir" rev-parse --verify -q "$base" >/dev/null; then
     echo "commit check: base '$base' not found, skipped"; return 0
   fi
@@ -41,14 +44,14 @@ check_range() { # repo-dir base
         printf '%s\n' "$allowed" | grep -qxF "$who" || { echo "commit $hash: co-author '$who' is not the allowed identity" >&2; status=1; }
       done < <(printf '%s\n' "$msg" | grep -iE '^co-authored-by:' || true)
     fi
-    scrub="$an <$ae>
-$cn <$ce>
-$msg"
+    who_scrub="$an <$ae>
+$cn <$ce>"
+    scrub=$msg
     # The allowed identity itself may hold a forbidden word (a bot's name): it is not searched.
     while IFS= read -r line; do
-      [ -n "$line" ] && scrub=${scrub//"$line"/}
+      if [ -n "$line" ]; then scrub=${scrub//"$line"/}; who_scrub=${who_scrub//"$line"/}; fi
     done <<< "$allowed"
-    if printf '%s\n' "$scrub" | grep -qiE "$names"; then
+    if printf '%s\n' "$scrub" | grep -qiE "$names" || printf '%s\n' "$who_scrub" | grep -qiE "$identity_names"; then
       echo "commit $hash: an agent name or an internal id appears in its identity or message" >&2; status=1
     fi
   done < <(git -C "$dir" rev-list "$base..HEAD")
@@ -103,6 +106,12 @@ Co-authored-by: Some Person <p@users.noreply.example.test>"
   commit "Test Bot" "bot@users.noreply.example.test" "written by Lucien"
   expect "an agent name in the message fails" 1 "$ok"
   expect "an agent name in the message fails without an identity too" 1 ""
+  git -C "$tmp" reset -q --hard HEAD~1
+  commit "Alexandre Brun-Giglio" "m@users.noreply.example.test" "by the maintainer"
+  expect "the maintainer's own name as author passes when no identity is required" 0 ""
+  git -C "$tmp" reset -q --hard HEAD~1
+  commit "Test Bot" "bot@users.noreply.example.test" "asked by Alexandre"
+  expect "the maintainer's name in a message still fails" 1 ""
   git -C "$tmp" reset -q --hard HEAD~1
   commit "Natsu" "n@users.noreply.example.test" "named author"
   expect "an agent name as author fails" 1 ""
