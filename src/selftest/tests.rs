@@ -360,6 +360,28 @@ fn nothing_is_said_when_nothing_is_mounted_over_proc() {
     assert!(proc_masking_hint(&proc).is_none());
 }
 
+/// What an ordinary systemd host mounts under proc: an automount point and `binfmt_misc` on it.
+const HOST_MOUNTINFO: &str = "\
+23 22 0:5 / PROC rw,nosuid,nodev,noexec,relatime shared:13 - proc proc rw\n\
+31 23 0:28 / PROC/sys/fs/binfmt_misc rw,relatime shared:14 - autofs systemd-1 rw,direct\n\
+97 31 0:42 / PROC/sys/fs/binfmt_misc rw,nosuid,nodev,noexec,relatime shared:50 - binfmt_misc binfmt_misc rw\n";
+
+#[test]
+fn the_mounts_of_an_ordinary_host_are_not_masking() {
+    let t = TempDir::new();
+    let proc = fake_proc(&t, HOST_MOUNTINFO);
+    assert!(proc_masking_hint(&proc).is_none());
+}
+
+#[test]
+fn only_the_mounts_of_the_runtime_are_counted() {
+    let t = TempDir::new();
+    let proc = fake_proc(&t, &format!("{HOST_MOUNTINFO}{DOCKER_MOUNTINFO}"));
+    let hint = proc_masking_hint(&proc).expect("masked");
+    assert!(hint.contains("4 path(s)"), "{hint}");
+    assert!(!hint.contains("binfmt_misc"), "{hint}");
+}
+
 #[test]
 fn an_unreadable_mountinfo_says_nothing() {
     let t = TempDir::new();
