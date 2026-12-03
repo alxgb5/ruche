@@ -27,6 +27,7 @@ What stays as a variable of the platform, each with a default you can leave alon
 | Variable | Default | When to set it |
 |---|---|---|
 | `RUCHE_PUBLIC_URL` | Coolify's generated address of the service (`SERVICE_URL_RUCHE_8080`), else `http://127.0.0.1:8080` | Only if the address your browser uses is not the one Coolify generated (a domain you set later is followed). With plain `docker compose` behind your own proxy, set it to the proxy's address. |
+| `IMAGE_CI_TOOLS` | `false` | `true` when your jobs compile native code or run a headless browser (see "Build tools and a headless browser"). A build setting, not a Ruche variable. |
 | `RUCHE_SANDBOX_NET` | `pasta` | `host` if names do not resolve inside the jobs (see "Network of the jobs"). |
 | `RUCHE_UI_TRUSTED_PROXY` | empty | The address of the reverse proxy in front, when you want the login throttle to see real clients (see "The web page"). |
 
@@ -64,6 +65,30 @@ A volume that already exists keeps the runner it has (and the updater, which is 
 set `RUCHE_RUNNER_AUTO_UPDATE: "false"` in the compose file to stop that). The archive name in the
 compose file is for `x64`; for `arm64` change `RUCHE_RUNNER_ASSET_PATTERN` and `/lib64` in the
 read-only binds.
+
+## Build tools and a headless browser (optional)
+
+A job sees only what is in the image and has **no root**: `apt-get`, or
+`npx playwright install --with-deps`, cannot work inside it. `IMAGE_CI_TOOLS=true` puts into the
+image beforehand:
+
+- build tools: `build-essential` (gcc, g++, make), `pkg-config`, `python3`, `unzip`, `xz-utils`;
+- the system libraries, fonts and virtual screen (`xvfb`) that Playwright lists for Chromium on
+  Debian 13. The browser itself is not in the image: the job downloads it
+  (`npx playwright install chromium`, without `--with-deps`), every time, since each job starts from
+  an empty home directory.
+
+**Size:** about **630 MB more** on disk (about 170 MB to download at build time), estimated from the
+Debian package index, not measured on a built image. Off by default.
+
+**On Coolify:** in the service, add the environment variable `IMAGE_CI_TOOLS` with the value `true`
+(it must be available at build time, Coolify's default), then **redeploy** so that the image is built
+again. **With Docker Compose:** `IMAGE_CI_TOOLS=true docker compose build`, then `docker compose up -d`.
+Any value other than `true` or `false` stops the build.
+
+Not tried: no image has been built with it. A Playwright release older than Debian 13 support may
+download a build made for another system. Anything else your jobs need (a toolchain such as Rust or
+Java) is either set up by the workflow itself in its own directory, or added to the `Dockerfile`.
 
 ## `bubblewrap` inside a container: read this
 
