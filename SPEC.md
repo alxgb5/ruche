@@ -393,9 +393,10 @@ what it runs. Rules:
 
 Goal: a workflow job (possibly from an outside contributor) must not read or alter the host user's
 files, Ruche's secrets, other slots or the runner binaries.
-Non-goals: kernel exploits, filtering of the Internet traffic of jobs (jobs need the Internet; only
-the host's loopback and local network are cut off with `pasta`, see below), CPU/RAM abuse beyond the
-limits below.
+Non-goals: kernel exploits, filtering of the network traffic of jobs (jobs need the Internet; with
+`pasta` only the host's loopback is cut off: the local network, other containers of the same Docker
+network and the cloud metadata address stay reachable, see below), CPU/RAM abuse beyond the limits
+below.
 
 Always on (structural, not settings): `--unshare-pid --unshare-ipc --unshare-uts --die-with-parent
 --new-session`, fresh `/proc` and `/dev`, tmpfs `/dev/shm` and `/tmp`, an empty environment.
@@ -484,6 +485,10 @@ Known limitations (documented, as in the prototype):
 - With `RUCHE_SANDBOX_NET=host`, loopback is reachable from jobs, **including the Ruche UI/API
   port and any other local service**. UI authentication and per-source failure counting are
   mandatory, and the UI should bind to loopback behind a reverse proxy.
+- With `pasta`, only the loopback is cut off. A job reaches whatever else the host or the container
+  reaches: other containers of the same Docker network, the local network, the cloud metadata
+  address (169.254.169.254). Give Ruche a network with nothing else on it, and connect trusted
+  repositories only.
 - In `persistent` mode the runner credential files are readable by jobs. JIT mode avoids this
   file, but see the JIT config note in section 4.2.
 - Same-UID processes outside the sandbox can read Ruche's environment. Prefer the `*_FILE`
@@ -693,6 +698,7 @@ secrets visible to jobs, the repository settings reachable through the token.
 | Malicious workflow (outside contributor, compromised dependency) reads host files | `bwrap` with read-only system, cleared env, only slot dirs writable (section 5). |
 | Job reads Ruche's secrets | Not in the job env; data dir not mounted; secrets only in Ruche's memory or `0600` files outside every mount; `check-config` refuses overlapping writable binds. |
 | Job reaches the UI or other local services | `RUCHE_SANDBOX_NET=pasta` (own loopback). With `host`, auth and per-source throttling. |
+| Job reaches other machines or containers | Not filtered, with `pasta` either (local network, Docker network, cloud metadata address): a network of its own for Ruche and trusted repositories only. |
 | Job steals the JIT config | Assumed readable; single use, runner deleted after its job; tested. |
 | Job tampers with the runner or next jobs | Runner dir read-only; slot dirs wiped after every JIT job. |
 | Job exhausts RAM or CPU | Pinning, nice, RAM watchdog (pause), job time limit. |
@@ -710,6 +716,9 @@ secrets visible to jobs, the repository settings reachable through the token.
 | Secret typed in a page read on the way | Warning when the UI is reached over plain HTTP on a non-loopback address; HTTPS through a proxy advised; fields never refilled, answers `no-store`. |
 | Settings form turned into code execution | The list of editable settings is closed to credentials and identity; paths, sandbox, binds and limits are environment-only. |
 | Orphan runners on GitHub after a crash | Pending-cleanup list in `state.json`, reconciliation at start. |
+| "Prepare CI" changes more than asked, or opens a public repository to outside code | `runs-on` only, result parsed again, own branch, draft pull request, never a merge; public repositories need an explicit acceptance. |
+| Misleading release notice | Off unless asked; read only, no credential, link of the same protocol, nothing installed. |
+| Release built or replaced by someone else | Tag rule, one write job behind a reviewer, actions pinned by commit, provenance attestations, draft until published (`docs/releasing.md`). |
 
 Out of scope: kernel or `bwrap` vulnerabilities, a hostile host owner, organisation-level runners.
 

@@ -1,6 +1,8 @@
 # Docker, Compose and Coolify
 
-> **Little tested.** The development host has no Docker. `Dockerfile`, `docker-compose.yml` and
+> **Little tested.** The development host has no Docker. The CI builds both images and starts them
+> (the program runs, `bwrap` and `pasta` are there) when what makes a release changes; it does not
+> run a job in them. `Dockerfile`, `docker-compose.yml` and
 > `docker-compose.local.yml` are written from the documented behaviour of Docker, of Coolify and of
 > `bubblewrap`. The maintainer has deployed them on Coolify, which led to several fixes, and reports
 > that a workflow then succeeded there. Not reported: the `-ci` image, the volumes after a redeploy,

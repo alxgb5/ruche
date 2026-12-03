@@ -167,6 +167,9 @@ user. Sandboxing reduces the risk, it does not remove it. The full threat model 
 is in `SPEC.md` §8 and `docs/security-review.md`. Known limits, stated rather than hidden:
 
 - With `RUCHE_SANDBOX_NET=host` a job can reach services on the host's loopback (use `pasta`).
+- `pasta` cuts off the loopback only: a job still reaches the local network, other containers of the
+  same Docker network and the cloud metadata address. Give Ruche a network with nothing else on it
+  and connect repositories you trust.
 - In `persistent` mode a job can read the runner's own credential files (use `jit`, which has none).
 - A key kept next to the data protects the encrypted store against a copy of the file only.
 - Nobody can promise that a sandbox escape does not exist: keep `bwrap` and the kernel updated.
@@ -184,7 +187,7 @@ list, connect and disconnect with just-in-time runners, supervision (limits, mem
 start-up self-test, `persistent` mode), live UI, runner updater, GitHub App connection, settings and
 first setup, redesign, documentation.
 
-Before the first release: a proven Docker and Coolify deployment, a security review of what changed
+Before the first release: a proven Docker and Coolify deployment, an independent review of what changed
 since the last one, up-to-date documents, and a real renewal of the GitHub token. Changes are listed
 in [`CHANGELOG.md`](CHANGELOG.md); what a new version does with your data is in
 [state files and upgrades](docs/state-formats.md). Ideas not planned: scaling from webhooks,

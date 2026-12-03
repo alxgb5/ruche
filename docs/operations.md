@@ -51,7 +51,10 @@ values in force, not the file's.
 ## Network with `pasta`
 
 `RUCHE_SANDBOX_NET=pasta` gives each job a network of its own: Internet works, the host's loopback
-(and so Ruche's own port and every local service) does not. At start Ruche checks it from inside the
+(and so Ruche's own port and every service listening there) does not. **Only the loopback is cut
+off**: a job still reaches whatever else the host or container reaches (the local network, other
+containers of the same Docker network, the cloud metadata address 169.254.169.254). Give Ruche a
+network with nothing else on it and connect repositories you trust. At start Ruche checks it from inside the
 sandbox: the GitHub API host must be reachable by its name, a listener on the host loopback must not.
 
 On a host whose resolver is a loopback address (systemd-resolved's stub, Docker's embedded

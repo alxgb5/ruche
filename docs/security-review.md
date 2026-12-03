@@ -16,7 +16,7 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 |---|---|---|---|
 | A job reads host files | `bwrap`: read-only system, cleared environment, only the slot directories writable | sandbox builder tests (every mount, every environment variable); a reviewer's runs with a real `bwrap` | the author's host forbids nested namespaces: the real-`bwrap` runs were done by the reviewer |
 | A job reads Ruche's secrets | not in the job environment; data directory, env file, log file, secret files and the store key refused as binds (read-only and writable, parent, same, child, through a link) | config tests for each case; release-binary check; a reviewer's real `bwrap` run showing the token unreachable | |
-| A job reaches the UI or local services | `RUCHE_SANDBOX_NET=pasta` (own loopback), start-up probe that a listener on the host loopback is NOT reachable | self-test tests with fake `pasta`; reviewer's real `pasta` runs | with `host` the loopback is reachable (warned at start) |
+| A job reaches the UI or local services | `RUCHE_SANDBOX_NET=pasta` (own loopback), start-up probe that a listener on the host loopback is NOT reachable | self-test tests with fake `pasta`; reviewer's real `pasta` runs | with `host` the loopback is reachable (warned at start). **`pasta` cuts off the loopback only**: a job still reaches everything else the host or container reaches, such as the other containers of its Docker network, the local network and the cloud metadata address (169.254.169.254). Give Ruche a network with nothing else on it and connect trusted repositories only |
 | A job steals the JIT configuration | single use, runner deleted after its job | tests of the lifecycle; real run | readable by the job during its life (documented) |
 | A job tampers with the runner or the next jobs | runner directory read-only, slot directories wiped | lifecycle tests; real runs; update keeps the old directory while a slot runs from it (reviewer's `bwrap` proof) | **`persistent` mode**: its work directory is shared by successive jobs and its credential files (`.credentials`, the private key) are readable by a job, so one job can tamper with the next and act as the runner: use it only for repositories you trust, or use `jit` |
 | A job exhausts RAM or CPU | cores, niceness, memory guard (pauses only job processes below our slots, never the listener), job time limit | watchdog and runner tests with fake processes; a real run showing the limits inherited | the guard was exercised with fake values and processes, not with a real memory squeeze |
@@ -31,6 +31,14 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 | Stolen store file | ChaCha20-Poly1305, key in its own file | store tests (no clear text, wrong key, tampering) | a key generated next to the data protects against a copy of the file only |
 | Race that undoes a disconnection | one lock for every store change, generation checked under it | tests that fail without the lock, replayed by the reviewer | |
 | First setup taken by someone else | console-only code, single use, throttled | setup tests, release-binary check | anyone who reads the console or container log |
+| The settings page used to run or open something | a closed list of load and limit variables; a name outside it is refused at write and at read; the environment wins | settings tests, release-binary check (a forged post, a hand-made file) | |
+| The first runner installed is not the official one | same check as the updater (SHA-256 of the release notes, safe unpacking), nothing is kept on failure | updater tests, release-binary check, a reviewer's real installation | same limit as a compromised runner release, here on by default when the runner directory is empty |
+| A job uses the DNS forwarding to reach something else | one address given by the environment, forwarded by `pasta` to the host's resolver | sandbox builder tests | a job can ask the host's resolver anything it answers, internal names included |
+| The container is easier to leave than a default one | not privileged, no added capability; jobs still run in `bwrap` | the Compose check requires the options, so that they are not changed unnoticed | `seccomp`, `apparmor` and `systempaths` are `unconfined`: dedicate the host to CI (`docs/docker.md`) |
+| "Prepare CI" changes more than asked | only `runs-on` is rewritten and the result parsed again; writes only to a branch Ruche names; draft pull request; never merges; same CSRF protection | rewrite tests (an unsafe change is refused as a whole), branch tests, page tests | never run against the real GitHub; the optional rights let the App write workflow files |
+| "Prepare CI" sends outside contributors' code to your machine | warning on a public repository and an explicit box to accept it, checked again on the server | page tests | the choice stays yours: GitHub advises against self-hosted runners on public repositories |
+| The notice of a new release misleads | off unless an address is given; reads only, no credential, bounded answer; the link must use the protocol of that address; nothing is installed | release check tests | whoever controls that address chooses the version and link shown |
+| A release built or replaced by someone else | tags `v*` reserved by a repository rule; write access only in the job that waits for a reviewer; actions pinned by commit; provenance attestations; draft until published | release script self-test; the builds run on pull requests | **the publishing path has never run**; whatever acts in the maintainer's name (a token, a connected tool) has the maintainer's rights; attestations say where a file was built, not that its source is safe |
 
 ## Code and dependencies
 
@@ -46,9 +54,13 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 
 ## Open items before a release
 
-1. A review of what changed since this one: settings page, first runner installation, DNS of the
-   private network, the security options of the Compose file, "Prepare CI".
+1. The independent review of the rows added since the first review (settings page, first runner
+   installation, DNS forwarding, the Compose security options, "Prepare CI", release notice, release
+   chain).
 2. A real renewal of the user token of the GitHub App (after several hours).
 3. A proven Docker and Coolify deployment (`docs/docker.md` says what was not reported).
 4. A green dependency audit on `main` before the release. The archive and HTTP parsers have not
    been fuzzed.
+5. **For the maintainer, before any `v*` tag**: create the `release` environment with a required
+   reviewer (`docs/releasing.md`). It does not exist yet. That the release workflow can read its
+   rules with `actions: read` is not proven either: only a first tag will show it.

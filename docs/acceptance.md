@@ -69,7 +69,7 @@ on her own host (real `bubblewrap`, `pasta`, a real browser).
 | GitHub App from the UI | tests against a mock (manifest, state, PKCE, renewal, races); a real replay (create, sign in, install, connect, disconnect) | a real renewal of the token |
 | Settings and first setup | tests, release-binary check, reviewer's real-browser replay | |
 | Redesign | every page looked at in a real browser by the reviewer in light; in dark the dashboard and the login page; on a 375 px mobile screen the dashboard | the other pages in dark and on mobile |
-| Docker / Coolify | compose values checked on every change; deployed by the maintainer, who reports a successful workflow | a build or run by the author; the `-ci` image, volumes after a redeploy, the live page behind the proxy, memory: see `docs/docker.md` |
+| Docker / Coolify | compose values checked on every change; deployed by the maintainer, who reports a successful workflow | a run of a job by the author (CI only builds and starts both images); the `-ci` image in use, volumes after a redeploy, the live page behind the proxy, memory: see `docs/docker.md` |
 | "Prepare CI" | tests against a mock | the real GitHub |
 
 ## Before a release
