@@ -328,7 +328,15 @@ fn run() -> ExitCode {
                 Ok(())
             }
             .await;
-            if let Err(message) = outcome {
+            if let Err(mut message) = outcome {
+                // The usual cause in a container, said where the reader will look.
+                if let Some(hint) = settings
+                    .proc_dir
+                    .as_deref()
+                    .and_then(selftest::proc_masking_hint)
+                {
+                    message = format!("{message}\n{hint}");
+                }
                 if ui.is_none() {
                     return Err(std::io::Error::other(message));
                 }

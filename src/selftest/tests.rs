@@ -317,3 +317,53 @@ fn url_targets() {
     assert_eq!(url_target("not a url"), None);
     assert_eq!(url_target("https:///path"), None);
 }
+
+// ---------------------------------------------------------------- a container that masks /proc
+
+/// A mountinfo as Docker leaves it: the proc mount, and paths of it mounted over.
+const DOCKER_MOUNTINFO: &str = "\
+22 1 0:21 / / rw,relatime - overlay overlay rw\n\
+23 22 0:5 / PROC rw,nosuid,nodev,noexec,relatime - proc proc rw\n\
+24 23 0:5 /bus PROC/bus ro,nosuid,nodev,noexec,relatime - proc proc rw\n\
+25 23 0:5 /sys PROC/sys ro,nosuid,nodev,noexec,relatime - proc proc rw\n\
+26 23 0:6 /null PROC/kcore rw,nosuid - tmpfs tmpfs rw\n\
+27 23 0:6 /null PROC/keys rw,nosuid - tmpfs tmpfs rw\n";
+
+fn fake_proc(t: &TempDir, mountinfo: &str) -> PathBuf {
+    let dir = t.dir("fakeproc");
+    t.dir("fakeproc/self");
+    let proc = dir.display().to_string();
+    t.file("fakeproc/self/mountinfo", &mountinfo.replace("PROC", &proc));
+    dir
+}
+
+#[test]
+fn a_masked_proc_is_named_with_the_way_out() {
+    let t = TempDir::new();
+    let proc = fake_proc(&t, DOCKER_MOUNTINFO);
+    let hint = proc_masking_hint(&proc).expect("masked");
+    assert!(hint.contains("4 path(s)"), "{hint}");
+    assert!(hint.contains("/kcore") && hint.contains("/bus"), "{hint}");
+    assert!(hint.contains("systempaths=unconfined"), "{hint}");
+    assert!(hint.contains("RUCHE_SANDBOX_NET=host"), "{hint}");
+    assert!(hint.contains("MaskedPaths"), "{hint}");
+}
+
+#[test]
+fn nothing_is_said_when_nothing_is_mounted_over_proc() {
+    let t = TempDir::new();
+    // Only the proc mount itself, and a mount that merely looks alike.
+    let proc = fake_proc(
+        &t,
+        "22 1 0:21 / / rw - overlay overlay rw\n23 22 0:5 / PROC rw - proc proc rw\n24 22 0:6 / PROC2/other rw - tmpfs t rw\n",
+    );
+    assert!(proc_masking_hint(&proc).is_none());
+}
+
+#[test]
+fn an_unreadable_mountinfo_says_nothing() {
+    let t = TempDir::new();
+    assert!(proc_masking_hint(&t.path().join("no-such-proc")).is_none());
+    let proc = t.dir("empty-proc");
+    assert!(proc_masking_hint(&proc).is_none());
+}

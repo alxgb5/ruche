@@ -286,6 +286,44 @@ pub async fn version_output(s: &Settings, dir: &Path, limit: Duration) -> Result
     result
 }
 
+/// When the sandbox cannot start, whether the container hides parts of the proc file system: a
+/// runtime such as Docker mounts over some of its paths (to mask or to lock them), and the kernel
+/// then refuses the fresh proc file system that `pasta` and `bwrap` mount in their namespaces.
+/// Reads the mounts of the process (`<proc_dir>/self/mountinfo`); `None` when nothing is mounted
+/// under `proc_dir` or the file cannot be read.
+pub fn proc_masking_hint(proc_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(proc_dir.join("self/mountinfo")).ok()?;
+    let under = format!("{}/", proc_dir.display());
+    let mut covered: Vec<String> = text
+        .lines()
+        // Fifth field: the mount point, with spaces and the like written as octal escapes.
+        .filter_map(|line| line.split(' ').nth(4))
+        .filter(|mount_point| mount_point.starts_with(&under))
+        .map(str::to_string)
+        .collect();
+    covered.sort();
+    covered.dedup();
+    if covered.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = covered.iter().take(3).map(String::as_str).collect();
+    Some(format!(
+        "Note: {n} path(s) under {proc} are mounted over ({list}{more}). In a container, its runtime masks or locks them, \
+         and the kernel then refuses the fresh {proc} that pasta and bwrap need in their namespaces. In Docker, \
+         security_opt systempaths=unconfined removes the masking (docker inspect <container> --format \
+         '{{{{.HostConfig.MaskedPaths}}}}' should then print an empty list); with the host network \
+         (RUCHE_SANDBOX_NET=host) bwrap keeps the container's {proc} and does not need it.",
+        n = covered.len(),
+        proc = proc_dir.display(),
+        list = shown.join(", "),
+        more = if covered.len() > shown.len() {
+            ", ..."
+        } else {
+            ""
+        },
+    ))
+}
+
 /// Tries a TCP connection to `host:port` (the name is resolved) within `timeout`.
 pub fn net_probe(host: &str, port: u16, timeout: Duration) -> Result<(), String> {
     use std::net::ToSocketAddrs;
