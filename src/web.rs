@@ -105,6 +105,8 @@ pub struct AppState {
     /// Why the runners are off, when Ruche started without them (the first install or the sandbox
     /// self-test failed): shown on the dashboard, and in the status.
     runtime_problem: Option<String>,
+    /// Looks for a newer release of Ruche, when asked to.
+    releases: Option<Arc<crate::newrelease::Watch>>,
     /// One password check at a time: the slow hash cannot be used to flood the process.
     gate: tokio::sync::Mutex<()>,
     sessions: Mutex<Sessions>,
@@ -159,6 +161,7 @@ impl AppState {
                 client: None,
                 token_from_env: true,
                 runtime_problem: None,
+                releases: None,
             },
         )
     }
@@ -183,6 +186,7 @@ impl AppState {
             client: parts.client,
             token_from_env: parts.token_from_env,
             runtime_problem: parts.runtime_problem,
+            releases: parts.releases,
             gate: tokio::sync::Mutex::new(()),
             sessions: Mutex::new(Sessions::default()),
             throttle: Mutex::new(throttle),
@@ -199,6 +203,7 @@ pub struct Parts {
     pub client: Option<Arc<Client>>,
     pub token_from_env: bool,
     pub runtime_problem: Option<String>,
+    pub releases: Option<Arc<crate::newrelease::Watch>>,
 }
 
 type Shared = Arc<AppState>;
@@ -523,6 +528,7 @@ async fn live_parts(state: &Shared, csrf: &str, swap: bool) -> (maud::Markup, ma
     let persistent = state.runners.as_ref().and_then(|m| m.persistent_view());
     let watch = state.runners.as_ref().and_then(|m| m.watch_view());
     let update = state.runners.as_ref().and_then(|m| m.update_view());
+    let newer = state.releases.as_ref().and_then(|w| w.newer());
     let github = state.auth.as_ref().map(|a| a.view());
     let getting_started = crate::onboarding::steps(&crate::onboarding::Inputs {
         mode: state.settings.mode,
@@ -550,6 +556,7 @@ async fn live_parts(state: &Shared, csrf: &str, swap: bool) -> (maud::Markup, ma
         suggested_name: &suggested_app_name(),
         getting_started: &getting_started,
         runtime_problem: state.runtime_problem.as_deref(),
+        newer: newer.as_ref(),
     };
     (pages::live(&live), pages::repositories(&live, swap))
 }
@@ -1265,6 +1272,10 @@ async fn status_json(State(state): State<Shared>, headers: HeaderMap) -> Respons
         "version": env!("CARGO_PKG_VERSION"),
         "mode": mode,
         "runtime_problem": state.runtime_problem,
+        "newer_release": state.releases.as_ref().and_then(|w| w.newer()).map(|n| serde_json::json!({
+            "version": n.version,
+            "notes_url": n.notes_url,
+        })),
         "runners": runners.as_ref().map(|r| serde_json::json!({
             "repositories": r.repos,
             "starting": r.starting,

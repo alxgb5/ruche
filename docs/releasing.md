@@ -35,8 +35,9 @@ pulled without signing in.
    release candidate `X.Y.Z-rc.N` keeps the section *Unreleased*. Merge it.
 2. Tag the merge commit and push the tag: `git tag -a vX.Y.Z -m "Ruche X.Y.Z" <commit>` then
    `git push origin vX.Y.Z`.
-3. In *Actions*, approve the `release` environment when the workflow asks. It pushes the images and
-   creates a **draft** release.
+3. In *Actions*, approve the `release` environment when the workflow asks. It pushes the images
+   `X.Y.Z` and `X.Y.Z-ci` and creates a **draft** release. Approving is already publishing the images:
+   with a public package they can be pulled from then on, before the release itself is published.
 4. Read the draft and its files, then publish it. Publishing moves `X.Y` and `X.Y-ci` (not for a
    release candidate).
 5. In a pull request: set the version of `Cargo.toml` to the next one with `-dev` (`0.1.1-dev`), so

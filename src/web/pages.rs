@@ -153,6 +153,8 @@ pub struct Live<'a> {
     pub getting_started: &'a [Step],
     /// Why the runners are off (Ruche started without them), if they are.
     pub runtime_problem: Option<&'a str>,
+    /// A release of Ruche newer than this one, when the check is on and found one.
+    pub newer: Option<&'a crate::newrelease::Newer>,
 }
 
 pub fn live(d: &Live<'_>) -> Markup {
@@ -165,10 +167,21 @@ pub fn live(d: &Live<'_>) -> Markup {
         suggested_name,
         getting_started,
         runtime_problem,
+        newer,
         ..
     } = *d;
     html! {
         @if let Some(problem) = runtime_problem { (runners_off_section(problem)) }
+        @if let Some(n) = newer {
+            p id="newer-release" role="status" {
+                "Ruche " (n.version) " is available. "
+                @if let Some(url) = &n.notes_url {
+                    a href=(url) rel="noreferrer" { "Release notes" }
+                    ". "
+                }
+                "Ruche does not update itself."
+            }
+        }
         (getting_started_section(getting_started))
         @if let Some(g) = github {
             (github_section(csrf, g, suggested_name))

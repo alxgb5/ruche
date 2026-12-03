@@ -1,5 +1,6 @@
 use ruche::config::{self, Config, GithubAuth, Loaded};
 use ruche::ghauth;
+use ruche::newrelease;
 use ruche::reload::Reloader;
 use ruche::repos::{Prefill, RepoCache};
 use ruche::runners::{self, Manager};
@@ -305,6 +306,8 @@ fn run() -> ExitCode {
         .collect();
     let ui = config.ui.clone();
     let core = config.core.clone();
+    // Always set when the web page is on (the configuration requires it).
+    let api_timeout = config.github.http_timeout.unwrap_or_default();
     let result = runtime.block_on(async move {
         // Without a runner Ruche has nothing to supervise. When the web page is configured it still
         // starts, with the runners off and the reason on the page (a container that exits restarts
@@ -399,6 +402,26 @@ fn run() -> ExitCode {
                 let Some(admin) = admin else {
                     return Err(std::io::Error::other("no administrator password setup"));
                 };
+                // Off unless an address is given. It reads one public page and changes nothing.
+                let releases = match &ui.release_check {
+                    Some(check) => {
+                        let watch = newrelease::Watch::new(newrelease::Settings {
+                            url: check.url.clone(),
+                            interval: check.interval,
+                            timeout: api_timeout,
+                            user_agent: format!(
+                                "{}/{}",
+                                env!("CARGO_PKG_NAME"),
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                            current: env!("CARGO_PKG_VERSION").to_string(),
+                        })
+                        .map_err(std::io::Error::other)?;
+                        watch.start();
+                        Some(watch)
+                    }
+                    None => None,
+                };
                 let state = AppState::with_parts(
                     Settings::from_config(&ui, &core),
                     repos.clone(),
@@ -411,6 +434,7 @@ fn run() -> ExitCode {
                         client: ui_client,
                         token_from_env,
                         runtime_problem,
+                        releases,
                     },
                 );
                 let listener = web::bind(ui.bind).await?;
