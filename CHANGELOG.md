@@ -42,6 +42,8 @@ Nothing has been released yet. This is what the first release will contain.
 
 ### Security
 
+- The addresses of the releases (of the runner and of Ruche) must be `https`; `http` is only
+  accepted for a loopback address.
 - Secrets are only kept encrypted in the data directory and are removed from every log and message.
 
 ### Migration
