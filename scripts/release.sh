@@ -75,6 +75,31 @@ binary() { # outdir
 }
 
 # X.Y.Z and X.Y.Z-ci. With --push, writes their digests to GITHUB_OUTPUT.
+# A job in the image, sandboxed behind pasta exactly as the compose file runs it: not root, without
+# any capability, and an archive made by another user unpacks (what actions/setup-node does). Needs a
+# host that lets the container create user namespaces, and /dev/net/tun.
+try_job() ( # image
+  dir=$(mktemp -d)
+  compose=(docker compose -p ruche-job-check -f docker-compose.yml)
+  trap '"${compose[@]}" down -v > /dev/null 2>&1; rm -rf "$dir"' EXIT
+  # A stand-in for the runner (the image holds none): only its directory has to hold something.
+  mkdir "$dir/bin" && touch "$dir/bin/Runner.Listener" && chmod -R a+rX "$dir"
+  docker tag "$1" ruche:local
+  out=$("${compose[@]}" run --rm --no-deps -T -v "$dir:/opt/ruche/runner:ro" ruche sandbox-exec /bin/sh -c '
+    set -eu
+    cd "$TMPDIR"
+    echo "job uid=$(id -u) gid=$(id -g)"
+    grep -E "^Cap(Prm|Eff):" /proc/self/status
+    mkdir in out && touch in/file
+    tar --numeric-owner --owner=1001 --group=1001 -cf t.tar -C in file
+    tar -xf t.tar -C out
+    [ "$(id -u)" != 0 ]
+    [ "$(grep -cE "^Cap(Prm|Eff):[[:space:]]*0+$" /proc/self/status)" = 2 ]
+    echo job-ok' 2>&1) || { printf '%s\n' "$out" >&2; die "a job in the image does not behave"; }
+  printf '%s\n' "$out"
+  grep -qx job-ok <<< "$out" || die "the job check did not run to its end"
+)
+
 images() { # name [--push]
   local name=$1 push=${2:-} v variant tools tag digest
   v=$(version)
@@ -90,6 +115,8 @@ images() { # name [--push]
     docker run --rm --entrypoint sh "$tag" -c 'command -v bwrap && command -v pasta' > /dev/null
     if [ -n "$variant" ]; then
       docker run --rm --entrypoint sh "$tag" -c 'command -v make && command -v g++' > /dev/null
+    else
+      try_job "$tag"
     fi
     if [ "$push" = "--push" ]; then
       docker push "$tag"
