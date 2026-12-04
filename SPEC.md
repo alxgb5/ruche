@@ -1,6 +1,6 @@
 # Ruche specification
 
-Status: M0 to M5 are implemented and merged. Nothing is released or published yet. What is and is not shown is in `docs/acceptance.md` and `docs/security-review.md`; the Docker deployment is little tested (`docs/docker.md`).
+Status: M0 to M5 are implemented and merged. No stable version is released yet. What is and is not shown is in `docs/acceptance.md` and `docs/security-review.md`; the Docker deployment is little tested (`docs/docker.md`).
 
 Ruche is one small Rust binary that supervises **self-hosted GitHub Actions runners**. It keeps the
 official runner binary, registers runners through the GitHub API, runs each runner in a

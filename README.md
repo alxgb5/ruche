@@ -20,7 +20,7 @@ API, runs each job in a sandbox, keeps them alive, limits what they use, and off
 to see and drive it all. It keeps the **official runner** (it never reimplements it) and idles at a
 few megabytes of memory.
 
-> **Status: pre-release.** Nothing is published and no release exists yet. The gate
+> **Status: pre-release.** No stable release exists yet; release candidates are for trying out. The gate
 > `scripts/check.sh` runs on every pull request and on `main`. It is built and reviewed milestone by
 > milestone (`SPEC.md` §11). Read "What is and is not proven" below before you
 > rely on it.

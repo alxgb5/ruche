@@ -13,8 +13,8 @@ before you publish.
 
 ## Supported versions
 
-Ruche has no release yet: until one exists, only the `main` branch is supported. From the first
-release on, fixes go to the latest released minor version only, as a new patch release.
+Ruche has no stable release yet: until one exists, only the `main` branch is supported, release
+candidates included. From the first stable release on, fixes go to the latest released minor version only, as a new patch release.
 
 ## What is in scope
 
