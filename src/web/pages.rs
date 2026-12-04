@@ -101,9 +101,10 @@ pub fn login(notice: Option<&str>) -> Markup {
     )
 }
 
-/// The dashboard page: a header, the live part and the repositories. The server sends the last two
-/// again whenever something changes (`GET /live`, triggered by the event stream); the search and
-/// the filters of the list stay outside what is replaced, so they keep their value and the focus.
+/// The dashboard page: a header, the live part (what runs and what is connected), the other
+/// repositories, and the panel for the output of a runner. The server sends the live part and the
+/// list again whenever something changes (`GET /live`, triggered by the event stream); the search
+/// and the filters of the list stay outside what is replaced, so they keep their value and focus.
 pub fn dashboard(
     csrf: &str,
     mode: Mode,
@@ -122,23 +123,23 @@ pub fn dashboard(
         true,
         html! {
             (topbar(csrf))
-            main {
+            main class="wide" {
                 p class="muted" { "Version " (env!("CARGO_PKG_VERSION")) ", mode " (mode_label) "." }
                 div id="live" hx-get="/live" hx-trigger="ruche:changed from:body" hx-swap="innerHTML" {
                     (live_part)
                 }
                 section id="repos" {
-                    h2 { "Repositories" }
-                    (repo_filters(connectable))
+                    h2 { @if connectable { "Other repositories" } @else { "Repositories" } }
+                    (repo_filters())
                     (repo_list)
                 }
-                section id="logs" {}
             }
+            aside id="logs" aria-label="Runner output" {}
         },
     )
 }
 
-/// What changes while Ruche runs: memory notice, the runner(s), the repositories.
+/// What changes while Ruche runs: notices, the running jobs, the connected repositories.
 pub struct Live<'a> {
     pub csrf: &'a str,
     pub repos: Option<&'a View>,
@@ -160,6 +161,8 @@ pub struct Live<'a> {
 pub fn live(d: &Live<'_>) -> Markup {
     let Live {
         csrf,
+        repos,
+        runners,
         persistent,
         watch,
         update,
@@ -168,8 +171,9 @@ pub fn live(d: &Live<'_>) -> Markup {
         getting_started,
         runtime_problem,
         newer,
-        ..
     } = *d;
+    // Connecting is done once: after that GitHub is one line, managed in the settings.
+    let connected = github.filter(|g| g.connected);
     html! {
         @if let Some(problem) = runtime_problem { (runners_off_section(problem)) }
         @if let Some(n) = newer {
@@ -184,7 +188,13 @@ pub fn live(d: &Live<'_>) -> Markup {
         }
         (getting_started_section(getting_started))
         @if let Some(g) = github {
-            (github_section(csrf, g, suggested_name))
+            @if g.connected {
+                @if let Some(error) = &g.error {
+                    p class="notice" role="alert" { (error) }
+                }
+            } @else {
+                (github_section(csrf, g, suggested_name))
+            }
         }
         @if let Some(w) = watch.filter(|w| w.paused) {
             p class="notice" role="alert" {
@@ -195,15 +205,139 @@ pub fn live(d: &Live<'_>) -> Markup {
                 "."
             }
         }
-        @if let Some(p) = persistent {
-            (persistent_section(csrf, p))
-        }
-        @if let Some(u) = update {
-            p class={@if u.failed { "notice" } @else { "muted" }} role=[u.failed.then_some("alert")] {
+        @if let Some(u) = update.filter(|u| u.failed) {
+            p class="notice" role="alert" {
                 "Runner program: " (u.text) ", checked " (age(u.age)) " ago."
             }
         }
+        @if let Some(p) = persistent {
+            (persistent_section(csrf, p))
+        }
+        @if let Some(rs) = runners {
+            (running_section(csrf, rs))
+            (connected_section(csrf, rs, repos))
+        }
+        @if connected.is_some() || update.is_some_and(|u| !u.failed) {
+            p class="statusline muted" {
+                @if let Some(g) = connected {
+                    span {
+                        "Connected to GitHub"
+                        @if let Some(login) = &g.login { " as " b { (login) } }
+                        " through the App " b { (g.app_slug.as_deref().unwrap_or("")) } "."
+                    }
+                    a href="/settings#github" { "Manage" }
+                    @if let Some(url) = &g.install_url { a href=(url) { "Choose the repositories the App can reach" } }
+                }
+                @if let Some(u) = update.filter(|u| !u.failed) {
+                    span { "Runner program: " (u.text) ", checked " (age(u.age)) " ago." }
+                }
+            }
+        }
     }
+}
+
+/// The jobs that run now, first on the page. Nothing to show before a repository is connected.
+fn running_section(csrf: &str, runners: &[RepoView]) -> Markup {
+    let jobs: Vec<(&str, &SlotView)> = runners
+        .iter()
+        .flat_map(|r| r.slots.iter().map(move |s| (r.name.as_str(), s)))
+        .filter(|(_, s)| s.phase == Phase::Busy)
+        .collect();
+    html! {
+        @if !runners.is_empty() {
+            section id="running" class=[(!jobs.is_empty()).then_some("active")] {
+                h2 { "Running jobs" @if !jobs.is_empty() { " " span class="badge" { (jobs.len()) } } }
+                @if jobs.is_empty() {
+                    p class="muted" { "No job is running." }
+                } @else {
+                    ul class="jobs" {
+                        @for (repo, slot) in &jobs {
+                            li class="slotrow" {
+                                span class="slot busy" { "busy" }
+                                b { (repo) }
+                                span class="job" { (slot.job.as_deref().unwrap_or("a job")) }
+                                span class="muted" { "for " (ticking(slot.age)) }
+                                (slot_tools(csrf, slot))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One card per connected repository: those that work first, then those in trouble.
+fn connected_section(csrf: &str, runners: &[RepoView], repos: Option<&View>) -> Markup {
+    let busy = |r: &RepoView| r.slots.iter().any(|s| s.phase == Phase::Busy);
+    let mut sorted: Vec<&RepoView> = runners.iter().collect();
+    sorted.sort_by_key(|r| (!busy(r), r.error.is_none(), r.name.to_lowercase()));
+    let known = repos.and_then(|v| v.snapshot.as_ref());
+    html! {
+        section id="connected" {
+            h2 { "Connected repositories" @if !sorted.is_empty() { " " span class="badge" { (sorted.len()) } } }
+            @if sorted.is_empty() {
+                p class="muted" { "No repository is connected yet." }
+            } @else {
+                div class="cards" {
+                    @for view in sorted {
+                        @let state = if busy(view) { "card busy" } else if view.error.is_some() { "card failing" } else { "card" };
+                        @let repo = known.and_then(|s| s.repos.iter().find(|r| r.full_name == view.name));
+                        article class=(state) data-connected=(view.name) {
+                            div class="cardhead" {
+                                h3 { (view.name) }
+                                @if let Some(repo) = repo { (repo_badges(repo)) }
+                            }
+                            @if view.slots.is_empty() {
+                                p class="muted" { "Connected, no runner yet." }
+                            }
+                            @for slot in working_first(&view.slots) {
+                                div class="slotrow" {
+                                    span class={"slot " (slot.phase.as_str())} { (slot.phase.as_str()) }
+                                    span class="muted" { (ticking(slot.age)) }
+                                    @if let Some(job) = &slot.job { span class="job" { (job) } }
+                                    (slot_tools(csrf, slot))
+                                }
+                            }
+                            @if let Some(error) = &view.error {
+                                p class="notice" role="alert" {
+                                    (error)
+                                    @if let Some(wait) = view.retry_in { " (next try in " (age(wait)) ")" }
+                                }
+                            }
+                            div class="cardfoot" {
+                                a href={"/repos/" (view.name) "/ci"} { "Prepare CI" }
+                                form method="post" action={"/repos/" (view.name) "/disconnect"} {
+                                    input type="hidden" name="csrf" value=(csrf);
+                                    button type="submit" class="small danger" { "Disconnect" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The runners of a repository, the ones with a job first.
+fn working_first(slots: &[SlotView]) -> Vec<&SlotView> {
+    let mut sorted: Vec<&SlotView> = slots.iter().collect();
+    sorted.sort_by_key(|s| s.phase != Phase::Busy);
+    sorted
+}
+
+fn repo_badges(repo: &Repo) -> Markup {
+    html! {
+        span class="badge" { @if repo.private { "private" } @else { "public" } }
+        @if repo.archived { " " span class="badge" { "archived" } }
+        @if repo.fork { " " span class="badge" { "fork" } }
+    }
+}
+
+/// A duration the page script keeps counting (without the script: as it was when sent).
+fn ticking(d: Duration) -> Markup {
+    html! { span data-age=(d.as_secs()) { (age(d)) } }
 }
 
 /// Ruche started without its runners: the reason, as plain text, and what to do.
@@ -282,28 +416,23 @@ fn github_section(csrf: &str, g: &ghauth::View, suggested_name: &str) -> Markup 
                     input type="hidden" name="csrf" value=(csrf);
                     button type="submit" class="primary" { "Connect GitHub" }
                 }
-            } @else {
-                p {
-                    "Connected"
-                    @if let Some(login) = &g.login { " as " b { (login) } }
-                    " through the App " b { (g.app_slug.as_deref().unwrap_or("")) } "."
-                }
-                form method="post" action="/github/disconnect" {
-                    input type="hidden" name="csrf" value=(csrf);
-                    button type="submit" class="danger" { "Disconnect GitHub" }
-                }
             }
-            @if g.app_slug.is_some() {
-                p class="muted" {
-                    @if let Some(url) = &g.install_url { a href=(url) { "Choose the repositories the App can reach" } " " }
-                    @if let Some(url) = &g.app_url { a href=(url) { "App settings on GitHub" } }
-                }
-                @if !g.app_from_env {
-                    form method="post" action="/github/app/forget" {
-                        input type="hidden" name="csrf" value=(csrf);
-                        button type="submit" class="small danger" { "Forget this App" }
-                    }
-                }
+            @if g.app_slug.is_some() { (app_tools(csrf, g)) }
+        }
+    }
+}
+
+/// The links to the App on GitHub, and the button that forgets it.
+fn app_tools(csrf: &str, g: &ghauth::View) -> Markup {
+    html! {
+        p class="muted links" {
+            @if let Some(url) = &g.install_url { a href=(url) { "Choose the repositories the App can reach" } }
+            @if let Some(url) = &g.app_url { a href=(url) { "App settings on GitHub" } }
+        }
+        @if !g.app_from_env {
+            form method="post" action="/github/app/forget" {
+                input type="hidden" name="csrf" value=(csrf);
+                button type="submit" class="small danger" { "Forget this App" }
             }
         }
     }
@@ -432,31 +561,56 @@ pub fn settings(csrf: &str, v: &SettingsView, result: Option<(&str, bool)>) -> M
                     TokenState::NotUsed => {},
                 }
                 @if !v.runtime.is_empty() { (runtime_settings(csrf, &v.runtime)) }
-                @if let Some(app) = &v.app {
-                    section {
-                        h2 { "GitHub App" }
-                        @if app.app_from_env {
-                            p class="muted" { "Set by the environment (read only)." }
-                        } @else if app.app_slug.is_some() {
-                            p class="muted" { "Set: " b { (app.app_slug.as_deref().unwrap_or("")) } ". Use \"Forget this App\" on the dashboard to change it." }
-                        } @else {
-                            p class="muted" { "No App yet. Create one from the dashboard, or enter an App you created by hand (its callback address must be your public address followed by /github/callback)." }
-                            form method="post" action="/settings/app" autocomplete="off" {
-                                input type="hidden" name="csrf" value=(csrf);
-                                label for="cid" { "Client id" }
-                                input id="cid" name="client_id" type="text" autocomplete="off" required;
-                                label for="slug" { "Slug" }
-                                input id="slug" name="slug" type="text" autocomplete="off" required;
-                                label for="cs" { "Client secret" }
-                                input id="cs" name="client_secret" type="password" autocomplete="off" required;
-                                button type="submit" class="primary" { "Save the App" }
-                            }
-                        }
-                    }
-                }
+                @if let Some(app) = &v.app { (app_settings(csrf, app)) }
             }
         },
     )
+}
+
+/// The GitHub App on the settings screen: its connection once it exists, or entering one by hand.
+fn app_settings(csrf: &str, app: &ghauth::View) -> Markup {
+    html! {
+        section id="github" {
+            h2 { "GitHub App" }
+            @if app.app_slug.is_some() {
+                @if let Some(error) = &app.error {
+                    p class="notice" role="alert" { (error) }
+                }
+                p {
+                    "App " b { (app.app_slug.as_deref().unwrap_or("")) } ". "
+                    @if app.app_from_env { "Set by the environment (read only). " }
+                    @if app.connected {
+                        "Connected"
+                        @if let Some(login) = &app.login { " as " b { (login) } }
+                        "."
+                    } @else {
+                        "Not connected: connect from the dashboard."
+                    }
+                }
+                @if app.connected {
+                    form method="post" action="/github/disconnect" {
+                        input type="hidden" name="csrf" value=(csrf);
+                        button type="submit" class="danger" { "Disconnect GitHub" }
+                    }
+                }
+                (app_tools(csrf, app))
+            } @else if app.app_from_env {
+                p class="muted" { "Set by the environment (read only)." }
+            } @else {
+                p class="muted" { "No App yet. Create one from the dashboard, or enter an App you created by hand (its callback address must be your public address followed by /github/callback)." }
+                form method="post" action="/settings/app" autocomplete="off" {
+                    input type="hidden" name="csrf" value=(csrf);
+                    label for="cid" { "Client id" }
+                    input id="cid" name="client_id" type="text" autocomplete="off" required;
+                    label for="slug" { "Slug" }
+                    input id="slug" name="slug" type="text" autocomplete="off" required;
+                    label for="cs" { "Client secret" }
+                    input id="cs" name="client_secret" type="password" autocomplete="off" required;
+                    button type="submit" class="primary" { "Save the App" }
+                }
+            }
+        }
+    }
 }
 
 /// The settings of the runners and limits: one form, one box per group. A value set by the
@@ -598,13 +752,16 @@ fn persistent_section(csrf: &str, p: &PersistentView) -> Markup {
         phase,
         age: p.age,
         pid: None,
+        job: p.job.clone(),
     });
     html! {
         section {
             h2 { "Runner" }
             @match p.phase {
                 Some(phase) => div class="slotrow" {
-                    span class={"slot " (phase.as_str())} { (phase.as_str()) } " for " (age(p.age)) "."
+                    span class={"slot " (phase.as_str())} { (phase.as_str()) }
+                    @if let Some(job) = &p.job { span class="job" { (job) } }
+                    span { "for " (ticking(p.age)) "." }
                     @if let Some(t) = &tools { (slot_tools(csrf, t)) }
                 },
                 None => p class="muted" { "Not running." },
@@ -621,7 +778,7 @@ fn persistent_section(csrf: &str, p: &PersistentView) -> Markup {
 
 /// The search and filters of the list. They work in the browser (`app.js`), which shows them:
 /// without the script they stay hidden and the whole list is there.
-fn repo_filters(connectable: bool) -> Markup {
+fn repo_filters() -> Markup {
     html! {
         div id="repo-filters" class="filters" hidden {
             input type="search" id="repo-search" aria-label="Find a repository" placeholder="Find a repository\u{2026}" autocomplete="off";
@@ -629,13 +786,6 @@ fn repo_filters(connectable: bool) -> Markup {
                 option value="" { "Visibility: all" }
                 option value="public" { "Public" }
                 option value="private" { "Private" }
-            }
-            @if connectable {
-                select id="repo-connection" aria-label="Connection" {
-                    option value="" { "Connection: all" }
-                    option value="connected" { "Connected" }
-                    option value="disconnected" { "Not connected" }
-                }
             }
             p id="repo-shown" class="muted" role="status" {}
         }
@@ -656,38 +806,43 @@ pub fn repositories(d: &Live<'_>, swap: bool) -> Markup {
 }
 
 fn repo_list(csrf: &str, view: &View, runners: Option<&[RepoView]>, persistent: bool) -> Markup {
+    let is_connected =
+        |name: &str| runners.is_some_and(|rs| rs.iter().any(|r| r.name.as_str() == name));
     html! {
         @if let Some(error) = &view.error {
             p class="notice" role="alert" { "The list may be out of date: " (error) }
         }
         @if let Some(snapshot) = &view.snapshot {
             @let manageable = snapshot.repos.iter().filter(|r| r.admin && !r.archived).count();
+            @let others: Vec<&Repo> = snapshot.repos.iter().filter(|r| !is_connected(&r.full_name)).collect();
             p {
                 (snapshot.repos.len()) " repositories, " (manageable)
                 " where runners can be connected. Updated " (age(snapshot.fetched.elapsed())) " ago."
             }
-            div class="repo-scroll" tabindex="0" role="region" aria-label="Repository list" {
-                table {
-                    thead { tr { th { "Repository" } th { "Visibility" } th { "Notes" } th { "Runners" } } }
-                    tbody {
-                        @for repo in &snapshot.repos {
-                            @let connected = runners.and_then(|rs| rs.iter().find(|r| r.name == repo.full_name));
-                            @let visibility = if repo.private { "private" } else { "public" };
-                            tr data-repo=(repo.full_name) data-visibility=(visibility)
-                                data-connection=(if connected.is_some() { "connected" } else { "disconnected" }) {
-                                td { (repo.full_name) }
-                                td { span class="badge" { (visibility) } }
-                                td {
-                                    @if repo.archived { span class="badge" { "archived" } " " }
-                                    @if repo.fork { span class="badge" { "fork" } }
+            @if others.is_empty() && !snapshot.repos.is_empty() {
+                p class="muted" { "Every repository of the list is connected." }
+            } @else {
+                div class="repo-scroll" tabindex="0" role="region" aria-label="Repository list" {
+                    table {
+                        thead { tr { th { "Repository" } th { "Visibility" } th { "Notes" } th { "Runners" } } }
+                        tbody {
+                            @for repo in others {
+                                @let visibility = if repo.private { "private" } else { "public" };
+                                tr data-repo=(repo.full_name) data-visibility=(visibility) {
+                                    td { (repo.full_name) }
+                                    td { span class="badge" { (visibility) } }
+                                    td {
+                                        @if repo.archived { span class="badge" { "archived" } " " }
+                                        @if repo.fork { span class="badge" { "fork" } }
+                                    }
+                                    td { (runner_cell(csrf, repo, runners.is_some(), persistent)) }
                                 }
-                                td { (runner_cell(csrf, repo, connected, runners.is_some(), persistent)) }
                             }
                         }
                     }
                 }
+                p id="repo-none" class="muted" hidden { "No repository matches the search and filters." }
             }
-            p id="repo-none" class="muted" hidden { "No repository matches the search and filters." }
         } @else if view.error.is_none() {
             p class="muted" { "No repository yet." }
         }
@@ -698,37 +853,10 @@ fn repo_list(csrf: &str, view: &View, runners: Option<&[RepoView]>, persistent: 
     }
 }
 
-fn runner_cell(
-    csrf: &str,
-    repo: &Repo,
-    connected: Option<&RepoView>,
-    managed: bool,
-    persistent: bool,
-) -> Markup {
+/// What can be done with a repository that is not connected.
+fn runner_cell(csrf: &str, repo: &Repo, managed: bool, persistent: bool) -> Markup {
     html! {
-        @if let Some(view) = connected {
-            @if view.slots.is_empty() {
-                "connected, no runner yet"
-            } @else {
-                @for slot in &view.slots {
-                    div class="slotrow" {
-                        span class={"slot " (slot.phase.as_str())} { (slot.phase.as_str()) }
-                        (slot_tools(csrf, slot))
-                    }
-                }
-            }
-            @if let Some(error) = &view.error {
-                p class="notice" role="alert" {
-                    (error)
-                    @if let Some(wait) = view.retry_in { " (next try in " (age(wait)) ")" }
-                }
-            }
-            p { a href={"/repos/" (repo.full_name) "/ci"} { "Prepare CI" } }
-            form method="post" action={"/repos/" (repo.full_name) "/disconnect"} {
-                input type="hidden" name="csrf" value=(csrf);
-                button type="submit" class="danger" { "Disconnect" }
-            }
-        } @else if persistent {
+        @if persistent {
             span class="muted" { "not managed in this mode" }
         } @else if repo.archived {
             span class="muted" { "archived" }
@@ -737,7 +865,7 @@ fn runner_cell(
         } @else if managed {
             form method="post" action={"/repos/" (repo.full_name) "/connect"} {
                 input type="hidden" name="csrf" value=(csrf);
-                button type="submit" class="primary" { "Connect" }
+                button type="submit" class="small primary" { "Connect" }
             }
         } @else {
             "can be connected"
@@ -804,16 +932,26 @@ pub fn message(title: &str, text: &str) -> Markup {
     )
 }
 
+/// The title of an output, with the button that closes the panel (`app.js`).
+fn log_head(id: &str, repo: Option<&str>, panel: bool) -> Markup {
+    html! {
+        div class="loghead" {
+            h3 { "Output of " (id) @if let Some(repo) = repo { " " span class="muted" { (repo) } } }
+            @if panel { button type="button" class="small" data-close-log { "Close" } }
+        }
+    }
+}
+
 /// Last lines of the output of a slot (runner output is untrusted: escaped like any text). It
-/// asks for itself again when something changes.
-pub fn logs_fragment(id: &str, lines: &[String]) -> Markup {
+/// asks for itself again when something changes. `panel`: shown beside the dashboard.
+pub fn logs_fragment(id: &str, repo: Option<&str>, lines: &[String], panel: bool) -> Markup {
     html! {
         div class="log" hx-get={"/slots/" (id) "/logs"} hx-trigger="ruche:changed from:body" hx-swap="outerHTML" {
-            h3 { "Output of " (id) }
+            (log_head(id, repo, panel))
             @if lines.is_empty() {
                 p class="muted" { "Nothing yet." }
             } @else {
-                pre { @for l in lines { (l) "\n" } }
+                pre tabindex="0" { @for l in lines { (l) "\n" } }
             }
         }
     }
@@ -823,20 +961,20 @@ pub fn logs_fragment(id: &str, lines: &[String]) -> Markup {
 pub fn logs_gone(id: &str) -> Markup {
     html! {
         div class="log" {
-            h3 { "Output of " (id) }
+            (log_head(id, None, true))
             p class="muted" { "This runner has ended." }
         }
     }
 }
 
-pub fn logs_page(id: &str, lines: &[String]) -> Markup {
+pub fn logs_page(id: &str, repo: Option<&str>, lines: &[String]) -> Markup {
     layout(
         "Output",
         None,
         false,
         html! {
             header { h1 { a href="/" { (brand()) } } a href="/" { "Back" } }
-            main { (logs_fragment(id, lines)) }
+            main { (logs_fragment(id, repo, lines, false)) }
         },
     )
 }

@@ -667,11 +667,11 @@ Auth and CSRF:
 |---|---|
 | `GET /health` | Liveness, no detail: `ok`. |
 | `GET /login`, `POST /login`, `POST /logout` | Login form, session start, session end. |
-| `GET /` | Dashboard: your repositories (connected or not), slot states, memory. First paint without JS. The list scrolls in a box of its own; the script adds a search by name and filters by visibility and (just-in-time mode) connection, done in the browser and kept for the tab. |
+| `GET /` | Dashboard, activity first: notices, the running jobs (repository, job name, time), one card per connected repository (runners, error, actions; those with a job first), then the other repositories. Once GitHub is connected it is one line, managed in the settings screen. First paint without JS. The list scrolls in a box of its own; the script adds a search by name and a visibility filter, done in the browser and kept for the tab, and shows the output of a runner in a panel beside the page. |
 | `POST /repos/{owner}/{name}/connect` | M3. Connects a repository (session, CSRF token, Origin; 404 unknown, 409 archived or not administrator). |
 | `POST /repos/{owner}/{name}/disconnect` | M3. Stops its runners, deletes them on GitHub, wipes their directories, removes it from the state. |
 | `POST /repos/refresh` | M2. Asks GitHub for the repository list again now (CSRF token needed), then redirects to `/`. |
-| `GET /live` | M5a. Fragment: the part of the dashboard that changes (memory notice, the runner or the runners with their state, and the repository list, sent as a piece that replaces the one of the page). The page asks for it again on each event. Without a session: 401 (never the login page). |
+| `GET /live` | M5a. Fragment: the part of the dashboard that changes (notices, the running jobs, the connected repositories or the one runner, and the list of the other repositories, sent as a piece that replaces the one of the page). The page asks for it again on each event. Without a session: 401 (never the login page). |
 | `POST /slots/{id}/restart` | M5a. Restart a runner (form with the CSRF token; 404 unknown, 409 while a job runs unless `force` is sent, 409 already stopping). In `jit` mode the pool replaces it, in `persistent` mode it is started again at once, no penalty. |
 | `GET /slots/{id}/logs` | M5a. Last runner output lines as escaped text (untrusted data): a fragment for the page script, a page without it. 404 unknown. |
 | `GET /repos/{owner}/{name}/ci` | "Prepare CI", connected repositories only: reads the workflows of the default branch, shows per job what would change (`runs-on` only) or why it is left to the person, the new content of each file, and in `app` mode with the rights to write a form. Changes nothing. Warns on public repositories. |

@@ -622,6 +622,12 @@ async fn slot_logs(
         return unauthorized();
     }
     let lines = state.runners.as_ref().and_then(|m| m.slot_lines(&id));
+    // The one runner of `persistent` mode has no repository to name.
+    let repo = state
+        .runners
+        .as_ref()
+        .and_then(|m| m.slot_repo(&id))
+        .filter(|r| *r != id);
     let fragment = headers.contains_key("hx-request");
     let Some(lines) = lines else {
         // A panel left open on a runner that ended: say so once (it stops asking), no error.
@@ -635,9 +641,9 @@ async fn slot_logs(
             .into_response();
     };
     if fragment {
-        pages::logs_fragment(&id, &lines).into_response()
+        pages::logs_fragment(&id, repo.as_deref(), &lines, true).into_response()
     } else {
-        pages::logs_page(&id, &lines).into_response()
+        pages::logs_page(&id, repo.as_deref(), &lines).into_response()
     }
 }
 
