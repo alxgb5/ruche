@@ -14,9 +14,8 @@
   if (!bar) { return; }
   var search = document.getElementById("repo-search");
   var visibility = document.getElementById("repo-visibility");
-  var connection = document.getElementById("repo-connection"); // absent in some modes
   var shown = document.getElementById("repo-shown");
-  var fields = [search, visibility, connection].filter(Boolean);
+  var fields = [search, visibility];
   var KEY = "ruche-repo-filters";
   var scrolled = 0;
 
@@ -40,8 +39,7 @@
     var count = 0;
     rows.forEach(function (row) {
       var match = row.dataset.repo.toLowerCase().indexOf(text) !== -1 &&
-        (!visibility.value || row.dataset.visibility === visibility.value) &&
-        (!connection || !connection.value || row.dataset.connection === connection.value);
+        (!visibility.value || row.dataset.visibility === visibility.value);
       row.hidden = !match;
       if (match) { count += 1; }
     });
@@ -68,4 +66,55 @@
   });
   restore();
   apply();
+})();
+
+// The output of a runner, in a panel beside the dashboard: it stays at the newest line unless the
+// reader scrolled up, and closes with its button or Escape.
+(function () {
+  var panel = document.getElementById("logs");
+  if (!panel) { return; }
+  var follow = true, top = 0, inside = false, opened = null;
+  function output() { return panel.querySelector("pre"); }
+  function close() {
+    panel.textContent = "";
+    var link = opened && document.querySelector('a[href="' + opened + '"]');
+    if (link) { link.focus(); }
+    opened = null;
+    inside = false;
+  }
+  document.addEventListener("click", function (event) {
+    var link = event.target.closest('a[hx-target="#logs"]');
+    if (link) { opened = link.getAttribute("href"); follow = true; inside = true; }
+    if (event.target.closest("[data-close-log]")) { close(); }
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && panel.firstChild) { close(); }
+  });
+  document.addEventListener("focusin", function (event) { inside = panel.contains(event.target); });
+  panel.addEventListener("scroll", function (event) {
+    var box = event.target;
+    follow = box.scrollHeight - box.scrollTop - box.clientHeight < 8;
+    top = box.scrollTop;
+  }, true);
+  new window.MutationObserver(function () {
+    var box = output();
+    if (box) { box.scrollTop = follow ? box.scrollHeight : top; }
+    var button = panel.querySelector("[data-close-log]");
+    if (button && inside && !panel.contains(document.activeElement)) { button.focus({ preventScroll: true }); }
+  }).observe(panel, { childList: true });
+})();
+
+// Running times keep counting between two updates of the page.
+(function () {
+  function text(secs) {
+    if (secs < 60) { return secs + " s"; }
+    if (secs < 3600) { return Math.floor(secs / 60) + " min"; }
+    return Math.floor(secs / 3600) + " h";
+  }
+  window.setInterval(function () {
+    document.querySelectorAll("[data-age]").forEach(function (el) {
+      if (!el.dataset.since) { el.dataset.since = Date.now() - Number(el.dataset.age) * 1000; }
+      el.textContent = text(Math.floor((Date.now() - Number(el.dataset.since)) / 1000));
+    });
+  }, 1000);
 })();

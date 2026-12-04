@@ -76,15 +76,15 @@ RUCHE_LOG_BUFFER_LINES=200
 | 1 | Dashboard, section GitHub: *Create my GitHub App*, a unique name, organization empty | GitHub's own page opens (the maintainer must be signed in to GitHub in this tab) | operator |
 | 2 | On GitHub's page the maintainer checks: name, **repository permissions Metadata read, Actions read, Administration read and write, Contents read, nothing else**, no webhook, not public; creates the App | GitHub redirects the tab to `/github/app/callback`; Ruche says the App exists; the dashboard shows its slug and *Connect GitHub* | maintainer + operator |
 | 3 | In GitHub, the App's settings page: callback address is `<RUCHE_PUBLIC_URL>/github/callback`; webhook inactive; "Expire user authorization tokens" on | as stated; if "Expire" is off, note it and tell the author (the renewal path would not be exercised) | operator |
-| 4 | *Connect GitHub*, the maintainer authorizes on GitHub | back on Ruche: "GitHub connected", the dashboard says "Connected as <account>" | maintainer + operator |
+| 4 | *Connect GitHub*, the maintainer authorizes on GitHub | back on Ruche: "GitHub connected", the dashboard says "Connected to GitHub as <account>" | maintainer + operator |
 | 5 | *Choose the repositories the App can reach*: install on the maintainer's account, **Only select repositories, the sandbox repository only** | back on the dashboard, *Refresh*: the list holds the sandbox repository and nothing else | maintainer + operator |
 | 6 | *Connect* on the sandbox repository | an idle runner on the dashboard in under a minute; online on GitHub with the label `ruche-e2e` | operator; author checks through the API |
 | 7 | The author pushes to the workflow branch of the sandbox repository | a run starts on that runner and succeeds; the runner is replaced | author |
 | 8 | *Disconnect* the repository | nothing left on GitHub (runners list empty), nothing left in the slot directories | author; operator |
-| 9 | Stop Ruche (SIGTERM), start it again | still connected without any click: the dashboard says "Connected as ...", the repository list loads | operator |
+| 9 | Stop Ruche (SIGTERM), start it again | still connected without any click: the dashboard says "Connected to GitHub as ...", the repository list loads | operator |
 | 10 | Optional, 4 hours or more: leave Ruche running | the log holds `GitHub token renewed` and the dashboard stays connected (user tokens live 8 h and are renewed at half) | operator |
-| 11 | *Disconnect GitHub* | the log says `GitHub token revoked`; the dashboard shows *Connect GitHub* again; the store holds no tokens | operator |
-| 12 | *Forget this App*, then the maintainer deletes the App on GitHub (its settings, Advanced) and removes the authorization (his settings, Applications) | the App no longer exists; the sandbox repository has no installation | maintainer |
+| 11 | Settings, *Disconnect GitHub* | the log says `GitHub token revoked`; the dashboard shows *Connect GitHub* again; the store holds no tokens | operator |
+| 12 | Settings, *Forget this App*, then the maintainer deletes the App on GitHub (its settings, Advanced) and removes the authorization (his settings, Applications) | the App no longer exists; the sandbox repository has no installation | maintainer |
 
 ## What to check in the files (operator and author)
 

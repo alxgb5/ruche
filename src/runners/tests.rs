@@ -326,6 +326,9 @@ async fn a_running_job_shows_as_busy() {
     let f = fixture("busy", 1, 4).await;
     f.manager.connect("o/r").await.unwrap();
     wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
+    let slot = slots_of(&f, Phase::Busy).remove(0);
+    assert_eq!(slot.job.as_deref(), Some("long"));
+    assert_eq!(f.manager.slot_repo(&slot.id).as_deref(), Some("o/r"));
 }
 
 #[tokio::test]
@@ -1086,7 +1089,9 @@ async fn the_persistent_runner_is_idle_again_after_each_job_without_ending() {
 async fn the_official_end_of_job_line_is_enough_to_be_idle_again() {
     let f = persistent_fixture("donejob", |_| {}).await;
     wait_for("the job", || pview(&f).phase == Some(Phase::Busy)).await;
+    assert_eq!(pview(&f).job.as_deref(), Some("one"));
     wait_for("idle after it", || pview(&f).phase == Some(Phase::Idle)).await;
+    assert_eq!(pview(&f).job, None);
 }
 
 #[tokio::test]

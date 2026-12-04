@@ -810,11 +810,7 @@ mod repo_list {
         // Hidden until the script shows them; nothing inline (the policy forbids it).
         assert!(page.contains("class=\"filters\" hidden"), "{page}");
         assert!(!page.contains(" style=") && !page.contains(" oninput="));
-        // No repository is managed here: there is no connection to filter on.
-        assert!(!page.contains("id=\"repo-connection\""));
-        assert!(page.contains(
-            "data-repo=\"o/secret-one\" data-visibility=\"private\" data-connection=\"disconnected\""
-        ));
+        assert!(page.contains("data-repo=\"o/secret-one\" data-visibility=\"private\""));
         assert!(!page.contains("hx-swap-oob"));
 
         let fragment = text(send(&app, Req::get("/live").cookie(&cookie)).await).await;
@@ -850,7 +846,7 @@ mod runner_routes {
     use super::*;
     use crate::config::{Sandbox, SandboxKind};
     use crate::github::{Client, Settings as GithubSettings};
-    use crate::runners::{Manager, Settings as RunnerSettings};
+    use crate::runners::{Manager, Phase, RepoView, Settings as RunnerSettings, SlotView};
     use crate::testutil::{MockResponse, MockServer, TempDir};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -1003,19 +999,73 @@ mod runner_routes {
     }
 
     #[tokio::test]
-    async fn a_connected_repository_can_be_filtered_as_such() {
+    async fn a_connected_repository_gets_a_card_above_and_leaves_the_list() {
         let e = env(None).await;
         let cookie = login(&e.app).await;
-        dashboard(&e, &cookie).await; // the list is read once
+        let page = dashboard(&e, &cookie).await; // the list is read once
+        assert!(page.contains("No repository is connected yet."), "{page}");
+        assert!(!page.contains("id=\"running\""), "nothing can run yet");
         e.manager.connect("o/r").await.unwrap();
         let page = dashboard(&e, &cookie).await;
-        assert!(page.contains("id=\"repo-connection\""), "{page}");
-        assert!(page.contains(
-            "data-repo=\"o/r\" data-visibility=\"private\" data-connection=\"connected\""
-        ));
-        assert!(page.contains(
-            "data-repo=\"o/other\" data-visibility=\"private\" data-connection=\"disconnected\""
-        ));
+        let at = |what: &str| page.find(what).unwrap_or_else(|| panic!("{what}: {page}"));
+        assert!(at("id=\"running\"") < at("id=\"connected\""));
+        assert!(at("data-connected=\"o/r\"") < at("id=\"repos\""));
+        assert!(at("id=\"repos\"") < at("id=\"logs\""));
+        assert!(page.contains("No job is running."));
+        assert!(!page.contains("data-repo=\"o/r\""), "{page}");
+        assert!(page.contains("data-repo=\"o/other\""));
+        assert!(!page.contains("id=\"repo-connection\""));
+    }
+
+    fn live_of(runners: &[RepoView]) -> String {
+        pages::live(&pages::Live {
+            csrf: "c",
+            repos: None,
+            runners: Some(runners),
+            persistent: None,
+            watch: None,
+            update: None,
+            github: None,
+            suggested_name: "n",
+            getting_started: &[],
+            runtime_problem: None,
+            newer: None,
+        })
+        .into_string()
+    }
+
+    #[test]
+    fn running_jobs_come_first_and_their_names_are_escaped() {
+        let slot = |id: &str, phase, job: Option<&str>| SlotView {
+            id: id.to_string(),
+            phase,
+            age: Duration::from_secs(65),
+            pid: None,
+            job: job.map(str::to_string),
+        };
+        let repo = |name: &str, slots, error: Option<&str>| RepoView {
+            name: name.to_string(),
+            slots,
+            error: error.map(str::to_string),
+            retry_in: None,
+        };
+        let html = live_of(&[
+            repo("o/a-idle", vec![slot("1", Phase::Idle, None)], None),
+            repo("o/b-broken", vec![], Some("refused")),
+            repo(
+                "o/c-works",
+                vec![slot("2", Phase::Busy, Some("<b>build</b>"))],
+                None,
+            ),
+        ]);
+        let at = |what: &str| html.find(what).unwrap_or_else(|| panic!("{what}: {html}"));
+        assert!(html.contains("&lt;b&gt;build&lt;/b&gt;") && !html.contains("<b>build"));
+        let running = &html[at("id=\"running\"")..at("id=\"connected\"")];
+        assert!(running.contains("o/c-works") && !running.contains("o/a-idle"));
+        assert!(running.contains("/slots/2/logs") && running.contains("Stop the job and restart"));
+        assert!(running.contains("data-age=\"65\">1 min<"), "{running}");
+        let card = |name: &str| at(&format!("data-connected=\"{name}\""));
+        assert!(card("o/c-works") < card("o/b-broken") && card("o/b-broken") < card("o/a-idle"));
     }
 
     #[tokio::test]
@@ -1030,7 +1080,7 @@ mod runner_routes {
         let csrf = csrf_in(&before);
         e.manager.connect("o/r").await.unwrap();
         let after = text(send(&e.app, Req::get("/live").cookie(&cookie)).await).await;
-        assert!(after.contains("connected, no runner yet"), "{after}");
+        assert!(after.contains("Connected, no runner yet."), "{after}");
         assert_eq!(csrf_in(&after), csrf);
     }
 
@@ -1115,6 +1165,17 @@ mod runner_routes {
             html.contains("has ended") && !html.contains("hx-get"),
             "{html}"
         );
+        assert!(html.contains("data-close-log"), "{html}");
+    }
+
+    #[test]
+    fn the_output_names_its_repository_and_only_the_panel_can_be_closed() {
+        let lines = ["<i>line</i>".to_string()];
+        let panel = pages::logs_fragment("ab12", Some("o/r"), &lines, true).into_string();
+        assert!(panel.contains("Output of ab12") && panel.contains("o/r"));
+        assert!(panel.contains("data-close-log") && panel.contains("&lt;i&gt;line"));
+        let page = pages::logs_page("ab12", Some("o/r"), &lines).into_string();
+        assert!(!page.contains("data-close-log"), "{page}");
     }
 
     #[tokio::test]
@@ -1306,7 +1367,7 @@ mod runner_routes {
         assert_eq!(ok.status(), StatusCode::SEE_OTHER);
         assert!(e.manager.is_connected("o/r"));
         let html = dashboard(&e, &cookie).await;
-        assert!(html.contains("connected, no runner yet"));
+        assert!(html.contains("Connected, no runner yet."));
         assert!(html.contains("/repos/o/r/disconnect") && !html.contains("/repos/o/r/connect\""));
 
         let gone = send(
@@ -2239,9 +2300,19 @@ mod github_routes {
         assert!(e.client.is_connected());
         let html = dashboard(&e, &cookie).await;
         assert!(
-            html.contains("octocat") && html.contains("Disconnect GitHub"),
+            html.contains("octocat") && html.contains("href=\"/settings#github\""),
             "{html}"
         );
+        assert!(
+            !html.contains("Disconnect GitHub") && !html.contains("<h2>GitHub</h2>"),
+            "once connected, GitHub is one line: {html}"
+        );
+        let settings = text(send(&e.app, Req::get("/settings").cookie(&cookie)).await).await;
+        assert!(
+            settings.contains("id=\"github\"") && settings.contains("Disconnect GitHub"),
+            "{settings}"
+        );
+        assert!(!settings.contains("access-secret-0"));
         assert!(
             html.contains("octo/app-one"),
             "the repositories of the installation are listed"
