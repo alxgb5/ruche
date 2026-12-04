@@ -158,8 +158,6 @@ main section { border: 1px solid var(--border); border-radius: var(--radius); ma
 main section > h2 { padding: 0.75rem 1rem; background: var(--bg-subtle); border-bottom: 1px solid var(--border); }
 main section > :not(h2):not(table) { margin-left: 1rem; margin-right: 1rem; }
 main section > p:last-child, main section > form:last-child { margin-bottom: 1rem; }
-section#logs { border: 0; margin: 0; background: none; box-shadow: none; }
-section#logs:empty { display: none; }
 
 /* Lists of repositories */
 table { width: 100%; border-collapse: collapse; }
@@ -169,6 +167,22 @@ tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover { background: var(--bg-subtle); }
 td:first-child { font-weight: 600; word-break: break-word; }
 td form { display: inline; margin: 0; }
+
+/* The dashboard uses a wide screen; the running jobs and the connected repositories come first */
+main.wide { max-width: 90rem; }
+main section.active { border-color: var(--busy); }
+ul.jobs { list-style: none; padding: 0; margin-top: 0.5rem; margin-bottom: 0.75rem; }
+ul.jobs li { padding: 0.25rem 0; }
+.job { font-family: var(--mono); font-size: 0.85rem; overflow-wrap: anywhere; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 24rem), 1fr)); gap: 0.75rem; margin-top: 0.75rem; margin-bottom: 1rem; }
+.card { display: flex; flex-direction: column; min-width: 0; padding: 0.75rem 1rem; border: 1px solid var(--border); border-radius: var(--radius); }
+.card.busy { border-color: var(--busy); box-shadow: inset 3px 0 var(--busy); }
+.card.failing { border-color: var(--danger-border); box-shadow: inset 3px 0 var(--danger); }
+.cardhead { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.cardhead h3 { margin: 0 auto 0 0; overflow-wrap: anywhere; }
+.cardfoot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; margin-top: auto; padding-top: 0.5rem; }
+.cardfoot form { margin: 0; }
+.statusline, .links { display: flex; flex-wrap: wrap; gap: 0.25rem 1rem; }
 
 /* A long list scrolls in its box, under its column titles; the search and filters stay above */
 .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.75rem; margin-bottom: 0.75rem; }
@@ -215,7 +229,18 @@ td p.notice { margin: 0.25rem 0; }
 
 /* Output of a runner */
 pre { margin: 0; padding: 0.75rem 1rem; overflow: auto; font: 12px/1.45 var(--mono); border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-subtle); max-height: 24rem; white-space: pre-wrap; word-break: break-word; }
-.log h3 { margin-top: 1rem; }
+.loghead { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin: 1rem 0 0.5rem; }
+.loghead h3 { margin: 0; overflow-wrap: anywhere; }
+.loghead button { margin: 0; }
+
+/* The panel beside the dashboard; on a wide screen the page makes room for it */
+#logs { position: fixed; z-index: 10; top: 0; right: 0; bottom: 0; width: min(40rem, 100%); display: flex; flex-direction: column; padding: 0 1rem 1rem; background: var(--card); border-left: 1px solid var(--border); box-shadow: var(--shadow); }
+#logs:empty { display: none; }
+#logs .log { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#logs pre { flex: 1; min-height: 0; max-height: none; }
+@media (min-width: 80rem) {
+  body:has(#logs:not(:empty)) main.wide { margin-right: 40rem; }
+}
 
 /* Small screens: the list becomes a stack */
 @media (max-width: 40rem) {
@@ -228,6 +253,8 @@ pre { margin: 0; padding: 0.75rem 1rem; overflow: auto; font: 12px/1.45 var(--mo
   td:first-child { padding-top: 0.5rem; }
   header { gap: 0.5rem 1rem; }
   .filters input[type="search"], .filters select { flex: 1 1 100%; max-width: none; }
+  #logs { top: auto; height: 70vh; border-left: 0; border-top: 1px solid var(--border); }
+  body:has(#logs:not(:empty)) { padding-bottom: 70vh; }
 }
 @media (prefers-reduced-motion: no-preference) {
   button, a { transition: background-color 0.1s, color 0.1s; }

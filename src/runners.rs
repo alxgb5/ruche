@@ -227,6 +227,8 @@ struct Slot {
     since: Instant,
     ever_idle: bool,
     pid: Option<u32>,
+    /// Name of the job being run, as the runner printed it.
+    job: Option<String>,
     stop: Arc<Notify>,
     log: VecDeque<String>,
 }
@@ -267,6 +269,8 @@ pub struct SlotView {
     pub phase: Phase,
     pub age: Duration,
     pub pid: Option<u32>,
+    /// The running job, when the phase is `Busy`.
+    pub job: Option<String>,
 }
 
 /// Why a restart was refused.
@@ -308,6 +312,7 @@ pub struct PersistentView {
     /// `None` while it is not running (waiting to be started again).
     pub phase: Option<Phase>,
     pub age: Duration,
+    pub job: Option<String>,
     pub error: Option<String>,
     pub retry_in: Option<Duration>,
 }
@@ -971,6 +976,7 @@ impl Manager {
         Some(PersistentView {
             phase: slot.map(|s| s.phase),
             age: slot.map(|s| s.since.elapsed()).unwrap_or_default(),
+            job: slot.and_then(|s| s.job.clone()),
             error: rt.and_then(|r| r.last_error.clone()),
             retry_in: rt
                 .and_then(|r| r.blocked_until)
@@ -1028,6 +1034,7 @@ impl Manager {
                     started: Instant::now(),
                     since: Instant::now(),
                     ever_idle: false,
+                    job: None,
                     pid: None,
                     stop: stop.clone(),
                     log: VecDeque::new(),
@@ -1089,6 +1096,7 @@ impl Manager {
                         phase: s.phase,
                         age: now.duration_since(s.since),
                         pid: s.pid,
+                        job: s.job.clone(),
                     })
                     .collect();
                 slots.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1264,6 +1272,14 @@ impl Manager {
         lock(&self.inner).state.repos.iter().any(|r| r == repo)
     }
 
+    /// The repository a slot works for, `None` when there is no such slot.
+    pub fn slot_repo(&self, id: &str) -> Option<String> {
+        lock(&self.inner)
+            .slots
+            .get(id)
+            .map(|s| s.record.repo.clone())
+    }
+
     /// Last lines of a slot's output, `None` when there is no such slot.
     pub fn slot_lines(&self, id: &str) -> Option<Vec<String>> {
         lock(&self.inner)
@@ -1382,6 +1398,7 @@ impl Manager {
                     started: Instant::now(),
                     since: Instant::now(),
                     ever_idle: false,
+                    job: None,
                     pid: None,
                     stop: stop.clone(),
                     log: VecDeque::new(),
@@ -1563,6 +1580,7 @@ impl Manager {
             slot.phase = Phase::Idle;
             slot.since = Instant::now();
             slot.ever_idle = true;
+            slot.job = None;
             let rt = inner.runtime.entry(repo).or_default();
             rt.failures = 0;
             rt.blocked_until = None;
@@ -1574,8 +1592,12 @@ impl Manager {
             // The runner of `persistent` mode does not end after a job: it is ready for the next.
             slot.phase = Phase::Idle;
             slot.since = Instant::now();
-        } else if line.contains(LINE_RUNNING) && slot.phase != Phase::Stopping {
+            slot.job = None;
+        } else if let Some((_, job)) = line.split_once(LINE_RUNNING)
+            && slot.phase != Phase::Stopping
+        {
             slot.phase = Phase::Busy;
+            slot.job = Some(job.trim().to_string()).filter(|j| !j.is_empty());
             slot.since = Instant::now();
         }
         drop(inner);

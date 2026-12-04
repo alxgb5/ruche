@@ -12,6 +12,7 @@ fn repo(phase: Option<Phase>) -> RepoView {
                 phase,
                 age: Duration::from_secs(1),
                 pid: None,
+                job: None,
             })
             .collect(),
         error: None,
