@@ -8,7 +8,7 @@ release may break it (see *Migration*); a patch release does not.
 
 ## [Unreleased]
 
-Nothing has been released yet. This is what the first release will contain.
+No stable version has been released yet. This is what the first one, 0.1.0, will contain.
 
 ### Added
 

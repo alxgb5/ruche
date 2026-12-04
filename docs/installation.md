@@ -1,7 +1,8 @@
 # Installation
 
-> **Pre-release.** No version is published yet: today you build Ruche from source. The instructions
-> for a release archive describe what the release workflow produces; they have not been used yet.
+> **Pre-release.** No stable version is published yet: build Ruche from source, or try a release
+> candidate. The instructions for a release archive describe what the release workflow produces; they
+> have not been tried by a user yet.
 
 This page takes a Linux host from nothing to a first runner online. For a container, read
 [Docker, Compose and Coolify](docker.md) instead (little tested).
