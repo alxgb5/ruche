@@ -1123,7 +1123,11 @@ async fn a_runner_that_keeps_ending_quickly_is_not_restarted_in_a_hot_loop() {
         (2..=8).contains(&n),
         "backoff should space the starts, got {n}"
     );
-    assert!(pview(&f).error.unwrap().contains("code 1"));
+    // The reason is cleared while a new runner is up: wait for the next end to read it.
+    wait_for("the reason of the last failure", || {
+        pview(&f).error.is_some_and(|e| e.contains("code 1"))
+    })
+    .await;
 }
 
 #[tokio::test]
