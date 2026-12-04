@@ -21,6 +21,7 @@
 //! self-test. It never replaces anything: a directory that holds something else is refused.
 
 use crate::log_info;
+use crate::redirect::{self, same_protocol};
 use crate::sandbox;
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -156,10 +157,9 @@ pub fn expected_sha(notes: &str, asset: &str) -> Result<String, Error> {
 // ------------------------------------------------------------------ download
 
 /// Streams `url` into `dest`, hashing as it goes. Refuses a size over `max` or different from the
-/// declared one, and a redirect that leaves `https` when the release came over `https`.
+/// declared one. The client refuses a redirect that leaves the protocol of the release address.
 async fn download(
     client: &reqwest::Client,
-    scheme: &str,
     url: &str,
     declared: u64,
     max: u64,
@@ -175,9 +175,6 @@ async fn download(
         .send()
         .await
         .map_err(|e| Error(format!("cannot download the archive: {}", short(&e))))?;
-    if response.url().scheme() != scheme {
-        return err("the download was redirected to another protocol");
-    }
     if !response.status().is_success() {
         return err(format!(
             "the download answered {}",
@@ -219,6 +216,9 @@ fn hex(bytes: &[u8]) -> String {
 
 /// A network error without its URL (which can hold a signature).
 fn short(e: &reqwest::Error) -> String {
+    if e.is_redirect() {
+        return redirect::REFUSED.to_string();
+    }
     let mut text = redact_url(e.to_string());
     text.truncate(200);
     text
@@ -536,7 +536,7 @@ impl Updater {
         let client = reqwest::Client::builder()
             .user_agent(user_agent)
             .timeout(settings.timeout)
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(same_protocol(&settings.releases_api_url))
             .build()
             .map_err(|e| Error(format!("cannot build the HTTP client: {e}")))?;
         Ok(Updater { settings, client })
@@ -676,9 +676,6 @@ impl Updater {
             .send()
             .await
             .map_err(|e| Error(format!("cannot read the latest release: {}", short(&e))))?;
-        if response.url().scheme() != scheme_of(&self.settings.releases_api_url) {
-            return err("the release address was redirected to another protocol");
-        }
         if !response.status().is_success() {
             return err(format!(
                 "the release address answered {}",
@@ -703,7 +700,6 @@ impl Updater {
         let s = &self.settings;
         let got = download(
             &self.client,
-            scheme_of(&s.releases_api_url),
             &asset.browser_download_url,
             asset.size,
             s.max_download,
@@ -733,11 +729,6 @@ impl Updater {
         }
         Ok(())
     }
-}
-
-/// The part of an address before `://`.
-fn scheme_of(url: &str) -> &str {
-    url.split_once("://").map_or("", |(s, _)| s)
 }
 
 /// The body of an answer, refused as soon as it is over `max` (not read to the end first).
