@@ -234,6 +234,7 @@ fn runner_settings(t: &TempDir) -> RunnerSettings {
         backoff_max: Duration::from_secs(2),
         http_timeout: Duration::from_secs(5),
         log_lines: 10,
+        recent_jobs: 0,
         limits: crate::proc::Limits::default(),
         worker_name: None,
         proc_dir: None,

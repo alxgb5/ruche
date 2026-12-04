@@ -281,7 +281,7 @@ fn every_theme_is_defined_and_readable_in_light_and_dark() {
             .map(|(_, _, v)| v.clone())
     };
     // Text on its background: 4.5 to 1; states seen under the pointer: 3 to 1.
-    let pairs: [(&str, &str, f64); 17] = [
+    let pairs: [(&str, &str, f64); 20] = [
         ("fg", "bg", 4.5),
         ("fg", "card", 4.5),
         ("fg", "bg-subtle", 4.5),
@@ -299,14 +299,26 @@ fn every_theme_is_defined_and_readable_in_light_and_dark() {
         ("primary-fg", "primary-hover", 3.0),
         ("danger", "btn-bg", 4.0),
         ("danger-fg", "danger", 3.0),
+        // Found lines of an output, and the badges of finished jobs.
+        ("fg", "warn-bg", 4.5),
+        ("danger", "card", 4.0),
+        ("ok", "card", 4.0),
     ];
+    // The default is dark: another theme that left a colour out would take a dark one in daylight.
+    let default = find("", false).unwrap();
+    for (theme, name) in pages::THEMES {
+        let own = find(theme, false).unwrap_or_default();
+        for key in default.keys().filter(|k| *k != "font" && *k != "mono") {
+            assert!(own.contains_key(key), "{name} does not set --{key}");
+        }
+    }
     for (theme, name) in pages::THEMES {
         assert!(find(theme, false).is_some(), "{name} has no block");
         for dark in [false, true] {
             // As the browser cascades: the default, its dark half, the theme, its dark half.
             let mut vars = find("", false).unwrap();
             if dark {
-                vars.extend(find("", true).unwrap());
+                vars.extend(find("", true).unwrap_or_default());
             }
             if !theme.is_empty() {
                 vars.extend(find(theme, false).unwrap());
@@ -721,7 +733,7 @@ mod repo_list {
         let app = app_for(&server.url());
         let cookie = login(&app).await;
         for _ in 0..2 {
-            let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+            let html = text(send(&app, Req::get("/repositories").cookie(&cookie)).await).await;
             assert!(
                 html.contains("o/open") && html.contains("o/secret-one") && html.contains("o/old")
             );
@@ -746,7 +758,7 @@ mod repo_list {
         .await;
         let app = app_for(&server.url());
         let cookie = login(&app).await;
-        let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        let html = text(send(&app, Req::get("/repositories").cookie(&cookie)).await).await;
         assert!(html.contains("&lt;script&gt;"));
         assert!(!html.contains("<script>alert"));
         assert!(!html.contains("tok-dashboard-test"));
@@ -792,7 +804,7 @@ mod repo_list {
         )
         .await;
         assert_eq!(ok.status(), StatusCode::SEE_OTHER);
-        assert_eq!(header(&ok, "location"), Some("/"));
+        assert_eq!(header(&ok, "location"), Some("/repositories"));
         assert_eq!(server.count(), 2, "an explicit refresh asks GitHub again");
     }
 
@@ -801,31 +813,30 @@ mod repo_list {
         let server = MockServer::start(|_| MockResponse::json(200, REPOS)).await;
         let app = app_for(&server.url());
         let cookie = login(&app).await;
-        let page = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        let page = text(send(&app, Req::get("/repositories").cookie(&cookie)).await).await;
         let filters = page.find("id=\"repo-filters\"").expect("filters");
-        let list = page.find("id=\"repo-list\"").expect("list");
         let live = page.find("id=\"live\"").expect("live part");
-        assert!(live < filters && filters < list, "{page}");
+        let list = page.find("id=\"repo-list\"").expect("list");
+        assert!(filters < live && live < list, "{page}");
         assert!(page.contains("id=\"repo-search\"") && page.contains("id=\"repo-visibility\""));
         // Hidden until the script shows them; nothing inline (the policy forbids it).
         assert!(page.contains("class=\"filters\" hidden"), "{page}");
         assert!(!page.contains(" style=") && !page.contains(" oninput="));
         assert!(page.contains("data-repo=\"o/secret-one\" data-visibility=\"private\""));
-        assert!(!page.contains("hx-swap-oob"));
 
-        let fragment = text(send(&app, Req::get("/live").cookie(&cookie)).await).await;
-        assert!(
-            fragment.contains("<div id=\"repo-list\" hx-swap-oob=\"true\">"),
-            "{fragment}"
-        );
+        let uri = "/live?view=repositories";
+        let fragment = text(send(&app, Req::get(uri).cookie(&cookie)).await).await;
+        assert!(fragment.contains("id=\"repo-list\""), "{fragment}");
         assert!(!fragment.contains("repo-filters"), "{fragment}");
+        let unknown = send(&app, Req::get("/live?view=nope").cookie(&cookie)).await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn dashboard_without_github_access_says_so() {
         let app = app_with(settings());
         let cookie = login(&app).await;
-        let html = text(send(&app, Req::get("/").cookie(&cookie)).await).await;
+        let html = text(send(&app, Req::get("/repositories").cookie(&cookie)).await).await;
         assert!(html.contains("GitHub access is not configured"));
     }
 
@@ -846,7 +857,9 @@ mod runner_routes {
     use super::*;
     use crate::config::{Sandbox, SandboxKind};
     use crate::github::{Client, Settings as GithubSettings};
-    use crate::runners::{Manager, Phase, RepoView, Settings as RunnerSettings, SlotView};
+    use crate::runners::{
+        Manager, Phase, RecentJob, RepoView, Settings as RunnerSettings, SlotView,
+    };
     use crate::testutil::{MockResponse, MockServer, TempDir};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -916,6 +929,7 @@ mod runner_routes {
             backoff_max: Duration::from_secs(1),
             http_timeout: Duration::from_secs(5),
             log_lines: 10,
+            recent_jobs: 0,
             limits: crate::proc::Limits::default(),
             worker_name: None,
             proc_dir: None,
@@ -959,6 +973,10 @@ mod runner_routes {
         text(send(&e.app, Req::get("/").cookie(cookie)).await).await
     }
 
+    async fn get(e: &Env, cookie: &str, uri: &'static str) -> String {
+        text(send(&e.app, Req::get(uri).cookie(cookie)).await).await
+    }
+
     #[tokio::test]
     async fn the_dashboard_loads_its_own_scripts_and_no_inline_script() {
         let e = env(None).await;
@@ -967,7 +985,10 @@ mod runner_routes {
         assert!(
             html.contains("src=\"/static/htmx.min.js\"") && html.contains("src=\"/static/app.js\"")
         );
-        assert!(html.contains("hx-get=\"/live\"") && html.contains("ruche:changed from:body"));
+        assert!(
+            html.contains("hx-get=\"/live?view=overview\"")
+                && html.contains("ruche:changed from:body")
+        );
         assert!(html.contains("name=\"htmx-config\"") && html.contains("allowEval&quot;:false"));
         let inline = html
             .match_indices("<script")
@@ -991,7 +1012,13 @@ mod runner_routes {
     #[tokio::test]
     async fn fragments_answer_401_without_a_session_and_never_the_login_page() {
         let e = env(None).await;
-        for uri in ["/live", "/events", "/slots/x/logs", "/api/v1/status"] {
+        for uri in [
+            "/live",
+            "/live?view=jobs",
+            "/events",
+            "/slots/x/logs",
+            "/api/v1/status",
+        ] {
             let resp = send(&e.app, Req::get(uri)).await;
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
             assert!(!text(resp).await.contains("<form"), "{uri}");
@@ -1009,17 +1036,20 @@ mod runner_routes {
         let page = dashboard(&e, &cookie).await;
         let at = |what: &str| page.find(what).unwrap_or_else(|| panic!("{what}: {page}"));
         assert!(at("id=\"running\"") < at("id=\"connected\""));
-        assert!(at("data-connected=\"o/r\"") < at("id=\"repos\""));
-        assert!(at("id=\"repos\"") < at("id=\"logs\""));
+        assert!(at("id=\"connected\"") < at("data-connected=\"o/r\""));
         assert!(page.contains("No job is running."));
-        assert!(!page.contains("data-repo=\"o/r\""), "{page}");
-        assert!(page.contains("data-repo=\"o/other\""));
-        assert!(!page.contains("id=\"repo-connection\""));
+        let list = get(&e, &cookie, "/repositories").await;
+        assert!(!list.contains("data-repo=\"o/r\""), "{list}");
+        assert!(list.contains("data-repo=\"o/other\""));
     }
 
     fn live_of(runners: &[RepoView]) -> String {
-        pages::live(&pages::Live {
+        pages::overview(&pages::Live {
             csrf: "c",
+            mode: Mode::Jit,
+            web_url: None,
+            recent: None,
+            max_jobs: Some(4),
             repos: None,
             runners: Some(runners),
             persistent: None,
@@ -1062,7 +1092,7 @@ mod runner_routes {
         assert!(html.contains("&lt;b&gt;build&lt;/b&gt;") && !html.contains("<b>build"));
         let running = &html[at("id=\"running\"")..at("id=\"connected\"")];
         assert!(running.contains("o/c-works") && !running.contains("o/a-idle"));
-        assert!(running.contains("/slots/2/logs") && running.contains("Stop the job and restart"));
+        assert!(running.contains("/jobs?runner=2") && running.contains("Stop the job and restart"));
         assert!(running.contains("data-age=\"65\">1 min<"), "{running}");
         let card = |name: &str| at(&format!("data-connected=\"{name}\""));
         assert!(card("o/c-works") < card("o/b-broken") && card("o/b-broken") < card("o/a-idle"));
@@ -1072,7 +1102,7 @@ mod runner_routes {
     async fn the_live_part_follows_the_state() {
         let e = env(None).await;
         let cookie = login(&e.app).await;
-        let before = text(send(&e.app, Req::get("/live").cookie(&cookie)).await).await;
+        let before = get(&e, &cookie, "/live?view=repositories").await;
         assert!(
             before.contains("/repos/o/r/connect") && !before.contains("<html"),
             "a fragment"
@@ -1165,17 +1195,25 @@ mod runner_routes {
             html.contains("has ended") && !html.contains("hx-get"),
             "{html}"
         );
-        assert!(html.contains("data-close-log"), "{html}");
+        assert!(html.contains("data-gone"), "{html}");
     }
 
     #[test]
-    fn the_output_names_its_repository_and_only_the_panel_can_be_closed() {
-        let lines = ["<i>line</i>".to_string()];
-        let panel = pages::logs_fragment("ab12", Some("o/r"), &lines, true).into_string();
+    fn the_output_names_its_repository_escapes_its_lines_and_marks_errors() {
+        let lines = [
+            "<i>line</i>".to_string(),
+            "##[error]boom".to_string(),
+            "0 errors".to_string(),
+        ];
+        let panel = pages::logs_fragment("ab12", Some("o/r"), None, &lines).into_string();
         assert!(panel.contains("Output of ab12") && panel.contains("o/r"));
-        assert!(panel.contains("data-close-log") && panel.contains("&lt;i&gt;line"));
-        let page = pages::logs_page("ab12", Some("o/r"), &lines).into_string();
-        assert!(!page.contains("data-close-log"), "{page}");
+        assert!(panel.contains("&lt;i&gt;line"));
+        assert!(
+            panel.contains("<span class=\"line error\">##[error]boom"),
+            "{panel}"
+        );
+        assert!(panel.contains("<span class=\"line\">0 errors"), "{panel}");
+        assert!(panel.contains("ruche:output"), "{panel}");
     }
 
     #[tokio::test]
@@ -1335,7 +1373,8 @@ mod runner_routes {
         let html = dashboard(&e, &cookie).await;
         let csrf = csrf_in(&html);
         assert!(html.contains("<h2>Runner</h2>"), "{html}");
-        assert!(html.contains("not managed in this mode"));
+        let list = get(&e, &cookie, "/repositories").await;
+        assert!(list.contains("not managed in this mode") && !list.contains("/connect\""));
         assert!(!html.contains("/connect\"") && !html.contains("/disconnect\""));
         let refused = send(
             &e.app,
@@ -1347,10 +1386,82 @@ mod runner_routes {
     }
 
     #[tokio::test]
+    async fn the_jobs_page_has_two_panes_and_says_when_the_asked_runner_has_ended() {
+        let e = env(None).await;
+        let cookie = login(&e.app).await;
+        let page = get(&e, &cookie, "/jobs").await;
+        assert!(page.contains("aria-current=\"page\">Jobs<"), "{page}");
+        assert!(page.contains("class=\"jobspage\"") && page.contains("id=\"logs\""));
+        assert!(page.contains("No runner at the moment.") && page.contains("Choose a runner"));
+        // No list of finished jobs is kept here: nothing is said about one.
+        assert!(!page.contains("Finished</h2>"), "{page}");
+        let gone = get(&e, &cookie, "/jobs?runner=%3Cb%3Ex").await;
+        assert!(gone.contains("jobspage open") && gone.contains("has ended"));
+        assert!(!gone.contains("<b>x"), "{gone}");
+        let anonymous = send(&e.app, Req::get("/jobs")).await;
+        assert_eq!(header(&anonymous, "location"), Some("/login"));
+        let anonymous = send(&e.app, Req::get("/repositories")).await;
+        assert_eq!(header(&anonymous, "location"), Some("/login"));
+    }
+
+    #[test]
+    fn finished_jobs_show_their_result_and_escape_what_the_runner_printed() {
+        let job = |name: &str, result: Option<&str>| RecentJob {
+            slot: "a1".to_string(),
+            repo: "o/r".to_string(),
+            job: name.to_string(),
+            result: result.map(str::to_string),
+            took: Duration::from_secs(90),
+            ago: Duration::from_secs(5),
+        };
+        let recent = [
+            job("<i>lint</i>", Some("Failed")),
+            job("build", Some("Succeeded")),
+            job("docs", None),
+        ];
+        let live = pages::Live {
+            csrf: "c",
+            mode: Mode::Jit,
+            web_url: Some("https://github.example/"),
+            recent: Some(&recent),
+            max_jobs: Some(4),
+            repos: None,
+            runners: Some(&[RepoView {
+                name: "o/r".to_string(),
+                slots: vec![],
+                error: None,
+                retry_in: None,
+            }]),
+            persistent: None,
+            watch: None,
+            update: None,
+            github: None,
+            suggested_name: "n",
+            getting_started: &[],
+            runtime_problem: None,
+            newer: None,
+        };
+        for html in [
+            pages::overview(&live).into_string(),
+            pages::jobs(&live).into_string(),
+        ] {
+            assert!(html.contains("&lt;i&gt;lint") && !html.contains("<i>lint"));
+            assert!(html.contains("badge failed") && html.contains("badge ok"));
+            assert!(html.contains("no result") && html.contains("took 1 min"));
+        }
+        let home = pages::overview(&live).into_string();
+        assert!(
+            home.contains("href=\"https://github.example/o/r/actions\""),
+            "{home}"
+        );
+        assert!(home.contains("Last job") && home.contains("<dd>0 of 4</dd>"));
+    }
+
+    #[tokio::test]
     async fn connect_and_disconnect_from_the_dashboard() {
         let e = env(None).await;
         let cookie = login(&e.app).await;
-        let html = dashboard(&e, &cookie).await;
+        let html = get(&e, &cookie, "/repositories").await;
         let csrf = csrf_in(&html);
         assert!(
             html.contains("/repos/o/r/connect"),
@@ -1368,7 +1479,9 @@ mod runner_routes {
         assert!(e.manager.is_connected("o/r"));
         let html = dashboard(&e, &cookie).await;
         assert!(html.contains("Connected, no runner yet."));
-        assert!(html.contains("/repos/o/r/disconnect") && !html.contains("/repos/o/r/connect\""));
+        assert!(html.contains("/repos/o/r/disconnect"));
+        let list = get(&e, &cookie, "/repositories").await;
+        assert!(!list.contains("/repos/o/r/connect\""), "{list}");
 
         let gone = send(
             &e.app,
@@ -1377,7 +1490,8 @@ mod runner_routes {
         .await;
         assert_eq!(gone.status(), StatusCode::SEE_OTHER);
         assert!(!e.manager.is_connected("o/r"));
-        assert!(dashboard(&e, &cookie).await.contains("/repos/o/r/connect"));
+        let list = get(&e, &cookie, "/repositories").await;
+        assert!(list.contains("/repos/o/r/connect"));
     }
 
     #[tokio::test]
@@ -2105,8 +2219,12 @@ mod github_routes {
             detail: "<script>alert(1)</script>".to_string(),
         }];
         let live = |steps: &[Step]| {
-            pages::live(&pages::Live {
+            pages::overview(&pages::Live {
                 csrf: "c",
+                mode: Mode::Jit,
+                web_url: None,
+                recent: None,
+                max_jobs: None,
                 repos: None,
                 runners: None,
                 persistent: None,
@@ -2304,8 +2422,8 @@ mod github_routes {
             "{html}"
         );
         assert!(
-            !html.contains("Disconnect GitHub") && !html.contains("<h2>GitHub</h2>"),
-            "once connected, GitHub is one line: {html}"
+            !html.contains("Disconnect GitHub") && html.contains("id=\"connection\""),
+            "once connected, GitHub is one small box: {html}"
         );
         let settings = text(send(&e.app, Req::get("/settings").cookie(&cookie)).await).await;
         assert!(
@@ -2313,8 +2431,9 @@ mod github_routes {
             "{settings}"
         );
         assert!(!settings.contains("access-secret-0"));
+        let list = text(send(&e.app, Req::get("/repositories").cookie(&cookie)).await).await;
         assert!(
-            html.contains("octo/app-one"),
+            list.contains("octo/app-one"),
             "the repositories of the installation are listed"
         );
         for secret in ["access-secret-0", "refresh-secret-0", "fake-client-secret"] {

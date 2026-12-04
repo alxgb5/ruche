@@ -93,7 +93,7 @@ pub fn steps(i: &Inputs<'_>) -> Vec<Step> {
         ));
     }
     let reach_todo = if i.app.is_some() {
-        "Press \"Choose the repositories the App can reach\" in the GitHub box below and install the App on the repositories to manage; then refresh the list."
+        "Press \"Choose the repositories the App can reach\" under \"GitHub\" on this page and install the App on the repositories to manage; then refresh the list."
     } else {
         "The credential reaches no repository: check the token's permissions and refresh the list."
     };
@@ -111,13 +111,13 @@ pub fn steps(i: &Inputs<'_>) -> Vec<Step> {
         "Connect a repository",
         !i.connected.is_empty(),
         format!("{} repositories have runners.", i.connected.len()),
-        "Press \"Connect\" on a repository in the list below.".to_string(),
+        "Open \"Repositories\" and press \"Connect\" on one.".to_string(),
     ));
     list.push((
         "A runner waits for jobs",
         waiting > 0,
         "A runner is online (waiting or running a job).".to_string(),
-        "Runners are starting: one is online in under a minute. If none shows up, look at the output of a runner below.".to_string(),
+        "Runners are starting: one is online in under a minute. If none shows up, open \"Jobs\" and look at the output of a runner.".to_string(),
     ));
 
     if list.iter().all(|(_, done, _, _)| *done) {

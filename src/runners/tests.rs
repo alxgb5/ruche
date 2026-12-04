@@ -178,6 +178,7 @@ fn settings(t: &TempDir, mode: &str, idle: u32, max: u32) -> Settings {
         backoff_max: Duration::from_secs(5),
         http_timeout: Duration::from_secs(5),
         log_lines: 50,
+        recent_jobs: 3,
         limits: proc::Limits::default(),
         worker_name: None,
         proc_dir: None,
@@ -328,7 +329,8 @@ async fn a_running_job_shows_as_busy() {
     wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
     let slot = slots_of(&f, Phase::Busy).remove(0);
     assert_eq!(slot.job.as_deref(), Some("long"));
-    assert_eq!(f.manager.slot_repo(&slot.id).as_deref(), Some("o/r"));
+    let repo = f.manager.slot_view(&slot.id).map(|(r, _)| r);
+    assert_eq!(repo.as_deref(), Some("o/r"));
 }
 
 #[tokio::test]
@@ -375,19 +377,103 @@ async fn restarting_a_runner_with_a_job_needs_force() {
 #[tokio::test]
 async fn the_version_changes_with_the_state_and_a_waiter_does_not_miss_a_change() {
     let f = fixture("idle", 0, 4).await;
-    let seen = f.manager.version();
-    // Nothing happens: the wait ends with the limit and the same version.
+    let seen = (f.manager.version(), f.manager.output_version());
+    // Nothing happens: the wait ends with the limit and the same versions.
     assert_eq!(
-        f.manager
-            .wait_version(seen, Duration::from_millis(100))
-            .await,
+        f.manager.wait_news(seen, Duration::from_millis(100)).await,
         seen
     );
     f.manager.connect("o/r").await.unwrap();
     // The change happened before the wait: it is seen at once.
     let t = Instant::now();
-    let now = f.manager.wait_version(seen, Duration::from_secs(5)).await;
-    assert!(now != seen && t.elapsed() < Duration::from_secs(1));
+    let now = f.manager.wait_news(seen, Duration::from_secs(5)).await;
+    assert!(now.0 != seen.0 && t.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn a_finished_job_is_remembered_with_the_result_the_runner_printed() {
+    let f = fixture("donejob", 1, 1).await;
+    assert!(f.manager.recent_jobs().unwrap().is_empty());
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("a finished job", || {
+        !f.manager.recent_jobs().unwrap().is_empty()
+    })
+    .await;
+    let jobs = f.manager.recent_jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].repo, "o/r");
+    assert_eq!(jobs[0].job, "one");
+    assert_eq!(jobs[0].result.as_deref(), Some("Succeeded"));
+}
+
+#[tokio::test]
+async fn jobs_without_a_printed_result_are_remembered_newest_first_and_only_once() {
+    let f = fixture("twojobs", 1, 1).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("two finished jobs", || {
+        f.manager.recent_jobs().unwrap().len() >= 2
+    })
+    .await;
+    let jobs = f.manager.recent_jobs().unwrap();
+    let seen: Vec<(&str, Option<&str>)> = jobs
+        .iter()
+        .map(|j| (j.job.as_str(), j.result.as_deref()))
+        .collect();
+    assert_eq!(seen, [("two", None), ("one", None)]);
+}
+
+#[tokio::test]
+async fn a_runner_that_ends_during_its_job_leaves_that_job_in_the_list_up_to_its_bound() {
+    // Every runner of this kind runs one job and exits; the pool starts the next.
+    let f = fixture("job", 1, 1).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("the bound", || f.manager.recent_jobs().unwrap().len() == 3).await;
+    let next = f.manager.version();
+    wait_for("more changes", || f.manager.version() > next + 6).await;
+    let jobs = f.manager.recent_jobs().unwrap();
+    assert_eq!(jobs.len(), 3);
+    assert!(jobs.iter().all(|j| j.job == "test" && j.result.is_none()));
+}
+
+#[tokio::test]
+async fn the_time_a_job_took_counts_from_its_start_even_when_the_runner_is_stopped() {
+    let f = fixture("busy", 1, 1).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
+    let id = slots_of(&f, Phase::Busy).remove(0).id;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    f.manager.restart_slot(&id, true).unwrap();
+    wait_for("the stopped job", || {
+        !f.manager.recent_jobs().unwrap().is_empty()
+    })
+    .await;
+    let job = f.manager.recent_jobs().unwrap().remove(0);
+    assert_eq!((job.job.as_str(), job.result), ("long", None));
+    assert!(job.took >= Duration::from_millis(600), "{:?}", job.took);
+}
+
+#[tokio::test]
+async fn nothing_is_remembered_unless_asked() {
+    let f = fixture_with("donejob", 1, 1, |s, _| s.recent_jobs = 0).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
+    assert!(f.manager.recent_jobs().is_none());
+}
+
+#[tokio::test]
+async fn a_line_that_changes_no_state_only_moves_the_output_version() {
+    let f = fixture("print_secret", 1, 1).await;
+    f.manager.connect("o/r").await.unwrap();
+    wait_for("an idle slot", || slots_of(&f, Phase::Idle).len() == 1).await;
+    assert!(f.manager.output_version() >= 1);
+    let id = slots_of(&f, Phase::Idle).remove(0).id;
+    let state = f.manager.version();
+    let output = f.manager.output_version();
+    f.manager.on_line(&id, "compiling");
+    assert_eq!(f.manager.version(), state);
+    assert_eq!(f.manager.output_version(), output + 1);
+    f.manager.on_line(&id, "Running job: build");
+    assert_eq!(f.manager.version(), state + 1);
 }
 
 #[tokio::test]
