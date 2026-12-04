@@ -39,6 +39,7 @@ fn spec<'a>(
         entrypoint: Path::new("bin/Runner.Listener"),
         args,
         slot,
+        user: (1234, 5678),
         extra_ro_binds: &[],
     }
 }
@@ -53,6 +54,7 @@ fn bwrap_command_line_snapshot() {
     assert_eq!(plan.program, PathBuf::from("/x/bwrap"));
     assert_eq!(plan.cwd, PathBuf::from("/r/runner"));
     let expected = "--unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session \
+        --cap-drop ALL \
         --ro-bind /s/usr /s/usr --ro-bind /s/etc-ssl /s/etc-ssl \
         --symlink usr/bin /s/bin \
         --proc /proc --dev /dev --tmpfs /dev/shm --tmpfs /tmp \
@@ -149,10 +151,14 @@ fn pasta_wraps_the_whole_bwrap_command_and_turns_off_every_shortcut_to_the_host(
     assert_eq!(plan.program, PathBuf::from("/x/pasta"));
     let a = text(&plan);
     let dash = a.iter().position(|x| x == "--").unwrap();
-    // Options before the separator, then bwrap and exactly the arguments of the host mode.
+    // Options before the separator, then bwrap and the arguments of the host mode, plus the user
+    // namespace that gives the job Ruche's identity back.
     assert_eq!(&a[..dash], PASTA_OPTIONS);
     assert_eq!(a[dash + 1], "/x/bwrap");
-    assert_eq!(a[dash + 2..], text(&host)[..]);
+    let mut inner = a[dash + 2..].to_vec();
+    let user = inner.iter().position(|x| x == "--unshare-user").unwrap();
+    inner.drain(user..user + 5);
+    assert_eq!(inner, text(&host));
     assert!(
         a.contains(&"--no-map-gw".to_string()),
         "the gateway is not a way to the host loopback"
@@ -161,6 +167,26 @@ fn pasta_wraps_the_whole_bwrap_command_and_turns_off_every_shortcut_to_the_host(
         let i = a.iter().position(|x| x == flag).unwrap();
         assert_eq!(a[i + 1], "none", "{flag}: no forwarded port");
     }
+}
+
+#[test]
+fn a_job_behind_pasta_is_not_the_root_of_its_namespace() {
+    let cfg = pasta_config(None);
+    let slot = SlotDirs::under(Path::new("/d/slots/s1"));
+    let entries = vec!["bin".to_string()];
+    let line = text(&build(&spec(&cfg, &slot, &entries, &[])).unwrap()).join(" ");
+    let (_, bwrap) = line.split_once(" -- /x/bwrap ").expect("wrapped");
+    assert!(
+        bwrap.contains("--cap-drop ALL --unshare-user --uid 1234 --gid 5678 "),
+        "{bwrap}"
+    );
+    // Without pasta, bwrap makes the user namespace itself and keeps the identity.
+    let host = text(&build(&spec(&config(SandboxKind::Bwrap), &slot, &entries, &[])).unwrap());
+    assert!(
+        host.windows(2)
+            .any(|w| w[0] == "--cap-drop" && w[1] == "ALL")
+    );
+    assert!(!host.iter().any(|x| x == "--uid" || x == "--unshare-user"));
 }
 
 #[test]

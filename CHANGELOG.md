@@ -37,11 +37,16 @@ No stable version has been released yet. This is what the first one, 0.1.0, will
 
 ### Fixed
 
+- Behind `pasta`, jobs ran as user 0 of their namespace, so that `tar` failed on archives made by
+  another user ("Cannot change ownership", for example in `actions/setup-node`). They now run as the
+  user Ruche runs as.
 - Stopping the container no longer cuts Ruche off after Docker's default 10 s, before the 30 s it
   gives its runners (`RUCHE_SHUTDOWN_GRACE_SECS`).
 
 ### Security
 
+- Behind `pasta`, jobs also held every capability of that namespace and could change the sandbox's
+  own mounts. Jobs now hold no capability.
 - The addresses of the releases (of the runner and of Ruche) must be `https`; `http` is only
   accepted for a loopback address. A redirect to another protocol is not followed.
 - Secrets are only kept encrypted in the data directory and are removed from every log and message.

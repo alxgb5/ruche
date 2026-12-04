@@ -102,6 +102,8 @@ pub struct Spec<'a> {
     pub entrypoint: &'a Path,
     pub args: &'a [String],
     pub slot: &'a SlotDirs,
+    /// User and group Ruche runs as: the ones the job gets behind `pasta`.
+    pub user: (u32, u32),
     /// More read-only paths shown at the same path (the self-test shows the Ruche program).
     pub extra_ro_binds: &'a [PathBuf],
 }
@@ -181,9 +183,20 @@ fn build_bwrap(spec: &Spec) -> Result<Plan, Error> {
     ] {
         a.push(flag.into());
     }
-    // `host`: the network is shared. `pasta`: the whole sandbox runs inside a network namespace of
-    // its own (see the wrapper at the end), nothing to add here.
-    let _ = net;
+    // A job holds no capability, whoever starts `bwrap` (as user 0 it would keep them all).
+    a.extend(["--cap-drop".into(), "ALL".into()]);
+    // `pasta` starts `bwrap` as user 0 of the user namespace it made (to configure the network).
+    // Left like that, the job would be "root" there: it could change the sandbox's own mounts, and
+    // tools such as `tar` would try to give files their owner, which fails for users that do not
+    // exist in the namespace. One more user namespace gives the job Ruche's own identity back.
+    if net == SandboxNet::Pasta {
+        let (uid, gid) = spec.user;
+        a.push("--unshare-user".into());
+        a.push("--uid".into());
+        a.push(uid.to_string().into());
+        a.push("--gid".into());
+        a.push(gid.to_string().into());
+    }
     for p in &cfg.ro_binds {
         pair("--ro-bind", p, p, &mut a);
     }

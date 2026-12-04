@@ -59,6 +59,12 @@ pub fn signal_process(pid: u32, signal: Signal) -> bool {
     unsafe { libc::kill(pid, signal.number()) == 0 }
 }
 
+/// The user and group Ruche runs as.
+pub fn user_ids() -> (u32, u32) {
+    // SAFETY: both only read the identity of the calling process and cannot fail.
+    unsafe { (libc::getuid(), libc::getgid()) }
+}
+
 /// True while a process with this id exists (a zombie that was not waited for still counts).
 pub fn is_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {

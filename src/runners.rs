@@ -1434,6 +1434,7 @@ impl Manager {
             entrypoint: &s.entrypoint,
             args: &s.args,
             slot: &dirs,
+            user: proc::user_ids(),
             extra_ro_binds: &[],
         })
         .map_err(|e| e.to_string())?;

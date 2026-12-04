@@ -209,6 +209,7 @@ async fn run_in(job: &Job<'_>) -> Result<String, String> {
             entrypoint: job.entrypoint,
             args: job.args,
             slot: job.dirs,
+            user: crate::proc::user_ids(),
             extra_ro_binds: job.extra_ro,
         })
         .map_err(|e| e.to_string())?
@@ -420,6 +421,7 @@ pub async fn exec(config: &Config, command: &[String]) -> Result<i32, String> {
         entrypoint: Path::new(program),
         args,
         slot: &dirs,
+        user: crate::proc::user_ids(),
         extra_ro_binds: &extra,
     })
     .map_err(|e| e.to_string());
