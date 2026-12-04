@@ -71,8 +71,9 @@ on her own host (real `bubblewrap`, `pasta`, a real browser).
 | Redesign | every page looked at in a real browser by the reviewer in light; in dark the dashboard and the login page; on a 375 px mobile screen the dashboard | the other pages in dark and on mobile |
 | Docker / Coolify | compose values checked on every change; deployed by the maintainer, who reports a successful workflow | a run of a job by the author (CI only builds and starts both images); the `-ci` image in use, volumes after a redeploy, the live page behind the proxy, memory: see `docs/docker.md` |
 | "Prepare CI" | tests against a mock | the real GitHub |
+| Release chain | `0.1.0-rc.1`: the workflow succeeded after the maintainer approved the `release` environment, immutable pre-release; the archive's checksum checked and its binary run (usage, `generate-key`); both image manifests readable without signing in | `gh attestation verify`; running the published images; installing from the archive up to a runner; the `X.Y` tags of a stable release |
 
-## Before a release
+## Before a stable release
 
-See "Open items before a release" in `docs/security-review.md`. No release, tag or publication is made
+See "Open items before a stable release" in `docs/security-review.md`. No release, tag or publication is made
 without the maintainer's agreement.
