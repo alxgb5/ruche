@@ -187,6 +187,8 @@ pub struct Ui {
     pub sse_keepalive: Duration,
     pub sse_max_streams: usize,
     pub log_buffer_lines: usize,
+    /// Finished jobs kept in memory for the recent activity. `None`: none.
+    pub recent_jobs: Option<usize>,
     /// Looking for a newer release of Ruche. `None`: off.
     pub release_check: Option<ReleaseCheck>,
 }
@@ -1260,6 +1262,9 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
     let log_buffer_lines = r
         .uint(vars::LOG_BUFFER_LINES, Need::When(true, why), 1)
         .and_then(|n| usize::try_from(n).ok());
+    let recent_jobs = r
+        .uint(vars::UI_RECENT_JOBS, Need::Optional, 1)
+        .and_then(|n| usize::try_from(n).ok());
     let (password, password_file) = match secret {
         Some((p, f)) => (Some(p), f),
         None => (None, None),
@@ -1280,6 +1285,7 @@ fn build_ui(r: &mut Reader) -> Option<Ui> {
         sse_keepalive: sse_keepalive?,
         sse_max_streams: sse_max_streams?,
         log_buffer_lines: log_buffer_lines?,
+        recent_jobs,
         release_check,
     })
 }

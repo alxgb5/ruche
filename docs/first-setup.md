@@ -25,11 +25,11 @@ the password with `RUCHE_UI_PASSWORD_FILE` instead, or keep the UI on a loopback
 
 ## After the password: the list of first steps
 
-In just-in-time mode the dashboard opens with a **Getting started** list: your password (done), the
+In just-in-time mode the overview page opens with a **Getting started** list: your password (done), the
 runner program (done), **create your GitHub App**, **sign in with GitHub**, **let Ruche reach your
 repositories** (install the App on the repositories to manage), **connect a repository**, and a last
 step that turns done when a runner is online. One step is marked as the next one and says what to do;
-the boxes below it are where you do it (`github-connection.md` has the details). The list moves on by
+the boxes below it and the **Repositories** page are where you do it (`github-connection.md` has the details). The list moves on by
 itself and disappears when a runner is waiting for jobs. With a token instead of an App there is no
 App to create or sign in to. It is not shown in `persistent` mode.
 

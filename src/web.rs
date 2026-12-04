@@ -17,7 +17,7 @@ use crate::runners::{ConnectError, Manager, RestartError};
 use crate::secret::Secret;
 use crate::vault::Shared as Store;
 use axum::Router;
-use axum::extract::{ConnectInfo, Form, Path, State};
+use axum::extract::{ConnectInfo, Form, Path, Query, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, COOKIE, HOST, ORIGIN, REFERRER_POLICY,
     RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
@@ -280,6 +280,8 @@ pub fn router(state: Shared) -> Router {
         .route("/slots/{id}/logs", get(slot_logs))
         .route("/slots/{id}/restart", post(restart_slot))
         .route("/api/v1/status", get(status_json))
+        .route("/jobs", get(jobs_page))
+        .route("/repositories", get(repositories_page))
         .route("/", get(index))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -512,9 +514,16 @@ async fn logout(
     ([(SET_COOKIE, cookie)], Redirect::to("/login")).into_response()
 }
 
-/// The parts of the dashboard that change, built from the current state: the top one and the
-/// list of repositories (`swap`: as a piece of a live update).
-async fn live_parts(state: &Shared, csrf: &str, swap: bool) -> (maud::Markup, maud::Markup) {
+/// The pages that show the live state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveView {
+    Overview,
+    Repositories,
+    Jobs,
+}
+
+/// The part of a page that changes, built from the current state.
+async fn live_part(state: &Shared, csrf: &str, which: LiveView) -> maud::Markup {
     let view = match &state.repos {
         Some(cache) => Some(cache.get().await),
         None => None,
@@ -528,6 +537,7 @@ async fn live_parts(state: &Shared, csrf: &str, swap: bool) -> (maud::Markup, ma
     let persistent = state.runners.as_ref().and_then(|m| m.persistent_view());
     let watch = state.runners.as_ref().and_then(|m| m.watch_view());
     let update = state.runners.as_ref().and_then(|m| m.update_view());
+    let recent = state.runners.as_ref().and_then(|m| m.recent_jobs());
     let newer = state.releases.as_ref().and_then(|w| w.newer());
     let github = state.auth.as_ref().map(|a| a.view());
     let getting_started = crate::onboarding::steps(&crate::onboarding::Inputs {
@@ -547,42 +557,84 @@ async fn live_parts(state: &Shared, csrf: &str, swap: bool) -> (maud::Markup, ma
     });
     let live = pages::Live {
         csrf,
+        mode: state.settings.mode,
         repos: view.as_ref(),
         runners: runners.as_deref(),
         persistent: persistent.as_ref(),
         watch: watch.as_ref(),
         update: update.as_ref(),
         github: github.as_ref(),
+        web_url: state.auth.as_ref().map(|a| a.web_url()),
+        recent: recent.as_deref(),
+        max_jobs: state.runners.as_ref().map(|m| m.max_jobs()),
         suggested_name: &suggested_app_name(),
         getting_started: &getting_started,
         runtime_problem: state.runtime_problem.as_deref(),
         newer: newer.as_ref(),
     };
-    (pages::live(&live), pages::repositories(&live, swap))
+    match which {
+        LiveView::Overview => pages::overview(&live),
+        LiveView::Repositories => pages::repositories(&live),
+        LiveView::Jobs => pages::jobs(&live),
+    }
 }
 
 async fn index(State(state): State<Shared>, headers: HeaderMap) -> Response {
     let Some((_, csrf)) = current_session(&state, &headers) else {
         return Redirect::to("/login").into_response();
     };
-    let (top, repos) = live_parts(&state, &csrf, false).await;
-    // Connecting a repository only means something when Ruche manages runners per repository.
-    let connectable = state.runners.as_ref().is_some_and(|m| !m.is_persistent());
-    let mut resp = pages::dashboard(
-        &csrf,
-        state.settings.mode,
-        state.settings.refresh,
-        top,
-        repos,
-        connectable,
-    )
-    .into_response();
+    let part = live_part(&state, &csrf, LiveView::Overview).await;
+    let mut resp = pages::dashboard(&csrf, state.settings.refresh, part).into_response();
     // "Connect GitHub" posts to Ruche, which answers with a redirect to GitHub: browsers check that
     // redirect against the policy of the page that holds the form.
     if let Some(auth) = &state.auth {
         allow_forms_to_github(&mut resp, auth);
     }
     resp
+}
+
+async fn repositories_page(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    let Some((_, csrf)) = current_session(&state, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let part = live_part(&state, &csrf, LiveView::Repositories).await;
+    pages::repositories_page(&csrf, state.settings.refresh, part).into_response()
+}
+
+#[derive(Deserialize)]
+struct JobsQuery {
+    runner: Option<String>,
+}
+
+async fn jobs_page(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(query): Query<JobsQuery>,
+) -> Response {
+    let Some((_, csrf)) = current_session(&state, &headers) else {
+        return Redirect::to("/login").into_response();
+    };
+    let part = live_part(&state, &csrf, LiveView::Jobs).await;
+    // An address that names a runner that has ended says so in the panel.
+    let selected = query
+        .runner
+        .map(|id| output_of(&state, &id).unwrap_or_else(|| pages::logs_gone(&id)));
+    pages::jobs_page(&csrf, state.settings.refresh, part, selected).into_response()
+}
+
+/// The output of a runner that lives, as the panel shows it.
+fn output_of(state: &Shared, id: &str) -> Option<maud::Markup> {
+    let manager = state.runners.as_ref()?;
+    let lines = manager.slot_lines(id)?;
+    let slot = manager.slot_view(id);
+    // The one runner of `persistent` mode has no repository to name.
+    let repo = slot.as_ref().map(|(r, _)| r.as_str()).filter(|r| *r != id);
+    Some(pages::logs_fragment(
+        id,
+        repo,
+        slot.as_ref().map(|(_, s)| s),
+        &lines,
+    ))
 }
 
 /// Lets the forms of this one page lead to GitHub's web address (a post there, or a redirect to it
@@ -603,16 +655,30 @@ fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, "sign in again").into_response()
 }
 
-/// The live part of the dashboard, asked again by the browser when something changed.
-async fn live_fragment(State(state): State<Shared>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct LiveQuery {
+    view: Option<String>,
+}
+
+/// The live part of a page, asked again by the browser when something changed.
+async fn live_fragment(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Query(query): Query<LiveQuery>,
+) -> Response {
     let Some((_, csrf)) = current_session(&state, &headers) else {
         return unauthorized();
     };
-    let (top, repos) = live_parts(&state, &csrf, true).await;
-    maud::html! { (top) (repos) }.into_response()
+    let which = match query.view.as_deref() {
+        None | Some("overview") => LiveView::Overview,
+        Some("repositories") => LiveView::Repositories,
+        Some("jobs") => LiveView::Jobs,
+        Some(_) => return (StatusCode::NOT_FOUND, "there is no such view").into_response(),
+    };
+    live_part(&state, &csrf, which).await.into_response()
 }
 
-/// Output of one slot: a fragment for the page script, a page otherwise.
+/// Output of one slot: a fragment for the page script; otherwise the Jobs page shows it.
 async fn slot_logs(
     State(state): State<Shared>,
     headers: HeaderMap,
@@ -621,23 +687,18 @@ async fn slot_logs(
     if current_session(&state, &headers).is_none() {
         return unauthorized();
     }
-    let lines = state.runners.as_ref().and_then(|m| m.slot_lines(&id));
     let fragment = headers.contains_key("hx-request");
-    let Some(lines) = lines else {
+    match output_of(&state, &id) {
+        Some(output) if fragment => output.into_response(),
+        // The identifier is one of a live slot, made by Ruche: safe in an address.
+        Some(_) => Redirect::to(&format!("/jobs?runner={id}")).into_response(),
         // A panel left open on a runner that ended: say so once (it stops asking), no error.
-        if fragment {
-            return pages::logs_gone(&id).into_response();
-        }
-        return (
+        None if fragment => pages::logs_gone(&id).into_response(),
+        None => (
             StatusCode::NOT_FOUND,
             pages::message("Not found", "There is no such runner."),
         )
-            .into_response();
-    };
-    if fragment {
-        pages::logs_fragment(&id, &lines).into_response()
-    } else {
-        pages::logs_page(&id, &lines).into_response()
+            .into_response(),
     }
 }
 
@@ -645,6 +706,8 @@ async fn slot_logs(
 struct RestartForm {
     csrf: String,
     force: Option<String>,
+    /// The page the button was on.
+    back: Option<String>,
 }
 
 /// Restarts one runner. A running job is stopped only when the form says so.
@@ -665,6 +728,8 @@ async fn restart_slot(
             .into_response();
     };
     match manager.restart_slot(&id, form.force.is_some()) {
+        // Only these two addresses: nothing of the form goes into the redirect.
+        Ok(()) if form.back.as_deref() == Some("jobs") => Redirect::to("/jobs").into_response(),
         Ok(()) => Redirect::to("/").into_response(),
         Err(e) => {
             let status = match e {
@@ -686,8 +751,8 @@ impl Drop for StreamSlot {
     }
 }
 
-/// Server-sent events: `changed` whenever a runner or a repository changed, a comment as
-/// heartbeat. The stream ends when the session ends or Ruche stops.
+/// Server-sent events: `changed` whenever a runner or a repository changed, `output` when a
+/// runner only printed (the pages stay, the output panel follows), a comment as heartbeat. The stream ends when the session ends or Ruche stops.
 async fn events(State(state): State<Shared>, headers: HeaderMap) -> Response {
     let Some((session, _)) = current_session(&state, &headers) else {
         return unauthorized();
@@ -702,7 +767,7 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Response {
     }
     let keepalive = state.settings.sse_keepalive;
     let closing = state.closing.subscribe();
-    let seen = manager.version();
+    let seen = (manager.version(), manager.output_version());
     let stream = futures_util::stream::unfold(
         (state, manager, session, seen, closing, slot),
         move |(state, manager, session, seen, mut closing, slot)| async move {
@@ -716,7 +781,7 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Response {
                 }
             };
             let (now, from_auth) = tokio::select! {
-                v = manager.wait_version(seen, keepalive) => (v, false),
+                v = manager.wait_news(seen, keepalive) => (v, false),
                 _ = auth_change => (seen, true),
                 _ = closing.changed() => return None,
             };
@@ -727,8 +792,10 @@ async fn events(State(state): State<Shared>, headers: HeaderMap) -> Response {
             if !alive || manager.is_closing() {
                 return None;
             }
-            let event = if now != seen || from_auth {
+            let event = if now.0 != seen.0 || from_auth {
                 Event::default().event("changed").data("1")
+            } else if now.1 != seen.1 {
+                Event::default().event("output").data("1")
             } else {
                 Event::default().comment("keepalive")
             };
@@ -1111,10 +1178,7 @@ struct Return {
 
 /// GitHub sends the browser back after the App was created. The `state` made by this Ruche is the
 /// proof; no session cookie is needed (it is not sent on a cross-site return).
-async fn github_app_callback(
-    State(state): State<Shared>,
-    axum::extract::Query(q): axum::extract::Query<Return>,
-) -> Response {
+async fn github_app_callback(State(state): State<Shared>, Query(q): Query<Return>) -> Response {
     let Some(auth) = &state.auth else {
         return no_auth();
     };
@@ -1167,10 +1231,7 @@ async fn github_connect(
 }
 
 /// GitHub sends the browser back after the sign-in.
-async fn github_callback(
-    State(state): State<Shared>,
-    axum::extract::Query(q): axum::extract::Query<Return>,
-) -> Response {
+async fn github_callback(State(state): State<Shared>, Query(q): Query<Return>) -> Response {
     let Some(auth) = &state.auth else {
         return no_auth();
     };
@@ -1332,7 +1393,7 @@ async fn refresh_repos(
     if let Some(cache) = &state.repos {
         cache.refresh().await;
     }
-    Redirect::to("/").into_response()
+    Redirect::to("/repositories").into_response()
 }
 
 /// The effective configuration (secrets hidden) and a button to read it again.
