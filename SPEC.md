@@ -411,6 +411,9 @@ Rules:
   slot's `work` and `diag` directories as `_work` and `_diag`. What the runner writes at start (its
   registration) lands in memory and disappears with the job; the shared runner directory is never
   written. Only the slot's `home`, `tmp`, `work`, `diag` and the configured extra paths are writable.
+- A job holds no capability (`--cap-drop ALL`: `bwrap` started as user 0 would keep them all) and
+  runs as the user Ruche runs as. Behind `pasta`, which starts `bwrap` as user 0 of its own user
+  namespace, one more user namespace does that (`--unshare-user --uid <uid> --gid <gid>`).
 - `RUCHE_DATA_DIR` is never mounted as a whole: a job cannot see other slots, `state.json` or the lock.
 - The environment is built from scratch by Ruche (`env_clear` on the process it starts, not
   `--setenv` arguments, so that no value ever appears on a command line): `PATH`, `LANG`, `HOME` and

@@ -1,8 +1,8 @@
 # Docker, Compose and Coolify
 
 > **Little tested.** The development host has no Docker. The CI builds both images and starts them
-> (the program runs, `bwrap` and `pasta` are there) when what makes a release changes; it does not
-> run a job in them. `Dockerfile`, `docker-compose.yml` and
+> (the program runs, `bwrap` and `pasta` are there, a command sandboxed behind `pasta` is not root
+> and unpacks an archive) when what makes a release changes; it does not run a workflow job in them. `Dockerfile`, `docker-compose.yml` and
 > `docker-compose.local.yml` are written from the documented behaviour of Docker, of Coolify and of
 > `bubblewrap`. The maintainer has deployed them on Coolify, which led to several fixes, and reports
 > that a workflow then succeeded there. Not reported: the `-ci` image, the volumes after a redeploy,
@@ -74,7 +74,8 @@ compose file is for `x64`. Only x86-64 is supported: nothing was tried on anothe
 
 ## Build tools and a headless browser (optional)
 
-A job sees only what is in the image and has **no root**: `apt-get`, or
+A job runs as the image's own user, holds no capability, sees only what is in the image and has
+**no root**: `apt-get`, or
 `npx playwright install --with-deps`, cannot work inside it. `IMAGE_CI_TOOLS=true` puts into the
 image beforehand:
 
