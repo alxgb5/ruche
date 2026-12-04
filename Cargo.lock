@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "ruche"
-version = "0.1.0-rc.1"
+version = "0.1.0-dev"
 dependencies = [
  "aws-lc-rs",
  "axum",

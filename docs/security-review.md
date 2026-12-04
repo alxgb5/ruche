@@ -38,7 +38,7 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 | "Prepare CI" changes more than asked | only `runs-on` is rewritten and the result parsed again; writes only to a branch Ruche names; draft pull request; never merges; same CSRF protection | rewrite tests (an unsafe change is refused as a whole), branch tests, page tests | never run against the real GitHub; the optional rights let the App write workflow files |
 | "Prepare CI" sends outside contributors' code to your machine | warning on a public repository and an explicit box to accept it, checked again on the server | page tests | the choice stays yours: GitHub advises against self-hosted runners on public repositories |
 | The notice of a new release misleads | off unless an address is given; reads only, no credential, bounded answer; the link must use the protocol of that address; nothing is installed | release check tests | whoever controls that address chooses the version and link shown |
-| A release built or replaced by someone else | tags `v*` reserved by a repository rule; write access only in the job that waits for a reviewer; actions pinned by commit; provenance attestations; draft until published | release script self-test; the builds run on pull requests | **the publishing path has never run**; whatever acts in the maintainer's name (a token, a connected tool) has the maintainer's rights; attestations say where a file was built, not that its source is safe |
+| A release built or replaced by someone else | tags `v*` reserved by a repository rule; write access only in the job that waits for a reviewer; actions pinned by commit; provenance attestations; draft until published | release script self-test; the builds run on pull requests | published once, for the candidate `0.1.0-rc.1`; **never for a stable release** (moving the `X.Y` tags has not run), and `gh attestation verify` has not been tried; the maintainer can bypass the review; whatever acts in the maintainer's name (a token, a connected tool) has the maintainer's rights; attestations say where a file was built, not that its source is safe |
 
 ## Code and dependencies
 
@@ -52,7 +52,7 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 - Dependencies are audited by the `dependency audit` job of the CI (every pull request and weekly).
 - **Not done**: a fuzzing run of the archive and HTTP parsers.
 
-## Open items before a release
+## Open items before a stable release
 
 1. The independent review of the rows added since the first review (settings page, first runner
    installation, DNS forwarding, the Compose security options, "Prepare CI", release notice, release
@@ -61,6 +61,3 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 3. A proven Docker and Coolify deployment (`docs/docker.md` says what was not reported).
 4. A green dependency audit on `main` before the release. The archive and HTTP parsers have not
    been fuzzed.
-5. **For the maintainer, before any `v*` tag**: create the `release` environment with a required
-   reviewer (`docs/releasing.md`). It does not exist yet. That the release workflow can read its
-   rules with `actions: read` is not proven either: only a first tag will show it.

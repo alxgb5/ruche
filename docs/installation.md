@@ -1,8 +1,8 @@
 # Installation
 
 > **Pre-release.** No stable version is published yet: build Ruche from source, or try a release
-> candidate. The instructions for a release archive describe what the release workflow produces; they
-> have not been tried by a user yet.
+> candidate. Of the instructions for a release archive, the checksum step has been tried on a
+> candidate; `gh attestation verify` has not, and no user has installed from an archive yet.
 
 This page takes a Linux host from nothing to a first runner online. For a container, read
 [Docker, Compose and Coolify](docker.md) instead (little tested).
@@ -29,7 +29,7 @@ git clone https://github.com/alxgb5/ruche && cd ruche
 cargo build --release --locked     # the binary is target/release/ruche
 ```
 
-### From a release (once one is published)
+### From a release
 
 Download `ruche-X.Y.Z-x86_64-unknown-linux-musl.tar.gz` (a static binary) and `SHA256SUMS` from the
 releases page, then check them before you run anything:

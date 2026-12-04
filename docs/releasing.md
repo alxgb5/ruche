@@ -40,8 +40,10 @@ pulled without signing in.
    with a public package they can be pulled from then on, before the release itself is published.
 4. Read the draft and its files, then publish it. Publishing moves `X.Y` and `X.Y-ci` (not for a
    release candidate).
-5. In a pull request: set the version of `Cargo.toml` to the next one with `-dev` (`0.1.1-dev`), so
-   that `main` is never mistaken for a released version.
+5. In a pull request: set the version of `Cargo.toml` to the next one with `-dev`, so that `main`
+   is never mistaken for a released version: `0.1.1-dev` after `0.1.0`, and still `0.1.0-dev` after a
+   candidate `0.1.0-rc.N`. A `-dev` version is only a mark and is never tagged (Semantic Versioning
+   sorts it before the candidates).
 
 If the workflow fails after the tag, fix the cause in a new pull request and release the next patch or
 candidate number: a pushed tag is not moved.
