@@ -782,13 +782,6 @@ async fn a_release_answer_over_the_limit_is_refused() {
 }
 
 #[test]
-fn the_scheme_of_an_address_is_read() {
-    assert_eq!(scheme_of("https://a.example.test/x"), "https");
-    assert_eq!(scheme_of("http://a"), "http");
-    assert_eq!(scheme_of("nonsense"), "");
-}
-
-#[test]
 fn leftovers_are_removed_only_when_the_runner_directory_is_there() {
     let t = TempDir::new();
     let dir = t.dir("home/runner");
@@ -1085,4 +1078,29 @@ async fn a_new_runner_that_does_not_start_is_not_installed() {
     .await;
     fs::remove_dir_all(&s.runner).unwrap();
     first_install_fails(&s, "does not start").await;
+}
+
+#[tokio::test]
+async fn a_redirect_to_another_protocol_is_not_followed() {
+    // Nothing listens at the target: had the hop been tried, the error would be a failed connection.
+    const ELSEWHERE: &str = "https://127.0.0.1:1/moved";
+    for from in ["/release", "/archive"] {
+        let mut s = empty_scene().await;
+        let server = MockServer::start_with_url(move |base| {
+            move |r: &crate::testutil::Recorded| {
+                if r.request_line.starts_with(&format!("GET {from} ")) {
+                    MockResponse::bytes(302, Vec::new()).header("location", ELSEWHERE)
+                } else {
+                    let archive = format!("{base}/archive");
+                    MockResponse::json(200, &release_at(archive).to_string())
+                }
+            }
+        })
+        .await;
+        s.updater.settings.releases_api_url = format!("{}/release", server.url());
+        // The client is built for the address it was given.
+        let u = Updater::new(s.updater.settings.clone(), "ruche-test/0").unwrap();
+        s.updater = u;
+        first_install_fails(&s, "redirected to another protocol").await;
+    }
 }

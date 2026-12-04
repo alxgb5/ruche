@@ -1,6 +1,7 @@
 //! Whether a newer release of Ruche itself is published. It only reads: nothing is downloaded or
 //! installed, no credential is sent, and the check is off unless an address is given.
 
+use crate::redirect::{self, same_protocol};
 use crate::{log_info, log_warn};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,7 +9,6 @@ use std::time::Duration;
 
 /// Largest answer read: a release with its notes is a few kilobytes.
 const MAX_ANSWER: usize = 1024 * 1024;
-const MAX_REDIRECTS: usize = 5;
 
 pub struct Settings {
     /// The address that answers with the latest release.
@@ -71,21 +71,6 @@ fn parse(text: &str) -> Option<Version> {
 
 fn scheme(url: &str) -> Option<&str> {
     url.split_once("://").map(|(s, _)| s)
-}
-
-/// Follows a few redirects, and none that leaves the protocol of the address asked: such a hop is
-/// refused before anything is sent to it.
-fn same_protocol(url: &str) -> reqwest::redirect::Policy {
-    let wanted = scheme(url).unwrap_or_default().to_ascii_lowercase();
-    reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.url().scheme() != wanted {
-            attempt.error("redirected to another protocol")
-        } else if attempt.previous().len() > MAX_REDIRECTS {
-            attempt.error("too many redirects")
-        } else {
-            attempt.follow()
-        }
-    })
 }
 
 pub struct Watch {
@@ -162,7 +147,7 @@ impl Watch {
         // The address is not repeated in an error: it may carry something private.
         let unreachable = |e: reqwest::Error| {
             if e.is_redirect() {
-                "redirected to another protocol, or too many times".to_string()
+                redirect::REFUSED.to_string()
             } else {
                 e.without_url().to_string()
             }

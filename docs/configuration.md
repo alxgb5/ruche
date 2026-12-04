@@ -134,7 +134,7 @@ Optional: true enables the runner updater. Unset means off.
 
 ### `RUCHE_RUNNER_RELEASES_API_URL`
 
-Required when auto update is on: address of the latest official runner release.
+Required when auto update is on: address of the latest official runner release. https only (http for a loopback address): the program to run and its hash come from there.
 
 ### `RUCHE_RUNNER_ASSET_PATTERN`
 
@@ -393,7 +393,7 @@ Required when the UI is on: lines of runner output kept in memory.
 
 ### `RUCHE_RELEASES_API_URL`
 
-Optional: where to look for a newer release of Ruche, an address that answers like GitHub's "latest release" (`https://api.github.com/repos/<owner>/<repository>/releases/latest`). Unset or off: no check. Read only, no credential is sent, nothing is installed. Used with the web page only.
+Optional: where to look for a newer release of Ruche, an address that answers like GitHub's "latest release" (`https://api.github.com/repos/<owner>/<repository>/releases/latest`). Unset or off: no check. Read only, no credential is sent, nothing is installed. Used with the web page only. https only (http for a loopback address).
 
 ### `RUCHE_UPDATE_CHECK_INTERVAL_SECS`
 

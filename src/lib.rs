@@ -12,6 +12,7 @@ pub mod onboarding;
 pub mod prefs;
 pub mod proc;
 pub mod procfs;
+pub mod redirect;
 pub mod reload;
 pub mod repos;
 pub mod runners;
