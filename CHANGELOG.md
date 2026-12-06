@@ -19,7 +19,11 @@ No stable version has been released yet. This is what the first one, 0.1.0, will
 - A `bubblewrap` sandbox for each runner and its jobs, with an optional private network (`pasta`).
 - Limits (niceness, I/O priority, CPU cores, job time), a memory guard, restart with backoff, clean
   shutdown, one instance per data directory, reload on `SIGHUP`.
-- A web interface: repositories, live states, runner output, settings, first setup, light and dark.
+- A web interface with a sidebar, usable on a phone: an overview (running jobs, connected
+  repositories, summary of the runners), the jobs with the output of a runner beside them (find,
+  follow, full screen), the other repositories with search, settings, first setup. Dark by default,
+  with other themes.
+- Optional list of recent jobs (`RUCHE_UI_RECENT_JOBS`), kept in memory only.
 - GitHub connection through an App created from the interface, or a fine-grained token.
 - "Prepare CI": which jobs of a repository could move to your runners, and an optional draft pull
   request that changes `runs-on` only.

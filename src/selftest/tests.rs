@@ -40,6 +40,7 @@ fn settings(t: &TempDir, runner_script: &str, bwrap: PathBuf, check: &[&str]) ->
         backoff_max: Duration::from_secs(2),
         http_timeout: Duration::from_secs(1),
         log_lines: 0,
+        recent_jobs: 0,
         limits: proc::Limits::default(),
         worker_name: None,
         proc_dir: None,

@@ -90,6 +90,7 @@ services:
       RUCHE_UI_SSE_KEEPALIVE_SECS: "15"
       RUCHE_UI_SSE_MAX_STREAMS: "8"
       RUCHE_LOG_BUFFER_LINES: "200"
+      RUCHE_UI_RECENT_JOBS: "50"
       # --- Say on the page when a newer Ruche is published (nothing is installed). Set the variable of
       # the platform to off to turn it off.
       RUCHE_RELEASES_API_URL: ${RUCHE_RELEASES_API_URL:-https://api.github.com/repos/alxgb5/ruche/releases/latest}

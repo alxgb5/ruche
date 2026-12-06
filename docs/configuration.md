@@ -391,6 +391,10 @@ Required when the UI is on: live update streams open at the same time (one per o
 
 Required when the UI is on: lines of runner output kept in memory.
 
+### `RUCHE_UI_RECENT_JOBS`
+
+Optional: finished jobs listed in the recent activity (repository, job name, result, duration, as the runner printed them). Kept in memory only: the list starts empty at each start. Unset: no list.
+
 ### `RUCHE_RELEASES_API_URL`
 
 Optional: where to look for a newer release of Ruche, an address that answers like GitHub's "latest release" (`https://api.github.com/repos/<owner>/<repository>/releases/latest`). Unset or off: no check. Read only, no credential is sent, nothing is installed. Used with the web page only. https only (http for a loopback address).

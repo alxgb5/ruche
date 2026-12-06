@@ -51,6 +51,9 @@ anyone else's account.
 7. Press **Choose the repositories the App can reach** and install the App on the repositories you
    want (choose "Only select repositories"). The repository list in Ruche shows exactly those.
 
+Once connected, the dashboard keeps one line about GitHub; *Disconnect GitHub* and *Forget this App*
+are in the settings screen (*Manage*).
+
 The App is yours: GitHub's settings page for it lets you rename, transfer or delete it. *Disconnect*
 (and *Forget this App*) drop the tokens in Ruche and ask GitHub to revoke the access token (the App
 authenticates itself with its client secret). That request is best effort: if GitHub cannot be reached
@@ -99,7 +102,7 @@ No second App is needed.
    **Contents**, **Pull requests** and **Workflows** to Read and write. Save changes.
 3. Each account where the App is installed must **approve** the new permissions (GitHub asks it by
    e-mail and in the installation's settings). Until then the old ones stay, and Ruche keeps working.
-4. Open "Prepare CI" again. If GitHub still refuses, press *Disconnect* then *Connect GitHub*.
+4. Open "Prepare CI" again. If GitHub still refuses, press *Disconnect GitHub* in the settings, then *Connect GitHub* on the dashboard.
 
 In token mode Ruche only shows the changes, without a link to edit.
 

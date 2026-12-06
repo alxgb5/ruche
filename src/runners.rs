@@ -76,6 +76,8 @@ pub struct Settings {
     pub http_timeout: Duration,
     /// Lines of runner output kept per slot.
     pub log_lines: usize,
+    /// Finished jobs remembered for the recent activity (0: none).
+    pub recent_jobs: usize,
     /// Limits given to every runner (and, by inheritance, to its jobs).
     pub limits: proc::Limits,
     /// Exact process name of the job process, for the memory guard.
@@ -157,6 +159,7 @@ impl Settings {
                 config.core.shutdown_grace,
             )?,
             log_lines: config.ui.as_ref().map_or(0, |u| u.log_buffer_lines),
+            recent_jobs: config.ui.as_ref().and_then(|u| u.recent_jobs).unwrap_or(0),
             limits: proc::Limits {
                 nice: config.limits.nice,
                 io: config.limits.io_priority,
@@ -227,6 +230,10 @@ struct Slot {
     since: Instant,
     ever_idle: bool,
     pid: Option<u32>,
+    /// Name of the job being run, as the runner printed it.
+    job: Option<String>,
+    /// When the job started, until its end is recorded.
+    job_started: Option<Instant>,
     stop: Arc<Notify>,
     log: VecDeque<String>,
 }
@@ -258,6 +265,54 @@ struct Inner {
     state: State,
     slots: HashMap<String, Slot>,
     runtime: HashMap<String, RepoRuntime>,
+    /// Finished jobs, newest first. In memory only.
+    recent: VecDeque<Finished>,
+}
+
+struct Finished {
+    slot: String,
+    repo: String,
+    job: String,
+    result: Option<String>,
+    took: Duration,
+    at: Instant,
+}
+
+/// A job seen to its end, as the UI shows it.
+#[derive(Clone, Debug)]
+pub struct RecentJob {
+    pub slot: String,
+    pub repo: String,
+    pub job: String,
+    /// The word the runner printed (`Succeeded`, `Failed`, ...); `None` when it printed none.
+    pub result: Option<String>,
+    pub took: Duration,
+    pub ago: Duration,
+}
+
+impl Inner {
+    /// Records the end of the job of a slot, if it has one. True when something was recorded.
+    fn close_job(&mut self, id: &str, result: Option<&str>, keep: usize) -> bool {
+        let Some(slot) = self.slots.get_mut(id) else {
+            return false;
+        };
+        let Some(started) = slot.job_started.take() else {
+            return false;
+        };
+        if keep == 0 {
+            return false;
+        }
+        self.recent.push_front(Finished {
+            slot: id.to_string(),
+            repo: slot.record.repo.clone(),
+            job: slot.job.clone().unwrap_or_default(),
+            result: result.map(str::to_string),
+            took: started.elapsed(),
+            at: Instant::now(),
+        });
+        self.recent.truncate(keep);
+        true
+    }
 }
 
 /// A slot as the UI shows it.
@@ -267,6 +322,8 @@ pub struct SlotView {
     pub phase: Phase,
     pub age: Duration,
     pub pid: Option<u32>,
+    /// The running job, when the phase is `Busy`.
+    pub job: Option<String>,
 }
 
 /// Why a restart was refused.
@@ -308,6 +365,7 @@ pub struct PersistentView {
     /// `None` while it is not running (waiting to be started again).
     pub phase: Option<Phase>,
     pub age: Duration,
+    pub job: Option<String>,
     pub error: Option<String>,
     pub retry_in: Option<Duration>,
 }
@@ -392,6 +450,8 @@ pub struct Manager {
     changed: Notify,
     /// Counts the changes, so a stream cannot miss one between two waits.
     version: AtomicU64,
+    /// Lines of output received: the panels that show them follow this one, not the pages.
+    output: AtomicU64,
     closing: AtomicBool,
     /// The runner program is being replaced: nothing new is started meanwhile.
     held: AtomicBool,
@@ -481,10 +541,12 @@ impl Manager {
                 state,
                 slots: HashMap::new(),
                 runtime: HashMap::new(),
+                recent: VecDeque::new(),
             }),
             wake: Notify::new(),
             changed: Notify::new(),
             version: AtomicU64::new(0),
+            output: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             held: AtomicBool::new(false),
             update: Mutex::new(None),
@@ -971,6 +1033,7 @@ impl Manager {
         Some(PersistentView {
             phase: slot.map(|s| s.phase),
             age: slot.map(|s| s.since.elapsed()).unwrap_or_default(),
+            job: slot.and_then(|s| s.job.clone()),
             error: rt.and_then(|r| r.last_error.clone()),
             retry_in: rt
                 .and_then(|r| r.blocked_until)
@@ -1028,6 +1091,8 @@ impl Manager {
                     started: Instant::now(),
                     since: Instant::now(),
                     ever_idle: false,
+                    job: None,
+                    job_started: None,
                     pid: None,
                     stop: stop.clone(),
                     log: VecDeque::new(),
@@ -1047,6 +1112,7 @@ impl Manager {
     fn finish_persistent(&self, note: Option<String>) {
         let (ran, stopping) = {
             let mut inner = lock(&self.inner);
+            inner.close_job(PERSISTENT_ID, None, self.cfg().recent_jobs);
             match inner.slots.remove(PERSISTENT_ID) {
                 Some(slot) => (slot.started.elapsed(), slot.phase == Phase::Stopping),
                 None => return,
@@ -1071,6 +1137,33 @@ impl Manager {
         self.wake.notify_one();
     }
 
+    /// Finished jobs, newest first; `None` when none are kept.
+    pub fn recent_jobs(&self) -> Option<Vec<RecentJob>> {
+        if self.cfg().recent_jobs == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        Some(
+            lock(&self.inner)
+                .recent
+                .iter()
+                .map(|f| RecentJob {
+                    slot: f.slot.clone(),
+                    repo: f.repo.clone(),
+                    job: f.job.clone(),
+                    result: f.result.clone(),
+                    took: f.took,
+                    ago: now.duration_since(f.at),
+                })
+                .collect(),
+        )
+    }
+
+    /// Most jobs run at the same time.
+    pub fn max_jobs(&self) -> u32 {
+        self.cfg().max_jobs
+    }
+
     /// Connected repositories with their slots, for the UI.
     pub fn overview(&self) -> Vec<RepoView> {
         let inner = lock(&self.inner);
@@ -1089,6 +1182,7 @@ impl Manager {
                         phase: s.phase,
                         age: now.duration_since(s.since),
                         pid: s.pid,
+                        job: s.job.clone(),
                     })
                     .collect();
                 slots.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1192,18 +1286,28 @@ impl Manager {
         self.version.load(Ordering::SeqCst)
     }
 
-    /// Waits until the version differs from `seen` or `limit` passes; returns the version then.
-    pub async fn wait_version(&self, seen: u64, limit: Duration) -> u64 {
+    /// A runner printed a line that changed no state.
+    fn wrote(&self) {
+        self.output.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// How many such lines so far.
+    pub fn output_version(&self) -> u64 {
+        self.output.load(Ordering::SeqCst)
+    }
+
+    /// Waits until the version or the output version differs from what was `seen` or `limit`
+    /// passes; returns both then.
+    pub async fn wait_news(&self, seen: (u64, u64), limit: Duration) -> (u64, u64) {
         let notified = self.changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         // Checked after the registration: a change in between is not lost.
-        let now = self.version();
-        if now != seen {
-            return now;
+        if (self.version(), self.output_version()) == seen {
+            let _ = tokio::time::timeout(limit, notified).await;
         }
-        let _ = tokio::time::timeout(limit, notified).await;
-        self.version()
+        (self.version(), self.output_version())
     }
 
     /// True while Ruche is stopping.
@@ -1262,6 +1366,20 @@ impl Manager {
 
     pub fn is_connected(&self, repo: &str) -> bool {
         lock(&self.inner).state.repos.iter().any(|r| r == repo)
+    }
+
+    /// A slot and the repository it works for.
+    pub fn slot_view(&self, id: &str) -> Option<(String, SlotView)> {
+        lock(&self.inner).slots.get(id).map(|s| {
+            let view = SlotView {
+                id: id.to_string(),
+                phase: s.phase,
+                age: s.since.elapsed(),
+                pid: s.pid,
+                job: s.job.clone(),
+            };
+            (s.record.repo.clone(), view)
+        })
     }
 
     /// Last lines of a slot's output, `None` when there is no such slot.
@@ -1382,6 +1500,8 @@ impl Manager {
                     started: Instant::now(),
                     since: Instant::now(),
                     ever_idle: false,
+                    job: None,
+                    job_started: None,
                     pid: None,
                     stop: stop.clone(),
                     log: VecDeque::new(),
@@ -1559,10 +1679,23 @@ impl Manager {
             slot.log.push_back(line.clone());
         }
         let repo = slot.record.repo.clone();
+        let before = (slot.phase, slot.job.clone());
+        let keep = self.cfg().recent_jobs;
+        let mut closed = false;
+        if let Some((_, result)) = line.split_once(LINE_DONE) {
+            closed = inner.close_job(id, Some(result.trim()), keep);
+        } else if line.contains(LINE_LISTENING) || line.contains(LINE_RUNNING) {
+            // A job that never said how it ended.
+            closed = inner.close_job(id, None, keep);
+        }
+        let Some(slot) = inner.slots.get_mut(id) else {
+            return;
+        };
         if line.contains(LINE_LISTENING) && slot.phase == Phase::Starting {
             slot.phase = Phase::Idle;
             slot.since = Instant::now();
             slot.ever_idle = true;
+            slot.job = None;
             let rt = inner.runtime.entry(repo).or_default();
             rt.failures = 0;
             rt.blocked_until = None;
@@ -1574,12 +1707,26 @@ impl Manager {
             // The runner of `persistent` mode does not end after a job: it is ready for the next.
             slot.phase = Phase::Idle;
             slot.since = Instant::now();
-        } else if line.contains(LINE_RUNNING) && slot.phase != Phase::Stopping {
+            slot.job = None;
+        } else if let Some((_, job)) = line.split_once(LINE_RUNNING)
+            && slot.phase != Phase::Stopping
+        {
             slot.phase = Phase::Busy;
+            slot.job = Some(job.trim().to_string()).filter(|j| !j.is_empty());
+            slot.job_started = Some(Instant::now());
             slot.since = Instant::now();
         }
+        let changed = closed
+            || inner
+                .slots
+                .get(id)
+                .is_some_and(|s| (s.phase, s.job.clone()) != before);
         drop(inner);
-        self.touch();
+        if changed {
+            self.touch();
+        } else {
+            self.wrote();
+        }
     }
 
     /// Ends a slot: the runner is deleted on GitHub, the directories wiped, the record removed.
@@ -1608,6 +1755,7 @@ impl Manager {
         let mut failure = None;
         {
             let mut inner = lock(&self.inner);
+            inner.close_job(id, None, self.cfg().recent_jobs);
             inner.slots.remove(id);
             inner.state.slots.retain(|s| s.id != id);
             if !deleted {
