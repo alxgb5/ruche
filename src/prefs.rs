@@ -65,14 +65,14 @@ pub const FIELDS: &[Field] = &[
         var: vars::IDLE_RUNNERS,
         group: GROUP_RUNNERS,
         label: "Runners kept waiting",
-        help: "How many idle runners each repository keeps.",
+        help: "How many idle runners each repository keeps while slots are free; a queued job of another repository can take one back.",
         kind: Kind::Text,
     },
     Field {
         var: vars::MAX_CONCURRENT_JOBS,
         group: GROUP_RUNNERS,
         label: "Jobs at the same time",
-        help: "The most jobs running together on this machine.",
+        help: "The most jobs running together on this machine, or unlimited (then set the memory guard).",
         kind: Kind::Text,
     },
     Field {
@@ -121,7 +121,7 @@ pub const FIELDS: &[Field] = &[
         var: vars::RAM_LOW_MB,
         group: GROUP_LIMITS,
         label: "Pause jobs under (MB free)",
-        help: "Set with the next one. Needs RUCHE_PROC_DIR and RUCHE_WATCHDOG_INTERVAL_SECS in the environment.",
+        help: "Set with the next one. Under it jobs are paused and no new runner starts. Needs RUCHE_PROC_DIR and RUCHE_WATCHDOG_INTERVAL_SECS in the environment.",
         kind: Kind::Text,
     },
     Field {

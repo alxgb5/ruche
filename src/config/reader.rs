@@ -107,6 +107,24 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// A number of at least 1, or the word `word`, which stands for `then`.
+    pub fn count_or(&mut self, name: &str, need: Need, word: &str, then: u64) -> Option<u64> {
+        let Some(v) = self.raw(name) else {
+            self.missing(name, need);
+            return None;
+        };
+        if v == word {
+            return Some(then);
+        }
+        match v.parse::<u64>() {
+            Ok(n) if n >= 1 => Some(n),
+            _ => {
+                self.error(name, format!("must be a number of at least 1, or {word}"));
+                None
+            }
+        }
+    }
+
     pub fn uint(&mut self, name: &str, need: Need, min: u64) -> Option<u64> {
         let Some(v) = self.raw(name) else {
             self.missing(name, need);

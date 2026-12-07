@@ -211,7 +211,7 @@ Required in jit mode: seconds between two looks at GitHub for the state of the r
 
 ### `RUCHE_IDLE_RUNNERS`
 
-Required in jit mode: idle runners kept per repository (0 allowed; use at least 1 to see a runner online before any job).
+Required in jit mode: idle runners kept per repository (0 allowed; use at least 1 to see a runner online before any job). They only use slots that are free: a queued job of another repository takes the slot of one.
 
 Example:
 
@@ -221,7 +221,7 @@ RUCHE_IDLE_RUNNERS=1
 
 ### `RUCHE_MAX_CONCURRENT_JOBS`
 
-Required in jit mode: jobs running at the same time.
+Required in jit mode: jobs running at the same time, all repositories together. A number of at least 1, or unlimited: no cap, every queued job gets a runner. With unlimited, set the memory guard (`RUCHE_RAM_LOW_MB`); jobs can still run the machine out of memory.
 
 ## Sandbox
 
@@ -321,7 +321,7 @@ Optional: kill a slot whose job runs longer than this.
 
 ### `RUCHE_RAM_LOW_MB`, `RUCHE_RAM_HIGH_MB`
 
-Optional, set both or none: pause jobs when available RAM (MB) falls under LOW, resume above HIGH.
+Optional, set both or none: pause jobs when available RAM (MB) falls under LOW, resume above HIGH. While it is under LOW, no new runner starts either.
 
 ### `RUCHE_PROC_DIR`
 

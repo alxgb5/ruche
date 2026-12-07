@@ -240,6 +240,7 @@ ul.plain li:last-child { border-bottom: 0; }
 .cardhead h3 { flex: 1 1 auto; }
 .state { margin: 0.25rem 0 0.5rem; color: var(--fg-muted); }
 .card.busy .state { color: var(--fg); font-weight: 600; }
+.why { margin: 0 0 0.5rem; padding: 0.4rem 0.6rem; border: 1px solid var(--warn-border); border-radius: var(--radius); background: var(--warn-bg); overflow-wrap: anywhere; }
 .last { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.5rem; margin-top: 0; }
 .cardfoot { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; margin-top: auto; padding-top: 0.75rem; }
 .cardfoot form { margin: 0 0 0 auto; }

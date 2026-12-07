@@ -6,6 +6,9 @@
 #                           service (the generated SERVICE_URL variable); elsewhere set it yourself.
 #   IMAGE_CI_TOOLS          true: a bigger image with build tools and browser libraries for the jobs.
 #   RUCHE_SANDBOX_NET       pasta (default: jobs get a network of their own) or host (see docs/docker.md).
+#   RUCHE_IDLE_RUNNERS      runners kept waiting for each connected repository.
+#   RUCHE_MAX_CONCURRENT_JOBS  unlimited (default) or the most jobs running together.
+#   RUCHE_RAM_LOW_MB, RUCHE_RAM_HIGH_MB, RUCHE_PAUSE_MAX_SECS  the memory guard (see docs/docker.md).
 #   RUCHE_RELEASES_API_URL  off: do not look for newer releases of Ruche.
 #   RUCHE_UI_TRUSTED_PROXY  the address of the reverse proxy in front, so that the login throttle sees
 #                           the real client (empty: every client looks like the proxy, and Ruche says so
@@ -61,11 +64,17 @@ services:
       RUCHE_GITHUB_REPO_LIST_TTL_SECS: "300"
       RUCHE_GITHUB_RUNNER_GROUP_ID: "1"
       RUCHE_POLL_INTERVAL_SECS: "20"
-      RUCHE_IDLE_RUNNERS: "1"
-      RUCHE_MAX_CONCURRENT_JOBS: "2"
-      # --- Memory guard: where the container shows its memory and how often it is read. The two
-      # thresholds themselves (pause jobs under, resume above) are set on the settings page; until then
-      # the guard is off.
+      # --- Load: runners kept waiting for each connected repository, and jobs running together on this
+      # machine (a number, or unlimited: every queued job gets a runner). With unlimited, the memory
+      # guard below is the only protection, and it cannot rule out running out of memory: read "Load and
+      # memory" in docs/docker.md.
+      RUCHE_IDLE_RUNNERS: ${RUCHE_IDLE_RUNNERS:-1}
+      RUCHE_MAX_CONCURRENT_JOBS: ${RUCHE_MAX_CONCURRENT_JOBS:-unlimited}
+      # --- Memory guard, in MB of free memory of the HOST: under the first value the jobs are paused and
+      # no new runner starts, above the second they go on. A pause ends anyway after the third (seconds).
+      RUCHE_RAM_LOW_MB: ${RUCHE_RAM_LOW_MB:-1024}
+      RUCHE_RAM_HIGH_MB: ${RUCHE_RAM_HIGH_MB:-1536}
+      RUCHE_PAUSE_MAX_SECS: ${RUCHE_PAUSE_MAX_SECS:-600}
       RUCHE_PROC_DIR: /proc
       RUCHE_WATCHDOG_INTERVAL_SECS: "5"
       # --- Sandbox (bubblewrap) and the network of the jobs

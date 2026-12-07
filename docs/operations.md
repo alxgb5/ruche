@@ -103,6 +103,12 @@ Either way, if the check fails, no runner is started and Ruche says whether the 
   it at the high value. It never pauses a process that is not below a runner of this Ruche, and never
   the runner's own listener (it must keep its session). `RUCHE_PAUSE_MAX_SECS` ends a pause that lasts
   too long; the guard then stays quiet until the memory has recovered once.
+  In `jit` mode no new runner starts while the memory is under the low value (or the jobs are paused).
+- `RUCHE_MAX_CONCURRENT_JOBS` is shared by all the connected repositories. Queued jobs are served
+  first; idle runners only use free slots, and a queued job takes the slot of an idle runner of
+  another repository (a runner with a job is never stopped for that). With `unlimited` every queued
+  job gets a runner: the memory guard is then the only protection, and it cannot rule out running out
+  of memory (a paused job keeps what it holds, and a job takes its memory after its runner started).
 - `RUCHE_JOB_MAX_SECS` stops a job that runs too long (checked every `RUCHE_POLL_INTERVAL_SECS`).
 
 ## Supervising a runner prepared by hand (`RUCHE_MODE=persistent`)

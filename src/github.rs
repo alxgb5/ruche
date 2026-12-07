@@ -593,8 +593,29 @@ impl Client {
     }
 
     /// Number of queued jobs of the repository that this runner set can take: every label the job
-    /// asks for is one of `labels` (compared without case).
-    pub async fn queued_jobs(&self, repo: &str, labels: &[String]) -> Result<u32, Error> {
+    /// asks for is one of `labels` (compared without case). A job can also wait inside a run that
+    /// GitHub already calls `in_progress` (an earlier job of it is done or runs): with `deep`,
+    /// those runs are read too when no queued run holds a job for us.
+    pub async fn queued_jobs(
+        &self,
+        repo: &str,
+        labels: &[String],
+        deep: bool,
+    ) -> Result<u32, Error> {
+        let count = self.queued_jobs_of(repo, "queued", labels).await?;
+        if count > 0 || !deep {
+            return Ok(count);
+        }
+        self.queued_jobs_of(repo, "in_progress", labels).await
+    }
+
+    /// The queued jobs of ours among the runs of one status.
+    async fn queued_jobs_of(
+        &self,
+        repo: &str,
+        run_status: &str,
+        labels: &[String],
+    ) -> Result<u32, Error> {
         #[derive(Deserialize)]
         struct Runs {
             workflow_runs: Vec<Run>,
@@ -615,7 +636,7 @@ impl Client {
         }
         let url = self.repo_url(
             repo,
-            &format!("actions/runs?status=queued&per_page={PAGE_SIZE}"),
+            &format!("actions/runs?status={run_status}&per_page={PAGE_SIZE}"),
         )?;
         let (status, _, bytes) = self.call(self.http.get(url)).await?;
         if status != StatusCode::OK {
