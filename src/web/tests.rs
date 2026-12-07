@@ -888,7 +888,7 @@ mod runner_routes {
         let server = MockServer::start(|r| {
             if r.request_line.starts_with("GET /user/repos") {
                 MockResponse::json(200, REPOS)
-            } else if r.request_line.contains("/actions/runs?status=queued") {
+            } else if r.request_line.contains("/actions/runs?status=") {
                 MockResponse::json(200, r#"{"workflow_runs":[]}"#)
             } else if r.request_line.contains("/actions/runners") {
                 MockResponse::json(200, r#"{"runners":[]}"#)
@@ -1044,12 +1044,22 @@ mod runner_routes {
     }
 
     fn live_of(runners: &[RepoView]) -> String {
+        live_with(runners, Some(4), None)
+    }
+
+    fn live_with(
+        runners: &[RepoView],
+        max_jobs: Option<u32>,
+        memory_hold: Option<(u64, u64)>,
+    ) -> String {
         pages::overview(&pages::Live {
             csrf: "c",
             mode: Mode::Jit,
             web_url: None,
             recent: None,
-            max_jobs: Some(4),
+            max_jobs,
+            idle_runners: 1,
+            memory_hold,
             repos: None,
             runners: Some(runners),
             persistent: None,
@@ -1078,6 +1088,8 @@ mod runner_routes {
             slots,
             error: error.map(str::to_string),
             retry_in: None,
+            queued: 0,
+            queue_error: None,
         };
         let html = live_of(&[
             repo("o/a-idle", vec![slot("1", Phase::Idle, None)], None),
@@ -1096,6 +1108,68 @@ mod runner_routes {
         assert!(running.contains("data-age=\"65\">1 min<"), "{running}");
         let card = |name: &str| at(&format!("data-connected=\"{name}\""));
         assert!(card("o/c-works") < card("o/b-broken") && card("o/b-broken") < card("o/a-idle"));
+    }
+
+    #[test]
+    fn a_repository_without_a_runner_says_why() {
+        let slot = |phase| SlotView {
+            id: "1".to_string(),
+            phase,
+            age: Duration::ZERO,
+            pid: None,
+            job: None,
+        };
+        let repo = |name: &str, slots, queued| RepoView {
+            name: name.to_string(),
+            slots,
+            error: None,
+            retry_in: None,
+            queued,
+            queue_error: None,
+        };
+        let full = [
+            repo("o/a", vec![slot(Phase::Busy)], 0),
+            repo("o/b", vec![], 2),
+        ];
+        let html = live_with(&full, Some(1), None);
+        assert!(
+            html.contains("2 jobs wait. All runner slots are taken (1 of 1, 1 running a job). A runner starts when a job ends."),
+            "{html}"
+        );
+        assert!(html.contains(">1 of 1<"), "{html}");
+        // Nothing waits, but nothing is idle either: no slot can be handed over.
+        let busy = [
+            repo("o/a", vec![slot(Phase::Busy)], 0),
+            repo("o/b", vec![], 0),
+        ];
+        let html = live_with(&busy, Some(1), None);
+        assert!(
+            html.contains("(1 of 1, 1 running a job). A runner starts when a job ends."),
+            "{html}"
+        );
+        let idle = [
+            repo("o/a", vec![slot(Phase::Idle)], 0),
+            repo("o/b", vec![], 0),
+        ];
+        let html = live_with(&idle, Some(1), None);
+        assert!(
+            html.contains("A queued job of this repository takes the slot of an idle runner."),
+            "{html}"
+        );
+        let html = live_with(&full, None, Some((500, 1000)));
+        assert!(
+            html.contains("2 jobs wait. No new runner: 500 MB of memory available, under the 1000 MB of the memory guard."),
+            "{html}"
+        );
+        assert!(html.contains("1 (no limit)"), "{html}");
+        let mut unread = repo("o/c", vec![], 0);
+        unread.queue_error = Some("<refused>".to_string());
+        let html = live_with(&[unread], None, None);
+        assert!(
+            html.contains("Ruche cannot read the job queue of this repository"),
+            "{html}"
+        );
+        assert!(!html.contains("<refused>"), "{html}");
     }
 
     #[tokio::test]
@@ -1425,12 +1499,16 @@ mod runner_routes {
             web_url: Some("https://github.example/"),
             recent: Some(&recent),
             max_jobs: Some(4),
+            idle_runners: 1,
+            memory_hold: None,
             repos: None,
             runners: Some(&[RepoView {
                 name: "o/r".to_string(),
                 slots: vec![],
                 error: None,
                 retry_in: None,
+                queued: 0,
+                queue_error: None,
             }]),
             persistent: None,
             watch: None,
@@ -2225,6 +2303,8 @@ mod github_routes {
                 web_url: None,
                 recent: None,
                 max_jobs: None,
+                idle_runners: 1,
+                memory_hold: None,
                 repos: None,
                 runners: None,
                 persistent: None,

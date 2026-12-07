@@ -17,6 +17,8 @@ fn repo(phase: Option<Phase>) -> RepoView {
             .collect(),
         error: None,
         retry_in: None,
+        queued: 0,
+        queue_error: None,
     }
 }
 

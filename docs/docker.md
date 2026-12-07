@@ -32,6 +32,10 @@ What stays as a variable of the platform, each with a default you can leave alon
 | `RUCHE_PUBLIC_URL` | Coolify's generated address of the service (`SERVICE_URL_RUCHE_8080`), else `http://127.0.0.1:8080` | Only if the address your browser uses is not the one Coolify generated (a domain you set later is followed). With plain `docker compose` behind your own proxy, set it to the proxy's address. |
 | `IMAGE_CI_TOOLS` | `false` | `true` when your jobs compile native code or run a headless browser (see "Build tools and a headless browser"). A build setting, not a Ruche variable. |
 | `RUCHE_SANDBOX_NET` | `pasta` | `host` if names do not resolve inside the jobs (see "Network of the jobs"). |
+| `RUCHE_IDLE_RUNNERS` | `1` | Runners kept waiting for each connected repository (see "Load and memory"). `0`: a runner starts only when a job is queued. |
+| `RUCHE_MAX_CONCURRENT_JOBS` | `unlimited` | A number to cap the jobs running together. |
+| `RUCHE_RAM_LOW_MB`, `RUCHE_RAM_HIGH_MB` | `1024`, `1536` | The memory guard, in MB of free memory of the host. |
+| `RUCHE_PAUSE_MAX_SECS` | `600` | Longest pause of the memory guard. |
 | `RUCHE_UI_TRUSTED_PROXY` | empty | The address of the reverse proxy in front, when you want the login throttle to see real clients (see "The web page"). |
 
 What the sandbox runs, what it mounts, what the page listens on and where tokens go are **not**
@@ -43,17 +47,38 @@ The runner labels are a variable of the platform too: `RUCHE_RUNNER_LABELS` (def
 `self-hosted,Linux,X64`), a comma-separated list you can extend with a label of your own. They apply to
 every connected repository; redeploy to change them.
 
-What bounds the load is set **on the settings page** instead (`docs/first-setup.md`): how
-many runners wait and how many jobs run together, the poll interval, the limits (longest job, CPU
-cores, niceness, disk priority), the delays, the runner updates, the log level. The compose file gives
-the **memory guard** what it needs to read (`RUCHE_PROC_DIR`, `RUCHE_WATCHDOG_INTERVAL_SECS`), so
-"Pause jobs under" and "Resume jobs above" there switch it on (**switching it on or off takes
-effect at the next start of Ruche**: save, then restart the container; changing the values of a guard
-that already runs applies to the runners started afterwards). **It reads the free memory the
-kernel shows in `/proc`, which inside a container is the host's, not the limit of the container**
-(a memory limit set on the container is enforced by Docker, not seen by the guard): set the
-thresholds for the host. Values you set on the page live in the `ruche-data` volume; a variable set
-in the platform wins over them and shows as read only on the page.
+The rest of the load settings is changed **on the settings page** (`docs/first-setup.md`): the poll
+interval, the limits (longest job, CPU cores, niceness, disk priority), the delays, the runner
+updates, the log level. Values you set there live in the `ruche-data` volume; a variable given by the
+compose file or the platform wins over them and shows as read only on the page.
+
+## Load and memory
+
+**The compose file sets no limit on the number of jobs** (`RUCHE_MAX_CONCURRENT_JOBS=unlimited`): each
+queued job of a connected repository gets a runner, and each repository keeps
+`RUCHE_IDLE_RUNNERS` (1) runner waiting. With a number instead, the repositories share that many
+slots: queued jobs are served first, and a queued job takes the slot of an idle runner of another
+repository (never of a runner with a job).
+
+The protection left is the **memory guard**: while the free memory is under `RUCHE_RAM_LOW_MB` no new
+runner starts and the running jobs are paused, until it is back above `RUCHE_RAM_HIGH_MB` or
+`RUCHE_PAUSE_MAX_SECS` have passed. The dashboard says when it holds back a runner.
+
+**This does not rule out running out of memory:**
+
+- a paused job keeps the memory it holds;
+- the memory is read before a runner starts, but its job takes its memory later: many jobs queued at
+  once can all start while there is still room;
+- when the machine runs out, the Linux kernel kills processes, which may belong to other services.
+
+**It reads the free memory the kernel shows in `/proc`, which inside a container is the host's, not
+the limit of the container** (a memory limit set on the container is enforced by Docker, not seen by
+the guard): set the thresholds for the host. On a small host, a low threshold close to its whole
+memory means no runner ever starts.
+
+If the host runs other things, or your jobs are heavy, set `RUCHE_MAX_CONCURRENT_JOBS` to a number. The
+guard cannot be removed by an empty value (the default applies): `RUCHE_RAM_LOW_MB=1` with
+`RUCHE_RAM_HIGH_MB=2` makes it never act.
 
 ## The runner
 

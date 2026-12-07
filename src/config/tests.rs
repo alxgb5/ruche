@@ -233,6 +233,29 @@ fn idle_runners_zero_is_allowed_in_jit_mode() {
 }
 
 #[test]
+fn the_number_of_jobs_can_be_left_without_a_limit() {
+    let t = TempDir::new();
+    let mut e = base(&t);
+    with_ui(&t, &mut e);
+    set(&mut e, vars::MODE, "jit");
+    set(&mut e, vars::RUNNER_NAME_PREFIX, "test-");
+    set(&mut e, vars::RUNNER_LABELS, "a");
+    set(&mut e, vars::GITHUB_RUNNER_GROUP_ID, "1");
+    set(&mut e, vars::POLL_INTERVAL_SECS, "10");
+    set(&mut e, vars::IDLE_RUNNERS, "1");
+    set(&mut e, vars::MAX_CONCURRENT_JOBS, "unlimited");
+    let c = Config::load(&e).unwrap().config;
+    assert_eq!(c.github.max_concurrent_jobs, Some(NO_LIMIT));
+    // Zero would read as "no job at all": it is refused, and the message names the word.
+    set(&mut e, vars::MAX_CONCURRENT_JOBS, "0");
+    let errors = format!("{:?}", Config::load(&e).unwrap_err());
+    assert!(
+        errors.contains("a number of at least 1, or unlimited"),
+        "{errors}"
+    );
+}
+
+#[test]
 fn bwrap_requires_its_variables() {
     let t = TempDir::new();
     let mut e = base(&t);

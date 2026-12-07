@@ -250,8 +250,12 @@ pub struct Live<'a> {
     pub web_url: Option<&'a str>,
     /// Finished jobs, newest first; `None` when none are kept.
     pub recent: Option<&'a [RecentJob]>,
-    /// Most jobs run at the same time, when Ruche runs the runners.
+    /// The number of runner slots; `None`: no limit (or no runner is managed here).
     pub max_jobs: Option<u32>,
+    /// Runners each repository keeps waiting while slots are free.
+    pub idle_runners: u32,
+    /// No runner is started for lack of memory: MB available, and the threshold.
+    pub memory_hold: Option<(u64, u64)>,
     /// Name suggested for a new GitHub App.
     pub suggested_name: &'a str,
     /// The "Getting started" list (empty: nothing to show).
@@ -357,6 +361,11 @@ fn summary_section(d: &Live<'_>) -> Markup {
                 @if let Some(runners) = d.runners {
                     dt { "Jobs running" }
                     dd { (count(Phase::Busy)) @if let Some(max) = d.max_jobs { " of " (max) } }
+                    dt { "Runner slots taken" }
+                    dd {
+                        (taken(runners))
+                        @match d.max_jobs { Some(max) => { " of " (max) } None => { " (no limit)" } }
+                    }
                     dt { "Waiting for a job" }
                     dd { (count(Phase::Idle)) }
                     dt { "Starting" }
@@ -509,6 +518,11 @@ fn connected_section(
                                 @if let Some(repo) = repo { (repo_badges(repo)) }
                             }
                             p class="state" { (repo_state(view)) }
+                            @let blocker = no_runner_reason(d, runners, view);
+                            @if let Some(reason) = blocker { p class="why" { (reason) } }
+                            @if let Some(error) = view.queue_error.as_ref().filter(|_| view.slots.is_empty()) {
+                                p class="why" { "Ruche cannot read the job queue of this repository, so it cannot tell that a job waits: " (error) }
+                            }
                             @if let Some(job) = last {
                                 p class="last" {
                                     span class="muted" { "Last job" }
@@ -548,6 +562,54 @@ fn connected_section(
             }
         }
     }
+}
+
+/// Runner slots in use, all repositories together.
+fn taken(runners: &[RepoView]) -> usize {
+    runners.iter().map(|r| r.slots.len()).sum()
+}
+
+/// Why a repository that has no runner, or jobs left waiting, does not get one now.
+fn no_runner_reason(d: &Live<'_>, runners: &[RepoView], view: &RepoView) -> Option<String> {
+    let supply = view
+        .slots
+        .iter()
+        .filter(|s| matches!(s.phase, Phase::Starting | Phase::Idle))
+        .count();
+    let waiting = (view.queued as usize).saturating_sub(supply);
+    if !view.slots.is_empty() && waiting == 0 {
+        return None;
+    }
+    let jobs = match waiting {
+        0 => String::new(),
+        1 => "1 job waits. ".to_string(),
+        n => format!("{n} jobs wait. "),
+    };
+    if let Some((available, low)) = d.memory_hold {
+        return Some(format!(
+            "{jobs}No new runner: {available} MB of memory available, under the {low} MB of the memory guard."
+        ));
+    }
+    let used = taken(runners);
+    if let Some(max) = d.max_jobs.filter(|max| used >= *max as usize) {
+        let busy = runners
+            .iter()
+            .flat_map(|r| &r.slots)
+            .filter(|s| s.phase == Phase::Busy)
+            .count();
+        let next = if busy >= used {
+            "A runner starts when a job ends."
+        } else if waiting == 0 {
+            "A queued job of this repository takes the slot of an idle runner."
+        } else {
+            "An idle runner gives its slot to this repository."
+        };
+        return Some(format!(
+            "{jobs}All runner slots are taken ({used} of {max}, {busy} running a job). {next}"
+        ));
+    }
+    (view.slots.is_empty() && waiting == 0 && d.idle_runners == 0)
+        .then(|| "No runner is kept waiting: one starts when a job is queued.".to_string())
 }
 
 /// What the runners of a repository do now, in one line.

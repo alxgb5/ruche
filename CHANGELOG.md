@@ -36,6 +36,13 @@ No stable version has been released yet. This is what the first one, 0.1.0, will
 
 ### Changed
 
+- `RUCHE_MAX_CONCURRENT_JOBS` accepts `unlimited`.
+- The Compose file now sets no limit on the jobs (`unlimited`) and switches the memory guard on
+  (pause under 1024 MB, resume above 1536 MB, at most 600 s). These values and
+  `RUCHE_IDLE_RUNNERS` can be overridden by variables of the platform. Without a limit the jobs can
+  run the machine out of memory: see "Load and memory" in `docs/docker.md`.
+- No new runner starts while the memory is under `RUCHE_RAM_LOW_MB`.
+- The dashboard says why a repository has no runner.
 - `settings.json` now carries a format number.
 - The Compose file gives Ruche 60 s to stop (`stop_grace_period`).
 
@@ -46,6 +53,9 @@ No stable version has been released yet. This is what the first one, 0.1.0, will
   user Ruche runs as.
 - Stopping the container no longer cuts Ruche off after Docker's default 10 s, before the 30 s it
   gives its runners (`RUCHE_SHUTDOWN_GRACE_SECS`).
+- Idle runners of some repositories could hold every slot while the jobs of another one waited in
+  the queue. A queued job now takes the slot of an idle runner (never of a runner with a job), and a
+  job waiting inside a run already in progress is seen.
 
 ### Security
 
@@ -59,3 +69,7 @@ No stable version has been released yet. This is what the first one, 0.1.0, will
 
 - Only for builds made from `main` before this change: a `settings.json` saved from now on cannot be
   read by those older builds. Delete the file, or restore your copy, to go back to one.
+- Compose deployments made from `main` before this change: after the next deployment there is no
+  limit on the jobs any more (set `RUCHE_MAX_CONCURRENT_JOBS` to a number to keep one), and memory
+  thresholds saved on the settings page are replaced by the ones of the Compose file (set
+  `RUCHE_RAM_LOW_MB` and `RUCHE_RAM_HIGH_MB` as variables of the platform to keep yours).

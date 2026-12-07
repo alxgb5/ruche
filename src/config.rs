@@ -17,6 +17,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The word that lifts the limit of `RUCHE_MAX_CONCURRENT_JOBS`.
+const UNLIMITED: &str = "unlimited";
+/// The number of slots that stands for no limit.
+pub const NO_LIMIT: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Persistent,
@@ -813,7 +818,12 @@ fn build_github(r: &mut Reader, jit: bool, api_use: bool, ui_on: bool) -> Github
         .uint(vars::IDLE_RUNNERS, Need::When(jit, why_jit), 0)
         .and_then(|n| u32::try_from(n).ok());
     let max_concurrent_jobs = r
-        .uint(vars::MAX_CONCURRENT_JOBS, Need::When(jit, why_jit), 1)
+        .count_or(
+            vars::MAX_CONCURRENT_JOBS,
+            Need::When(jit, why_jit),
+            UNLIMITED,
+            u64::from(NO_LIMIT),
+        )
         .and_then(|n| u32::try_from(n).ok());
     Github {
         auth,

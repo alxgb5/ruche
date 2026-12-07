@@ -1,14 +1,16 @@
 //! Runners: one disposable runner per job, for every connected repository.
 //!
 //! For each connected repository the pool keeps `idle` runners waiting (more when jobs are
-//! queued, up to the global cap). A runner is created on GitHub as a just-in-time runner, started
+//! queued), within the global cap, which the repositories share: a queued job is served before
+//! any runner is kept waiting, and takes the slot of another repository's idle runner when none
+//! is free. A runner is created on GitHub as a just-in-time runner, started
 //! in the sandbox in its own slot, and, as soon as it ends (one job done, or stopped), deleted on
 //! GitHub and its slot directories are wiped. Disconnecting a repository does the same at once.
 //!
 //! What survives a restart is `state.json`: the connected repositories. At start Ruche removes
 //! the runners and slots of the previous run (their processes are gone) and starts new ones.
 
-use crate::config::{Config, Mode, Sandbox, SandboxKind};
+use crate::config::{Config, Mode, NO_LIMIT, Sandbox, SandboxKind};
 use crate::github::Client;
 use crate::proc::{self, Signal};
 use crate::procfs::{self, Proc, ProcInfo};
@@ -243,6 +245,10 @@ struct RepoRuntime {
     failures: u32,
     blocked_until: Option<Instant>,
     last_error: Option<String>,
+    /// Jobs waiting for a runner, as last read from GitHub.
+    queued: u32,
+    /// Why they could not be read.
+    queue_error: Option<String>,
 }
 
 /// State of the memory guard.
@@ -400,6 +406,10 @@ pub struct RepoView {
     pub error: Option<String>,
     /// Time before the next try after a failure.
     pub retry_in: Option<Duration>,
+    /// Jobs waiting for a runner, as last read from GitHub.
+    pub queued: u32,
+    /// Why the queue could not be read: then Ruche cannot tell that a job waits.
+    pub queue_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,6 +465,8 @@ pub struct Manager {
     closing: AtomicBool,
     /// The runner program is being replaced: nothing new is started meanwhile.
     held: AtomicBool,
+    /// The last look found the memory too low to start a runner.
+    memory_held: AtomicBool,
     /// What the updater last did, for the UI.
     update: Mutex<Option<UpdateState>>,
     /// Runner directories replaced by an update that running slots may still mount.
@@ -549,6 +561,7 @@ impl Manager {
             output: AtomicU64::new(0),
             closing: AtomicBool::new(false),
             held: AtomicBool::new(false),
+            memory_held: AtomicBool::new(false),
             update: Mutex::new(None),
             retired: Mutex::new(Vec::new()),
             watch,
@@ -1159,9 +1172,42 @@ impl Manager {
         )
     }
 
-    /// Most jobs run at the same time.
-    pub fn max_jobs(&self) -> u32 {
-        self.cfg().max_jobs
+    /// Most jobs run at the same time, the number of runner slots; `None`: no limit.
+    pub fn max_jobs(&self) -> Option<u32> {
+        Some(self.cfg().max_jobs).filter(|max| *max != NO_LIMIT)
+    }
+
+    /// Why no runner is started now, when it is the memory: what is free and the threshold, in MB.
+    /// The guard pauses jobs under that threshold; starting more of them would undo it.
+    pub fn memory_hold(&self) -> Option<(u64, u64)> {
+        let cfg = self.cfg();
+        let (low, _) = cfg.ram?;
+        let available = Proc::new(cfg.proc_dir.as_ref()?).available_mb().ok()?;
+        let paused = lock(&self.watch)
+            .dog
+            .as_ref()
+            .is_some_and(|d| d.is_paused());
+        (paused || available < low).then_some((available, low))
+    }
+
+    /// `memory_hold`, saying in the log when it begins or ends.
+    fn held_for_memory(&self) -> bool {
+        let hold = self.memory_hold();
+        if self.memory_held.swap(hold.is_some(), Ordering::SeqCst) != hold.is_some() {
+            match hold {
+                Some((available, low)) => log_warn!(
+                    "no new runner: {available} MB of memory available, the guard acts under {low} MB"
+                ),
+                None => log_info!("memory is back: runners are started again"),
+            }
+            self.touch();
+        }
+        hold.is_some()
+    }
+
+    /// Runners each repository keeps waiting while slots are free.
+    pub fn idle_runners(&self) -> u32 {
+        self.cfg().idle
     }
 
     /// Connected repositories with their slots, for the UI.
@@ -1194,6 +1240,8 @@ impl Manager {
                     retry_in: rt
                         .and_then(|r| r.blocked_until)
                         .and_then(|t| t.checked_duration_since(now)),
+                    queued: rt.map_or(0, |r| r.queued),
+                    queue_error: rt.and_then(|r| r.queue_error.clone()),
                 }
             })
             .collect()
@@ -1407,10 +1455,7 @@ impl Manager {
             self.retry_pending().await;
             self.sweep_retired();
             self.enforce_job_limit();
-            let repos: Vec<String> = lock(&self.inner).state.repos.clone();
-            for repo in repos {
-                self.tick_repo(&repo).await;
-            }
+            self.fill_slots().await;
             tokio::select! {
                 _ = self.wake.notified() => {}
                 _ = tokio::time::sleep(self.cfg().poll_interval) => {}
@@ -1418,49 +1463,189 @@ impl Manager {
         }
     }
 
-    async fn tick_repo(self: &Arc<Self>, repo: &str) {
+    /// One pass of the pool over all the repositories at once, since they share the slots: the
+    /// jobs that wait are served first, then the runners kept waiting; when jobs still wait,
+    /// idle runners that others do not need are given back.
+    async fn fill_slots(self: &Arc<Self>) {
         if self.closing.load(Ordering::SeqCst) || self.held.load(Ordering::SeqCst) {
             return;
         }
-        let (supply, total) = {
-            let inner = lock(&self.inner);
+        let repos: Vec<String> = lock(&self.inner).state.repos.clone();
+        let mut queued = Vec::with_capacity(repos.len());
+        for repo in repos {
+            let jobs = self.read_queue(&repo).await;
+            queued.push((repo, jobs));
+        }
+        self.start_up_to(&queued).await;
+        let idle = self.cfg().idle;
+        let warm: Vec<(String, u32)> = queued.iter().map(|(r, _)| (r.clone(), idle)).collect();
+        self.start_up_to(&warm).await;
+        self.give_back_idle(&queued).await;
+    }
+
+    /// The jobs of a repository that wait for a runner (0 when they cannot be read).
+    async fn read_queue(&self, repo: &str) -> u32 {
+        let Some(client) = &self.client else {
+            return 0;
+        };
+        // Looking inside the started runs costs requests: only for a repository that has no
+        // runner waiting.
+        let deep = supply(&lock(&self.inner), repo) == 0;
+        let (queued, error) = match client.queued_jobs(repo, &self.cfg().labels, deep).await {
+            Ok(n) => (n, None),
+            Err(e) => {
+                log_debug!("cannot read the queue of {repo}: {e}");
+                (0, Some(e.to_string()))
+            }
+        };
+        let changed = {
+            let mut inner = lock(&self.inner);
             if !inner.state.repos.iter().any(|r| r == repo) {
-                return;
+                return 0;
             }
-            if inner
-                .runtime
-                .get(repo)
-                .and_then(|r| r.blocked_until)
-                .is_some_and(|t| t > Instant::now())
-            {
-                return;
-            }
-            let supply = inner
-                .slots
-                .values()
-                .filter(|s| {
-                    s.record.repo == repo && matches!(s.phase, Phase::Starting | Phase::Idle)
-                })
-                .count();
-            (supply as u32, inner.slots.len() as u32)
+            let rt = inner.runtime.entry(repo.to_string()).or_default();
+            let changed = (rt.queued, &rt.queue_error) != (queued, &error);
+            rt.queued = queued;
+            rt.queue_error = error;
+            changed
         };
-        let queued = match &self.client {
-            Some(c) => match c.queued_jobs(repo, &self.cfg().labels).await {
-                Ok(n) => n,
-                Err(e) => {
-                    log_debug!("cannot read the queue of {repo}: {e}");
-                    0
+        if changed {
+            self.touch();
+        }
+        queued
+    }
+
+    /// Starts runners until each repository has its target of them starting or waiting, or every
+    /// slot is taken. One at a time, each to the repository that has the fewest runners.
+    async fn start_up_to(self: &Arc<Self>, targets: &[(String, u32)]) {
+        let mut wanted: Vec<(&str, u32)> = {
+            let inner = lock(&self.inner);
+            targets
+                .iter()
+                .map(|(r, target)| (r.as_str(), target.saturating_sub(supply(&inner, r))))
+                .collect()
+        };
+        while !self.closing.load(Ordering::SeqCst) {
+            // Read before each start: without a limit on the jobs, this is what stops a long
+            // queue from filling the memory.
+            if wanted.iter().all(|(_, n)| *n == 0) || self.held_for_memory() {
+                return;
+            }
+            let next = {
+                let inner = lock(&self.inner);
+                if inner.slots.len() >= self.cfg().max_jobs as usize {
+                    return;
                 }
-            },
-            None => 0,
-        };
-        let wanted = self.cfg().idle.max(queued).saturating_sub(supply);
-        let room = self.cfg().max_jobs.saturating_sub(total);
-        for _ in 0..wanted.min(room) {
-            if self.closing.load(Ordering::SeqCst) || !self.spawn_slot(repo).await {
-                break;
+                wanted
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (repo, n))| *n > 0 && may_start(&inner, repo))
+                    .min_by_key(|(_, (repo, _))| {
+                        inner
+                            .slots
+                            .values()
+                            .filter(|s| s.record.repo == *repo)
+                            .count()
+                    })
+                    .map(|(i, _)| i)
+            };
+            let Some(i) = next else {
+                return;
+            };
+            wanted[i].1 -= 1;
+            if !self.spawn_slot(wanted[i].0).await {
+                wanted[i].1 = 0;
             }
         }
+    }
+
+    /// Jobs wait and every slot is taken: idle runners of repositories that do not need them are
+    /// removed, and the next pass gives their slots to the waiting jobs. A runner with a job is
+    /// never touched.
+    async fn give_back_idle(&self, queued: &[(String, u32)]) {
+        // The slot could not be used: nothing to take.
+        if self.memory_hold().is_some() {
+            return;
+        }
+        let (mut needed, spare) = {
+            let inner = lock(&self.inner);
+            let waiting: u32 = queued
+                .iter()
+                .filter(|(repo, _)| may_start(&inner, repo))
+                .map(|(repo, n)| n.saturating_sub(supply(&inner, repo)))
+                .sum();
+            // Slots that are free, or about to be.
+            let stopping = inner
+                .slots
+                .values()
+                .filter(|s| s.phase == Phase::Stopping)
+                .count() as u32;
+            let free = self.cfg().max_jobs.saturating_sub(inner.slots.len() as u32);
+            let coming = free.saturating_add(stopping);
+            let mut spare: Vec<(usize, Instant, SlotRecord)> = Vec::new();
+            for (repo, jobs) in queued {
+                let mut idle: Vec<(Instant, &Slot)> = inner
+                    .slots
+                    .values()
+                    .filter(|s| s.record.repo == *repo && s.phase == Phase::Idle)
+                    .map(|s| (s.since, s))
+                    .collect();
+                idle.sort_by_key(|(since, _)| *since);
+                // Its own waiting jobs keep as many of its runners.
+                let extra = idle.len().saturating_sub(*jobs as usize);
+                spare.extend(
+                    idle.into_iter()
+                        .take(extra)
+                        .map(|(since, s)| (extra, since, s.record.clone())),
+                );
+            }
+            // From the repository that has the most to spare, the longest idle first.
+            spare.sort_by_key(|(extra, since, _)| (std::cmp::Reverse(*extra), *since));
+            (waiting.saturating_sub(coming), spare)
+        };
+        for (_, _, record) in spare {
+            if needed == 0 || self.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            if self.take_back(&record).await {
+                needed -= 1;
+            }
+        }
+    }
+
+    /// Removes one idle runner. GitHub is asked first: a job may have reached the runner before
+    /// its output says so.
+    async fn take_back(&self, record: &SlotRecord) -> bool {
+        let Some(client) = &self.client else {
+            return false;
+        };
+        let free = match client.list_runners(&record.repo).await {
+            Ok(all) => all.iter().any(|r| r.id == record.runner_id && !r.busy),
+            Err(e) => {
+                log_debug!("cannot list the runners of {}: {e}", record.repo);
+                false
+            }
+        };
+        let still_idle = lock(&self.inner)
+            .slots
+            .get(&record.id)
+            .is_some_and(|s| s.phase == Phase::Idle);
+        if !free || !still_idle {
+            return false;
+        }
+        // The process is stopped only once GitHub removed the runner: no job can reach it then.
+        if let Err(e) = client.delete_runner(&record.repo, record.runner_id).await {
+            log_debug!("runner of slot {} not removed: {e}", record.id);
+            return false;
+        }
+        log_info!(
+            "slot {} ({}): idle runner stopped, a job of another repository waits for its slot",
+            record.id,
+            record.repo
+        );
+        self.stop_slot(&record.id);
+        self.touch();
+        true
     }
 
     /// Creates a runner on GitHub and starts it. Returns false when it failed.
@@ -1798,6 +1983,25 @@ impl Manager {
         log_warn!("{repo}: {message} (next try in {} s)", delay.as_secs());
         rt.last_error = Some(message);
     }
+}
+
+/// Runners of a repository that are starting or waiting for a job.
+fn supply(inner: &Inner, repo: &str) -> u32 {
+    inner
+        .slots
+        .values()
+        .filter(|s| s.record.repo == repo && matches!(s.phase, Phase::Starting | Phase::Idle))
+        .count() as u32
+}
+
+/// Connected, and not waiting after a failure.
+fn may_start(inner: &Inner, repo: &str) -> bool {
+    inner.state.repos.iter().any(|r| r == repo)
+        && inner
+            .runtime
+            .get(repo)
+            .and_then(|r| r.blocked_until)
+            .is_none_or(|t| t <= Instant::now())
 }
 
 /// The supervisor's part of a runner update.

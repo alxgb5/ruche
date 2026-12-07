@@ -568,11 +568,38 @@ async fn queued_jobs_only_count_jobs_these_runners_can_take() {
     let ours = vec!["self-hosted".to_string(), "linux".to_string()];
     assert_eq!(
         client(&server.url())
-            .queued_jobs("o/r", &ours)
+            .queued_jobs("o/r", &ours, true)
             .await
             .unwrap(),
         2
     );
+    assert_eq!(
+        server.count(),
+        3,
+        "queued runs held jobs: no need to look further"
+    );
+}
+
+#[tokio::test]
+async fn queued_jobs_inside_a_started_run_are_read_only_when_asked() {
+    let server = MockServer::start(|r| {
+        if r.request_line.contains("/actions/runs?status=queued") {
+            MockResponse::json(200, r#"{"workflow_runs":[]}"#)
+        } else if r.request_line.contains("/actions/runs?status=in_progress") {
+            MockResponse::json(200, r#"{"workflow_runs":[{"id":7}]}"#)
+        } else {
+            MockResponse::json(
+                200,
+                r#"{"jobs":[{"status":"completed","labels":["ubuntu-latest"]},
+                {"status":"queued","labels":["self-hosted"]}]}"#,
+            )
+        }
+    })
+    .await;
+    let ours = vec!["self-hosted".to_string()];
+    let c = client(&server.url());
+    assert_eq!(c.queued_jobs("o/r", &ours, false).await.unwrap(), 0);
+    assert_eq!(c.queued_jobs("o/r", &ours, true).await.unwrap(), 1);
 }
 
 #[tokio::test]

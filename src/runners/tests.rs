@@ -1,5 +1,5 @@
 use super::*;
-use crate::config;
+use crate::config::{self, NO_LIMIT};
 use crate::github::Settings as GithubSettings;
 use crate::testutil::{MockResponse, MockServer, Recorded, TempDir};
 use std::os::unix::fs::PermissionsExt;
@@ -13,6 +13,12 @@ struct Gh {
     jit_calls: usize,
     delete_failures_left: usize,
     queued: u32,
+    /// Queued jobs of one repository, instead of `queued`.
+    queued_in: HashMap<String, u32>,
+    /// The queued jobs belong to a run that GitHub already calls `in_progress`.
+    run_started: bool,
+    /// Runners GitHub says have a job, whatever Ruche sees.
+    busy: Vec<u64>,
 }
 
 type Shared = Arc<Mutex<Gh>>;
@@ -20,6 +26,8 @@ type Shared = Arc<Mutex<Gh>>;
 fn repos_json() -> String {
     r#"[
         {"full_name":"o/r","private":true,"archived":false,"permissions":{"admin":true}},
+        {"full_name":"o/two","private":true,"archived":false,"permissions":{"admin":true}},
+        {"full_name":"o/three","private":true,"archived":false,"permissions":{"admin":true}},
         {"full_name":"o/old","private":true,"archived":true,"permissions":{"admin":true}},
         {"full_name":"o/other","private":true,"archived":false,"permissions":{"admin":false}}
     ]"#
@@ -65,7 +73,8 @@ fn handler(gh: Shared) -> impl Fn(&Recorded) -> MockResponse + Send + Sync + 'st
                 .runners
                 .iter()
                 .map(|(i, n)| {
-                    format!(r#"{{"id":{i},"name":"{n}","status":"online","busy":false}}"#)
+                    let busy = g.busy.contains(i);
+                    format!(r#"{{"id":{i},"name":"{n}","status":"online","busy":{busy}}}"#)
                 })
                 .collect();
             return MockResponse::json(
@@ -73,18 +82,23 @@ fn handler(gh: Shared) -> impl Fn(&Recorded) -> MockResponse + Send + Sync + 'st
                 &format!(r#"{{"total_count":0,"runners":[{}]}}"#, items.join(",")),
             );
         }
-        if line.starts_with("GET") && line.contains("/actions/runs?status=queued") {
-            return MockResponse::json(
-                200,
-                if g.queued > 0 {
-                    r#"{"workflow_runs":[{"id":1}]}"#
-                } else {
-                    r#"{"workflow_runs":[]}"#
-                },
-            );
+        // "GET /repos/o/r/actions/..." names the repository.
+        let repo: Vec<&str> = line.split('/').skip(2).take(2).collect();
+        let queued = *g.queued_in.get(&repo.join("/")).unwrap_or(&g.queued);
+        for (status, listed) in [("queued", !g.run_started), ("in_progress", g.run_started)] {
+            if line.contains(&format!("/actions/runs?status={status}")) {
+                return MockResponse::json(
+                    200,
+                    if queued > 0 && listed {
+                        r#"{"workflow_runs":[{"id":1}]}"#
+                    } else {
+                        r#"{"workflow_runs":[]}"#
+                    },
+                );
+            }
         }
         if line.starts_with("GET") && line.contains("/actions/runs/1/jobs") {
-            let jobs: Vec<String> = (0..g.queued)
+            let jobs: Vec<String> = (0..queued)
                 .map(|_| r#"{"status":"queued","labels":["self-hosted"]}"#.to_string())
                 .collect();
             return MockResponse::json(200, &format!(r#"{{"jobs":[{}]}}"#, jobs.join(",")));
@@ -324,7 +338,7 @@ async fn a_finished_job_removes_the_runner_and_a_new_one_takes_its_place() {
 
 #[tokio::test]
 async fn a_running_job_shows_as_busy() {
-    let f = fixture("busy", 1, 4).await;
+    let f = fixture("busy", 1, 1).await;
     f.manager.connect("o/r").await.unwrap();
     wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
     let slot = slots_of(&f, Phase::Busy).remove(0);
@@ -357,7 +371,7 @@ async fn restarting_an_idle_runner_replaces_it_and_deletes_the_old_one_on_github
 
 #[tokio::test]
 async fn restarting_a_runner_with_a_job_needs_force() {
-    let f = fixture("busy", 1, 4).await;
+    let f = fixture("busy", 1, 1).await;
     f.manager.connect("o/r").await.unwrap();
     wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
     let slot = slots_of(&f, Phase::Busy).remove(0);
@@ -670,6 +684,146 @@ async fn queued_jobs_raise_the_number_of_runners_up_to_the_cap() {
     );
 }
 
+/// How many runners of one repository are in a phase.
+fn count_in(f: &Fixture, repo: &str, phase: Phase) -> usize {
+    f.manager
+        .overview()
+        .iter()
+        .filter(|r| r.name == repo)
+        .flat_map(|r| &r.slots)
+        .filter(|s| s.phase == phase)
+        .count()
+}
+
+/// Two slots, three repositories that each want one waiting runner: the first two take both.
+async fn two_slots_three_repositories(mode: &str, phase: Phase) -> Fixture {
+    let f = fixture(mode, 1, 2).await;
+    f.manager.connect("o/r").await.unwrap();
+    f.manager.connect("o/two").await.unwrap();
+    wait_for("both slots", || slots_of(&f, phase).len() == 2).await;
+    f.manager.connect("o/three").await.unwrap();
+    f
+}
+
+fn queue(f: &Fixture, repo: &str, jobs: u32) {
+    f.gh.lock()
+        .unwrap()
+        .queued_in
+        .insert(repo.to_string(), jobs);
+}
+
+#[tokio::test]
+async fn a_queued_job_takes_the_slot_of_an_idle_runner_of_another_repository() {
+    let f = two_slots_three_repositories("idle", Phase::Idle).await;
+    queue(&f, "o/three", 1);
+    wait_for("a runner for the waiting job", || {
+        count_in(&f, "o/three", Phase::Idle) == 1
+    })
+    .await;
+    assert_eq!(slots_of(&f, Phase::Idle).len(), 2, "never above the cap");
+    // One runner was given up, and nothing goes back and forth afterwards.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(count_in(&f, "o/three", Phase::Idle), 1);
+    assert_eq!(f.gh.lock().unwrap().jit_calls, 3);
+    assert_eq!(f.gh.lock().unwrap().runners.len(), 2);
+}
+
+#[tokio::test]
+async fn a_queued_job_of_a_run_already_in_progress_is_seen_too() {
+    let f = two_slots_three_repositories("idle", Phase::Idle).await;
+    f.gh.lock().unwrap().run_started = true;
+    queue(&f, "o/three", 1);
+    wait_for("a runner for the waiting job", || {
+        count_in(&f, "o/three", Phase::Idle) == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_runner_with_a_job_is_never_taken_back() {
+    let f = two_slots_three_repositories("busy", Phase::Busy).await;
+    queue(&f, "o/three", 1);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(slots_of(&f, Phase::Busy).len(), 2);
+    assert_eq!(f.gh.lock().unwrap().jit_calls, 2);
+    assert!(f.gh.lock().unwrap().deleted.is_empty());
+}
+
+#[tokio::test]
+async fn a_runner_that_github_calls_busy_is_not_taken_back() {
+    let f = two_slots_three_repositories("idle", Phase::Idle).await;
+    // The job reached the runner; its line has not been read yet.
+    f.gh.lock().unwrap().busy = vec![1, 2];
+    queue(&f, "o/three", 1);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(slots_of(&f, Phase::Idle).len(), 2);
+    assert!(f.gh.lock().unwrap().deleted.is_empty());
+}
+
+#[tokio::test]
+async fn without_a_queued_job_no_runner_changes_hands() {
+    let f = two_slots_three_repositories("idle", Phase::Idle).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(count_in(&f, "o/three", Phase::Idle), 0);
+    assert_eq!(f.gh.lock().unwrap().jit_calls, 2);
+    assert!(f.gh.lock().unwrap().deleted.is_empty());
+}
+
+#[tokio::test]
+async fn waiting_runners_are_shared_between_the_repositories() {
+    // Each would take both slots by itself.
+    let f = fixture_with("idle", 2, 2, |_, gh| gh.lock().unwrap().queued = 0).await;
+    f.manager.reload({
+        let mut s = (*f.manager.current_settings()).clone();
+        s.max_jobs = 0;
+        s
+    });
+    f.manager.connect("o/r").await.unwrap();
+    f.manager.connect("o/two").await.unwrap();
+    f.manager.reload({
+        let mut s = (*f.manager.current_settings()).clone();
+        s.max_jobs = 2;
+        s
+    });
+    wait_for("both slots", || slots_of(&f, Phase::Idle).len() == 2).await;
+    assert_eq!(count_in(&f, "o/r", Phase::Idle), 1);
+    assert_eq!(count_in(&f, "o/two", Phase::Idle), 1);
+}
+
+#[tokio::test]
+async fn without_a_limit_every_connected_repository_gets_its_waiting_runner() {
+    let f = fixture("idle", 1, NO_LIMIT).await;
+    assert_eq!(f.manager.max_jobs(), None);
+    for repo in ["o/r", "o/two", "o/three"] {
+        f.manager.connect(repo).await.unwrap();
+    }
+    wait_for("one runner each", || slots_of(&f, Phase::Idle).len() == 3).await;
+    for repo in ["o/r", "o/two", "o/three"] {
+        assert_eq!(count_in(&f, repo, Phase::Idle), 1, "{repo}");
+    }
+}
+
+#[tokio::test]
+async fn no_runner_starts_while_memory_is_under_the_threshold_of_the_guard() {
+    let proc_dir = TempDir::new();
+    proc_dir.file("meminfo", "MemAvailable: 512000 kB\n");
+    let dir = proc_dir.path().to_path_buf();
+    let f = fixture_with("idle", 1, NO_LIMIT, move |s, _| {
+        s.proc_dir = Some(dir);
+        s.ram = Some((1000, 2000));
+    })
+    .await;
+    f.manager.connect("o/r").await.unwrap();
+    queue(&f, "o/r", 2);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(f.gh.lock().unwrap().jit_calls, 0);
+    assert_eq!(f.manager.memory_hold(), Some((500, 1000)));
+    // Memory comes back: the runners start.
+    proc_dir.file("meminfo", "MemAvailable: 4096000 kB\n");
+    wait_for("a runner", || !slots_of(&f, Phase::Idle).is_empty()).await;
+    assert_eq!(f.manager.memory_hold(), None);
+}
+
 #[tokio::test]
 async fn with_no_idle_runner_and_no_queued_job_nothing_is_created() {
     let f = fixture("idle", 0, 4).await;
@@ -862,7 +1016,7 @@ async fn the_configured_limits_reach_the_runner_process() {
 
 #[tokio::test]
 async fn a_job_over_its_time_limit_is_stopped() {
-    let f = fixture_with("busy", 1, 4, |s, _| {
+    let f = fixture_with("busy", 1, 1, |s, _| {
         s.job_max = Some(Duration::from_millis(300))
     })
     .await;
@@ -1578,7 +1732,7 @@ async fn the_version_is_read_with_a_cleared_environment() {
 
 #[tokio::test]
 async fn an_old_runner_directory_is_kept_while_slots_started_before_the_exchange_run() {
-    let f = fixture("busy", 1, 4).await;
+    let f = fixture("busy", 1, 1).await;
     f.manager.connect("o/r").await.unwrap();
     wait_for("a busy slot", || slots_of(&f, Phase::Busy).len() == 1).await;
     let before = slots_of(&f, Phase::Busy).remove(0);

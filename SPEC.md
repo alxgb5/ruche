@@ -161,8 +161,17 @@ sequenceDiagram
 ```
 
 Rules:
-- Number of slots is capped by `RUCHE_MAX_CONCURRENT_JOBS`. `RUCHE_IDLE_RUNNERS` idle runners are
-  kept per repository (0 means start only when a job is queued).
+- Number of slots is capped by `RUCHE_MAX_CONCURRENT_JOBS`, all repositories together, unless it is
+  `unlimited`. `RUCHE_IDLE_RUNNERS` idle runners are kept per repository (0 means start only when a
+  job is queued).
+- Queued jobs come first: one runner per repository and per round, the repository with the fewest
+  runners first; idle runners only take what is left. A queued job with no free slot takes the slot of
+  a surplus idle runner of another repository, only after GitHub says that runner is not busy and has
+  accepted its removal. A runner with a job is never stopped for another repository.
+- While the memory guard has paused jobs, or the available memory is under `RUCHE_RAM_LOW_MB`, no
+  runner is started.
+- The queue is read from the `queued` runs, and, for a repository with no runner waiting, from the
+  `in_progress` runs too (a job can wait inside a started run).
 - Polling is the default (works behind NAT, no public endpoint). A `workflow_job` webhook can be
   added later as an optimisation, not needed for the first version.
 - API calls use ETags and honour `Retry-After` and `X-RateLimit-*`. On errors Ruche backs off, it
@@ -567,7 +576,7 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_GITHUB_RUNNER_GROUP_ID` | `jit` | Runner group id required by the JIT endpoint. |
 | `RUCHE_POLL_INTERVAL_SECS` | `jit` | Queued-jobs polling period. |
 | `RUCHE_IDLE_RUNNERS` | `jit` | Idle runners kept per repository (0 allowed). |
-| `RUCHE_MAX_CONCURRENT_JOBS` | `jit` | Slot cap. `persistent` mode supervises exactly one runner. |
+| `RUCHE_MAX_CONCURRENT_JOBS` | `jit` | Slot cap: a number of at least 1, or `unlimited`. `persistent` mode supervises exactly one runner. |
 
 ### Sandbox
 
@@ -595,7 +604,7 @@ needs a restart on purpose: the start-up self-test and its warnings run again.
 | `RUCHE_NICE` | optional | Niceness added to Ruche's own, like `nice -n` (19 at most; a negative value needs privileges). Inherited by the runner and its jobs. |
 | `RUCHE_IO_PRIORITY` | optional | `idle` or `best-effort:<0-7>`. |
 | `RUCHE_JOB_MAX_SECS` | optional | Kill the slot when a job runs longer. |
-| `RUCHE_RAM_LOW_MB` | optional, with the next | Pause jobs when available RAM falls under it. |
+| `RUCHE_RAM_LOW_MB` | optional, with the next | Pause jobs, and start no runner, when available RAM falls under it. |
 | `RUCHE_RAM_HIGH_MB` | optional, with the previous | Resume above it. Must be greater than low. Setting only one is an error. |
 | `RUCHE_PROC_DIR` | watchdog on | Where the kernel shows processes and memory (the `proc` file system). A setting, not a constant, so that the watchdog is tested on a fake tree and works on hosts that mount it elsewhere. |
 | `RUCHE_WATCHDOG_INTERVAL_SECS` | watchdog on | Sampling period. |
