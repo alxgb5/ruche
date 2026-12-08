@@ -13,7 +13,7 @@
 # Dependabot proposes the updates. Debian 13 (trixie) at least for the runtime: its passt (2025)
 # gives the program it starts a /proc of its new PID namespace. Debian 12's does not, and bwrap then
 # fails inside a container with "open /proc/2/ns/ns failed" (see docs/docker.md).
-FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS rust-base
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS rust-base
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-base
 
 # ---- Ruche itself
