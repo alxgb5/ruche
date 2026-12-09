@@ -10,7 +10,8 @@ release may break it (see *Migration*); a patch release does not.
 
 ## [0.1.0] - 2026-12-09
 
-The first stable version.
+The first stable version. Its known open items (independent review of the newer parts, a real token
+renewal, a proven Docker and Coolify deployment, fuzzing) are listed in `docs/security-review.md`.
 
 ### Added
 
