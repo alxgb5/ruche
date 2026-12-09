@@ -8,6 +8,12 @@ release may break it (see *Migration*); a patch release does not.
 
 ## [Unreleased]
 
+### Added
+
+- A workflow that publishes the public site to GitHub Pages when `main` changes. It does nothing
+  until the maintainer sets the Pages source of the repository to *GitHub Actions*
+  (`site/README.md`, *Publishing*).
+
 ## [0.1.0] - 2026-12-09
 
 The first stable version. Its known open items (independent review of the newer parts, a real token

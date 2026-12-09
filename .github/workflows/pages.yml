@@ -1,0 +1,65 @@
+# Publishes the public site (site/README.md) to GitHub Pages when `main` changes. It needs the
+# maintainer to set the Pages source of the repository to "GitHub Actions" (site/README.md,
+# "Publishing"); until then the deploy job fails and nothing is published.
+# Rules for this file: no secret of its own, actions pinned by commit, the token that can publish is
+# in the deploy job only, and the build is the one of site.yml (same pinned mdBook).
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: pages build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: mdBook, at a fixed version and hash (the same as site.yml)
+        env:
+          VERSION: "0.5.4"
+          SHA256: 5222beabd3e37dc5be0d18ff99b79058469354db5c220153a1b92db5ba12be89
+        run: |
+          mkdir "$RUNNER_TEMP/mdbook" && cd "$RUNNER_TEMP/mdbook"
+          curl -fsSL -o mdbook.tar.gz "https://github.com/rust-lang/mdBook/releases/download/v$VERSION/mdbook-v$VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$SHA256  mdbook.tar.gz" | sha256sum -c
+          tar -xzf mdbook.tar.gz
+          echo "MDBOOK=$PWD/mdbook" >> "$GITHUB_ENV"
+      - name: Build and check
+        env:
+          SITE_REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          SITE_REF: ${{ github.event.repository.default_branch }}
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+        run: |
+          python3 -I scripts/config-reference.py --check
+          python3 -I scripts/site.py build "$RUNNER_TEMP/site"
+          python3 -I scripts/site.py check "$RUNNER_TEMP/site"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/site
+
+  deploy:
+    name: pages deploy
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
