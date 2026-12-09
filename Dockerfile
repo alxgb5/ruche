@@ -71,7 +71,7 @@ RUN case "$CI_TOOLS" in \
     esac
 ARG RUCHE_UID=10001
 RUN useradd --uid "$RUCHE_UID" --create-home --shell /usr/sbin/nologin ruche \
-    && mkdir -p /data /opt/ruche/runner && chown -R ruche:ruche /data /opt/ruche
+    && mkdir -p /data /opt/ruche/runner /toolcache && chown -R ruche:ruche /data /opt/ruche /toolcache
 COPY --from=build /src/target/release/ruche /usr/local/bin/ruche
 # The runner sits under a directory that Ruche owns (the updater exchanges directories next to it).
 # It is empty unless a runner was baked in; the ruche-runner volume mounted on /opt/ruche keeps it.

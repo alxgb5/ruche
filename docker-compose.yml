@@ -9,6 +9,10 @@
 #   RUCHE_IDLE_RUNNERS      runners kept waiting for each connected repository.
 #   RUCHE_MAX_CONCURRENT_JOBS  unlimited (default) or the most jobs running together.
 #   RUCHE_RAM_LOW_MB, RUCHE_RAM_HIGH_MB, RUCHE_PAUSE_MAX_SECS  the memory guard (see docs/docker.md).
+#   RUCHE_SANDBOX_RW_BINDS, RUCHE_SANDBOX_EXTRA_ENV  empty (default): every job starts from nothing.
+#                           Both set as in "Tool cache" of docs/docker.md: the jobs share one tool cache
+#                           (setup-node, setup-python...) that outlives them. Read that section first:
+#                           it is shared by every repository.
 #   RUCHE_RELEASES_API_URL  off: do not look for newer releases of Ruche.
 #   RUCHE_UI_TRUSTED_PROXY  the address of the reverse proxy in front, so that the login throttle sees
 #                           the real client (empty: every client looks like the proxy, and Ruche says so
@@ -87,6 +91,10 @@ services:
       RUCHE_SANDBOX_DNS_FORWARD: 169.254.1.1
       RUCHE_SANDBOX_RO_BINDS: /usr,/lib,/lib64,/bin,/etc
       RUCHE_SANDBOX_PATH: /usr/local/bin:/usr/bin:/bin
+      # Tool cache, off while these two are empty: the directory is shared read-write by all jobs, and
+      # the runner reads where it is from RUNNER_TOOL_CACHE (the default one is wiped with each job).
+      RUCHE_SANDBOX_RW_BINDS: ${RUCHE_SANDBOX_RW_BINDS:-}
+      RUCHE_SANDBOX_EXTRA_ENV: ${RUCHE_SANDBOX_EXTRA_ENV:-}
       # --- The web page and its API
       RUCHE_BIND_ADDR: 0.0.0.0:8080
       RUCHE_UI_ALLOW_NON_LOOPBACK: "true"
@@ -109,6 +117,8 @@ services:
       - ruche-data:/data
       # The runner and the directories the updater exchanges next to it: Ruche's user must own the parent.
       - ruche-runner:/opt/ruche
+      # The tool cache (used only when the two variables above are set).
+      - ruche-toolcache:/toolcache
     # pasta needs the tun device to give jobs a private network (drop it with RUCHE_SANDBOX_NET=host).
     devices:
       - /dev/net/tun
@@ -134,3 +144,4 @@ services:
 volumes:
   ruche-data:
   ruche-runner:
+  ruche-toolcache:

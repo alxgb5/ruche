@@ -13,6 +13,10 @@ release may break it (see *Migration*); a patch release does not.
 - A workflow that publishes the public site to GitHub Pages when `main` changes. It does nothing
   until the maintainer sets the Pages source of the repository to *GitHub Actions*
   (`site/README.md`, *Publishing*).
+- Docker: an optional tool cache shared by the jobs (a volume, switched on by setting
+  `RUCHE_SANDBOX_RW_BINDS` and `RUCHE_SANDBOX_EXTRA_ENV`, `docs/docker.md`): `setup-node` and the like
+  no longer download and unpack their tool in every job. Off by default, because every job can write
+  to it.
 
 ## [0.1.0] - 2026-12-09
 
