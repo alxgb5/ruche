@@ -23,6 +23,36 @@ SITE_REPO_URL=... SITE_REF=main SITE_URL=... scripts/site.py build target/site
 scripts/site.py check target/site     # broken links, anchors, anything loaded from elsewhere
 ```
 
+## Translations
+
+The site is in English at the root and in French under `fr/`. English is the source of truth.
+
+```
+site/index.html, site/404.html        English landing page and 404 page
+site/fr/index.html                    French landing page (written by hand, same sections)
+site/fr/SUMMARY.md, site/fr/book.toml French table of contents, with the same pages in the same order
+site/fr/docs/<page>.md                a translated page of the documentation
+```
+
+- **A translated page** starts with a line `<!-- translated from docs/<page>.md, sha256 ... -->` (the
+  hash of the English text), and each heading keeps the anchor of the English one
+  (`## Installation { #installation }`), so links from outside keep working in both languages. Code
+  blocks and inline code are copied unchanged; interface labels that the program shows in English
+  stay in English.
+- **A page not translated yet** is listed in `UNTRANSLATED` in `scripts/site.py`. The build writes a
+  short notice for it, in French, that links to the English page. The check refuses a page that is both
+  translated and listed, or neither.
+- **To translate a page**: write `site/fr/docs/<page>.md`, run `scripts/site.py stamp <page>.md`
+  for its first line, remove the page from `UNTRANSLATED`.
+- **When an English page changes**, `scripts/site.py check-sources` fails for its translation until it
+  is updated and stamped again. This is on purpose: a French page must not say what the English one no
+  longer says.
+- `scripts/site.py check` also compares each French page with its English one (headings, code blocks,
+  anchors, links) and the French landing page with the English one.
+
+Not covered: the texts of mdBook itself (search box, buttons) stay in English, and the search of
+the French book uses the English word stemming.
+
 ## Publishing
 
 `pages.yml` builds the same site on every push to `main` (or by hand) and deploys it with GitHub

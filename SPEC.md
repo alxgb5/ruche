@@ -811,6 +811,10 @@ default labels are added, and the behaviour of repositories that belong to an or
 - **Public site**: `.github/workflows/site.yml` builds and checks it on pull requests and deploys
   nothing; `.github/workflows/pages.yml` publishes it with GitHub Pages on every push to `main`,
   after the maintainer has chosen the source "GitHub Actions" in the settings (`site/README.md`).
+  The site is in English (root) and French (`fr/`). The French pages are checked against the English
+  ones: a page translated by hand carries the hash of the English text it follows, and a changed
+  English page fails the check until the French one is updated; a page not translated yet is a stub
+  that links to the English one (`site/README.md`, *Translations*).
 - **Releases** (`docs/releasing.md`): the maintainer alone puts a tag `vX.Y.Z`;
   `.github/workflows/release.yml` checks it, builds, and prepares a draft release; the maintainer
   publishes it.

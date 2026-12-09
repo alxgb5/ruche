@@ -13,6 +13,11 @@ release may break it (see *Migration*); a patch release does not.
 - A workflow that publishes the public site to GitHub Pages when `main` changes. It does nothing
   until the maintainer sets the Pages source of the repository to *GitHub Actions*
   (`site/README.md`, *Publishing*).
+- A French version of the public site (`fr/`): the landing page and the installation, first setup and
+  GitHub connection pages are translated; the other pages show a short notice that links to the
+  English one. A language link is on every translated page. The build checks that a French page has
+  the same structure, code, links and anchors as the English one and that it was written for the
+  current English text (`site/README.md`, *Translations*).
 
 ## [0.1.0] - 2026-12-09
 
