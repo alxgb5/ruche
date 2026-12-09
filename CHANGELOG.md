@@ -8,7 +8,9 @@ release may break it (see *Migration*); a patch release does not.
 
 ## [Unreleased]
 
-No stable version has been released yet. This is what the first one, 0.1.0, will contain.
+## [0.1.0] - 2026-12-09
+
+The first stable version.
 
 ### Added
 

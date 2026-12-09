@@ -1,8 +1,7 @@
 # Installation
 
-> **Pre-release.** No stable version is published yet: build Ruche from source, or try a release
-> candidate. Of the instructions for a release archive, the checksum step has been tried on a
-> candidate; `gh attestation verify` has not, and no user has installed from an archive yet.
+> **First release (0.1.0).** Of the instructions for a release archive, the checksum step has been
+> tried on a candidate; `gh attestation verify` has not, and no user has installed from an archive yet.
 
 This page takes a Linux host from nothing to a first runner online. For a container, read
 [Docker, Compose and Coolify](docker.md) instead (little tested).
