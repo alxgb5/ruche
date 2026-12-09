@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Ruche : supervisez vos runners GitHub Actions auto-hébergés</title>
+  <meta name="description" content="Un petit superviseur en Rust pour les runners GitHub Actions auto-hébergés sur un hôte Linux : des runners jetables, un bac à sable pour chacun, des limites de ressources et une page web. Pas besoin de root.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Ruche">
+  <meta property="og:description" content="Supervisez vos runners GitHub Actions auto-hébergés sur un hôte Linux, sans root.">
+  <meta property="og:url" content="@SITE_URL@fr/">
+  <meta property="og:image" content="@SITE_URL@assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="../assets/logo-512.png">
+  <link rel="alternate" hreflang="en" href="../">
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+  <header class="bar">
+    <a class="brand" href="./"><img src="../assets/logo-512.png" alt="" width="28" height="28"> Ruche</a>
+    <nav aria-label="Principal">
+      <a href="docs/index.html">Documentation</a>
+      <a href="@REPO_URL@">GitHub</a>
+      <a href="../" lang="en" hreflang="en">English</a>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <h1>Vos propres runners GitHub Actions, bien entretenus</h1>
+      <p class="lead">Ruche est un petit superviseur, écrit en Rust, pour des runners auto-hébergés sur un seul hôte Linux. Il garde le runner officiel, exécute les jobs dans un bac à sable, relance ce qui s'arrête et borne ce que les jobs consomment. Il tourne sous un utilisateur ordinaire, sans Docker obligatoire.</p>
+      <p class="actions">
+        <a class="button primary" href="docs/installation.html">Installer Ruche</a>
+        <a class="button" href="@REPO_URL@">Lire le code source</a>
+      </p>
+      <p class="status">Première version (0.1.0). Quelques points ouverts sont listés dans la revue de sécurité. Licence MIT.</p>
+    </section>
+    <figure>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="../assets/dashboard-dark.png">
+        <img src="../assets/dashboard-light.png" width="1280" height="760" alt="La page d'ensemble de Ruche : une barre latérale, un résumé des runners et des jobs récents, un job en cours, puis trois dépôts connectés sous forme de cartes.">
+      </picture>
+      <figcaption>La page d'ensemble, avec des dépôts fictifs.</figcaption>
+    </figure>
+    <section class="cards" aria-label="Ce qu'il fait">
+      <article>
+        <h2>Des runners jetables</h2>
+        <p>Dans le mode recommandé, un runner par job : enregistré par l'API de GitHub, supprimé à la fin du job, ses dossiers effacés. Ou gardez un seul runner que vous avez configuré vous-même.</p>
+      </article>
+      <article>
+        <h2>Un bac à sable pour chacun</h2>
+        <p>Chaque runner et ses jobs tournent dans <code>bubblewrap</code> : système en lecture seule, environnement vidé, seuls leurs propres dossiers en écriture, et en option un réseau à eux.</p>
+      </article>
+      <article>
+        <h2>Léger pour une petite machine</h2>
+        <p>Un seul binaire, quelques mégaoctets de mémoire au repos. Durée maximale d'un job, priorités, cœurs de processeur, et un garde-fou qui met les jobs en pause quand la mémoire vient à manquer.</p>
+      </article>
+      <article>
+        <h2>Une page pour tout piloter</h2>
+        <p>Connectez des dépôts, suivez les runners et leur sortie, redémarrez-les, changez les limites. Protégée par un mot de passe, sans rien charger depuis l'extérieur.</p>
+      </article>
+    </section>
+    <section>
+      <h2>Démarrer en trois étapes</h2>
+      <ol class="steps">
+        <li><strong>Compilez Ruche et récupérez le runner officiel.</strong> Un hôte Linux x86-64, <code>bubblewrap</code> et une chaîne d'outils Rust.</li>
+        <li><strong>Écrivez vos réglages.</strong> Chaque valeur est une variable <code>RUCHE_*</code> ; rien n'est intégré, et <code>ruche check-config</code> nomme ce qui manque.</li>
+        <li><strong>Lancez-le et connectez un dépôt.</strong> Choisissez votre mot de passe dans la page, connectez, puis faites pointer le <code>runs-on</code> de votre workflow vers vos labels.</li>
+      </ol>
+      <p><a href="docs/installation.html">Guide d'installation</a> · <a href="../docs/configuration.html">Référence de la configuration</a> (en anglais)</p>
+    </section>
+    <section class="limits">
+      <h2>Connaître les limites avant tout</h2>
+      <ul>
+        <li>Un seul hôte Linux x86-64. Ce n'est pas un gestionnaire de flotte.</li>
+        <li>Un runner exécute le code de vos workflows. Un bac à sable réduit ce risque, il ne le supprime pas. Réservez-le aux dépôts privés, ou exigez une approbation pour les contributeurs extérieurs.</li>
+        <li>Le réseau privé d'un job coupe seulement le loopback de l'hôte : un job atteint toujours votre réseau local et les conteneurs voisins.</li>
+        <li>Le déploiement Docker et Coolify est peu testé.</li>
+        <li>Tout n'a pas été montré face au vrai GitHub : <a href="../docs/acceptance.html">ce qui est prouvé, et ce qui ne l'est pas</a> (en anglais).</li>
+      </ul>
+    </section>
+  </main>
+  <footer>
+    <p><a href="../docs/security-policy.html">Politique de sécurité</a> · <a href="../docs/changelog.html">Journal des changements</a> · <a href="../docs/contributing.html">Contribuer</a> · <a href="@REPO_URL@">GitHub</a></p>
+    <p>Logiciel libre sous licence MIT. Ce site ne dépose aucun cookie et ne charge rien depuis d'autres serveurs. Ruche n'est pas affilié à GitHub.</p>
+  </footer>
+</body>
+</html>

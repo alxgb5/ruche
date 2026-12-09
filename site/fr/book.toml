@@ -1,0 +1,12 @@
+# Réglages mdBook de la documentation en français. scripts/site.py copie ce fichier à côté des sources
+# préparées et y ajoute les adresses du dépôt et du site.
+[book]
+title = "Documentation de Ruche"
+language = "fr"
+src = "src"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+smart-punctuation = false
+additional-css = ["ruche.css"]
