@@ -1,5 +1,5 @@
 # Builds the public site (site/README.md) and checks its links. It deploys nothing and uploads
-# nothing: publishing it is a separate decision, with a workflow of its own.
+# nothing: publishing it is a separate decision, with a workflow of its own (pages.yml).
 name: Site
 
 on:

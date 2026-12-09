@@ -4,7 +4,8 @@ A landing page (`index.html`, written by hand) and the documentation, built from
 files of the root with [mdBook](https://github.com/rust-lang/mdBook). `docs/` stays the only source:
 `scripts/site.py` copies it, turns references between files into links and checks the result.
 
-Nothing here publishes the site. CI builds and checks it; it deploys nowhere.
+`site.yml` builds and checks the site on every pull request and deploys nothing. Publishing is
+`.github/workflows/pages.yml`, see *Publishing*.
 
 ## Build
 
@@ -21,6 +22,15 @@ You need `python3` and mdBook, in the version `.github/workflows/site.yml` pins.
 SITE_REPO_URL=... SITE_REF=main SITE_URL=... scripts/site.py build target/site
 scripts/site.py check target/site     # broken links, anchors, anything loaded from elsewhere
 ```
+
+## Publishing
+
+`pages.yml` builds the same site on every push to `main` (or by hand) and deploys it with GitHub
+Pages. Only its `deploy` job holds the token that can publish. Once, in the repository settings
+(maintainer), *Pages*, *Source*: **GitHub Actions** (the source "Deploy from a branch" would publish
+the raw files of `docs/` instead). The address is `https://<owner>.github.io/<repository>/`, the one
+the build is given as `SITE_URL`. To take the site down, set the source back or unpublish it in the
+same page.
 
 ## Rules
 
