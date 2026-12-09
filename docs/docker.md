@@ -76,6 +76,14 @@ the limit of the container** (a memory limit set on the container is enforced by
 the guard): set the thresholds for the host. On a small host, a low threshold close to its whole
 memory means no runner ever starts.
 
+**Too many jobs at once slow each other down.** Every job has the whole machine, so with many
+running together each gets a fraction of the processors and of the disk: steps that take seconds
+alone (unpacking a toolchain, installing dependencies) take minutes, and a job with a time limit, or
+tests with a timeout, fail for a reason that has nothing to do with their code. The symptom is the
+same job passing with few jobs around and failing when many run. No limit is the default; if you see
+this, set `RUCHE_MAX_CONCURRENT_JOBS` to a number near the number of cores of the host (a few less
+if it runs other things).
+
 If the host runs other things, or your jobs are heavy, set `RUCHE_MAX_CONCURRENT_JOBS` to a number. The
 guard cannot be removed by an empty value (the default applies): `RUCHE_RAM_LOW_MB=1` with
 `RUCHE_RAM_HIGH_MB=2` makes it never act.
@@ -96,6 +104,38 @@ fresh volume: `docker build --build-arg RUNNER_VERSION=<x.y.z> --build-arg RUNNE
 A volume that already exists keeps the runner it has (and the updater, which is on, keeps it current:
 set `RUCHE_RUNNER_AUTO_UPDATE: "false"` in the compose file to stop that). The archive name in the
 compose file is for `x64`. Only x86-64 is supported: nothing was tried on another architecture.
+
+## Tool cache (optional)
+
+A runner of `jit` mode lives for one job and its directories are wiped with it, so the tool cache of
+the official runner (`_work/_tool`, where `actions/setup-node`, `setup-python` and the like put what
+they download) starts empty every time: each job downloads and unpacks its Node again. The compose
+file mounts a volume, `ruche-toolcache`, at `/toolcache`, but nothing uses it until you set two
+variables (the same ones as in `docs/configuration.md`):
+
+```
+RUCHE_SANDBOX_RW_BINDS=/toolcache
+RUCHE_SANDBOX_EXTRA_ENV=RUNNER_TOOL_CACHE=/toolcache
+```
+
+The first gives the jobs the directory, the second tells the runner to use it (it reads
+`RUNNER_TOOL_CACHE` from its environment). On Coolify: add both as environment variables of the
+service and redeploy. Both empty or absent: nothing is shared. Set only one of them and the cache
+does not work (the directory without the variable is never used; the variable without the directory
+points at a place the job cannot write).
+
+**What it costs in isolation:** the directory is writable by every job of every connected
+repository, so a job can change a tool that another job runs later (a Node binary, say), and the
+changed tool stays there until the volume is emptied. Turn it on only when all the repositories you
+connect are yours and equally trusted, **never** with a public repository whose pull requests run on
+these runners. It is not a cache of dependencies (`npm`, `cargo`): those are the workflows' own
+business.
+
+**Limits, not tried:** nothing has run in a deployment with it. When several jobs ask for the same
+tool at once while it is not in the cache yet, they may unpack it at the same time into the same
+place and one may leave it incomplete: run one job that uses each tool first, and if a tool misbehaves
+afterwards, empty the volume (`docker volume rm`, after stopping the service). The cache only grows:
+remove old versions the same way.
 
 ## Build tools and a headless browser (optional)
 
