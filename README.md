@@ -9,7 +9,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="Rust 1.88 or newer" src="https://img.shields.io/badge/rust-1.88%2B-orange.svg">
   <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-linux-lightgrey.svg">
-  <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-yellow.svg">
+  <img alt="Status: first release" src="https://img.shields.io/badge/status-first%20release-blue.svg">
 </p>
 
 # Ruche
@@ -20,7 +20,7 @@ API, runs each job in a sandbox, keeps them alive, limits what they use, and off
 to see and drive it all. It keeps the **official runner** (it never reimplements it) and idles at a
 few megabytes of memory.
 
-> **Status: pre-release.** No stable release exists yet; release candidates are for trying out. The gate
+> **Status: first release (0.1.0).** What is still open is listed in `docs/security-review.md`. The gate
 > `scripts/check.sh` runs on every pull request and on `main`. It is built and reviewed milestone by
 > milestone (`SPEC.md` §11). Read "What is and is not proven" below before you
 > rely on it.
@@ -189,8 +189,8 @@ list, connect and disconnect with just-in-time runners, supervision (limits, mem
 start-up self-test, `persistent` mode), live UI, runner updater, GitHub App connection, settings and
 first setup, redesign, documentation.
 
-Before the first stable release: a proven Docker and Coolify deployment, an independent review of what changed
-since the last one, up-to-date documents, and a real renewal of the GitHub token. Changes are listed
+Known open items of 0.1.0, not closed by this release: a proven Docker and Coolify deployment, an independent review of what changed
+since the last one, a real renewal of the GitHub token, and a fuzzing run of the parsers (`docs/security-review.md`). Changes are listed
 in [`CHANGELOG.md`](CHANGELOG.md); what a new version does with your data is in
 [state files and upgrades](docs/state-formats.md). Ideas not planned: scaling from webhooks,
 organization-level runners.

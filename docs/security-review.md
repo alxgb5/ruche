@@ -53,12 +53,14 @@ For each threat: the mitigation in the code, the test or run that exercises it, 
 - Dependencies are audited by the `dependency audit` job of the CI (every pull request and weekly).
 - **Not done**: a fuzzing run of the archive and HTTP parsers.
 
-## Open items before a stable release
+## Open items of 0.1.0
+
+These items are known and not closed by the 0.1.0 release.
 
 1. The independent review of the rows added since the first review (settings page, first runner
    installation, DNS forwarding, the Compose security options, "Prepare CI", release notice, release
    chain).
 2. A real renewal of the user token of the GitHub App (after several hours).
 3. A proven Docker and Coolify deployment (`docs/docker.md` says what was not reported).
-4. A green dependency audit on `main` before the release. The archive and HTTP parsers have not
-   been fuzzed.
+4. The archive and HTTP parsers have not been fuzzed. The dependency audit must be green on `main`
+   before the tag (it is not part of the gate).

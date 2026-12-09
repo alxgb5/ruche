@@ -73,7 +73,7 @@ on her own host (real `bubblewrap`, `pasta`, a real browser).
 | "Prepare CI" | tests against a mock | the real GitHub |
 | Release chain | `0.1.0-rc.1`: the workflow succeeded after the maintainer approved the `release` environment, immutable pre-release; the archive's checksum checked and its binary run (usage, `generate-key`); both image manifests readable without signing in | `gh attestation verify`; running the published images; installing from the archive up to a runner; the `X.Y` tags of a stable release |
 
-## Before a stable release
+## Open items of 0.1.0
 
-See "Open items before a stable release" in `docs/security-review.md`. No release, tag or publication is made
+See "Open items of 0.1.0" in `docs/security-review.md`. No release, tag or publication is made
 without the maintainer's agreement.
