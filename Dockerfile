@@ -14,7 +14,7 @@
 # gives the program it starts a /proc of its new PID namespace. Debian 12's does not, and bwrap then
 # fails inside a container with "open /proc/2/ns/ns failed" (see docs/docker.md).
 FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS rust-base
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime-base
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime-base
 
 # ---- Ruche itself
 FROM rust-base AS build
