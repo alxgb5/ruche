@@ -22,7 +22,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 names=$(cat "$here/agent-names.regex")
-identity_names='(lucien|natsu|openbot|agent-[0-9a-f]{8})' # agents and internal ids only
+identity_names='(lucien|natsu|gabriel|openbot|agent-[0-9a-f]{8})' # agents and internal ids only
 
 check_range() { # repo-dir base
   local dir=$1 base=$2 head=${CHECK_COMMIT_HEAD:-HEAD} status=0 line hash an ae cn ce msg allowed scrub who_scrub
