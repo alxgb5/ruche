@@ -39,6 +39,7 @@ mail someone@example.org
 path /home/someone/project
 path /var/lib/service/data
 name Natsu
+name Gabriel
 name agent-0123abcd-1111
 id 123e4567-e89b-12d3-a456-426614174000
 key ghp_abcdefghijklmnopqrstuvwxyz0123456789
